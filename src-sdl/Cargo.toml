@@ -1,0 +1,22 @@
+[package]
+name = "qutebee"
+version.workspace = true
+description = "Sdl3 App"
+authors = ["ekatel72"]
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "app_lib"
+
+[dependencies]
+image = "0.25.6"
+serde = { version = "1.0.229", features = ["derive"] }
+qutebee-core = { path = "../src-core" }
+anyhow = "1.0.104"
+toml = "1.0.7"
+log = { version = "0.4", features = ["release_max_level_warn"] }
+bytemuck = "1.25.2"
+env_logger = "0.11.11"
+sdl3 = "0.18.4"
+directories = "6.0.0"

@@ -1,0 +1,78 @@
+# Disk image settings. Paths are relative to this config file.
+[disk]
+# Floppy drive 0 image (optional).
+fd0 = "./bin/dosboot.img"
+# Floppy drive 1 image (optional).
+fd1 = "./bin/dosbench.img"
+# Hard disk drive 0 image (optional).
+hd0 = "./bin/hd0.img"
+# Boot drive selector: "fd0", "fd1", "hd0" or "hd1".
+# When omitted, the first available drive is used in the order hd0, hd1, fd0, fd1.
+boot = "hd0"
+
+# Machine-wide settings.
+[machine]
+# Emulated CPU clock speed in MHz (valid range: 4.0-100.0).
+speed = 16.0
+# Enabled hardware extensions:
+#   has_opl         - Adlib/OPL sound only (DSP disabled)
+#   has_blaster     - Sound Blaster DSP, OPL, MPU and game port
+#   has_mouse_uart0 - Attach the mouse to COM1 (0x3F8)
+#   has_mouse_uart1 - Attach the mouse to COM2 (0x2F8)
+#   has_rtc         - Real-time clock (CMOS/RTC)
+attributes = ["has_blaster", "has_mouse_uart0", "has_rtc"]
+
+# SDL frontend settings.
+[sdl]
+# Relative mouse movement multiplier for the emulated mouse.
+mouse_sensitivity = 0.55
+
+# Memory region: main RAM below the video area.
+[[machine.memory]]
+# Region type: "ram", "rom", "video_ram" or "video_rom".
+memtype = "ram"
+# Start address of the region (hexadecimal).
+start = 0x00000
+# Size of the region in bytes (hexadecimal).
+size = 0xA0000
+
+# Memory region: VGA text/graphics RAM.
+[[machine.memory]]
+memtype = "video_ram"
+start = 0xA0000
+size = 0x20000
+
+# Memory region: video BIOS ROM. The file size must match "size".
+[[machine.memory]]
+memtype = "video_rom"
+start = 0xC0000
+size = 0x08000
+# ROM image file, relative to this config file.
+filename = "./bin/roms/video/et4000.bin"
+
+# Memory region: IDE/XT disk BIOS expansion ROM.
+[[machine.memory]]
+memtype = "rom"
+start = 0xD0000
+size = 0x02000
+filename = "./bin/roms/disk/ide_xt.bin"
+
+# Memory region: system BIOS ROM at the top of the 1MB address space.
+[[machine.memory]]
+memtype = "rom"
+start = 0xFE000
+size = 0x02000
+filename = "./bin/roms/machine/generic_xt/pcxtbios.bin"
+
+# Sound Blaster configuration (used when "has_blaster" is enabled).
+[machine.sound_blaster]
+# Base I/O port of the DSP (0x200-0x280, aligned to 0x10).
+base_port = 0x220
+# Base I/O port of the MPU-401 MIDI interface (0x300-0x330, aligned to 0x10).
+mpu_base_port = 0x330
+# IRQ channel (2, 5 or 7).
+irq = 7
+# 8-bit DMA channel (0, 1 or 3).
+dma = 1
+# 16-bit DMA channel (5, 6 or 7).
+dma16 = 5

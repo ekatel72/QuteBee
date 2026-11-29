@@ -1,0 +1,9 @@
+[package]
+name = "qutebee-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cpal = "0.18.2"
+eframe = "0.37.0"

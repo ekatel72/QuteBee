@@ -1,0 +1,25 @@
+.vs/
+.kilo
+.vscode
+.cargo
+bin/
+roms
+/*.txt
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+target/
+*.raw
+*.log
+AGENTS.md
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# PC98
+bin98/
+roms98/
