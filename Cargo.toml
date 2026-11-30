@@ -1,5 +1,5 @@
 [workspace]
-members = ["src-core", "src-gui", "src-sdl"]
+members = ["src-core", "src-gui"]
 resolver = "2"
 
 [workspace.package]
