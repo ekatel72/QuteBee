@@ -28,7 +28,7 @@ impl SpeedControl {
         self.max_cycles_per_sec = (speed * 1_000_000.0) as u64;
         timing.set_freq(self.max_cycles_per_sec);
         log::info!(
-            "[MACHINE] Throttling speed to approximately a {:02} MHz 80186 ({} cycles/sec)\n",
+            "[MACHINE] Throttling speed to approximately a {:02} MHz V30 ({} cycles/sec)\n",
             speed,
             self.max_cycles_per_sec
         );

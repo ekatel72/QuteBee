@@ -2,69 +2,77 @@
 //
 // Ported to Rust and modified from XTulator (`XTulator/cpu/cpu.c`, `cpu.h`).
 // Original work: Copyright (C) 2020 Mike Chambers (GPL-2.0-or-later).
+// NEC V30 (uPD70116) cycle timings referenced from MAME (`devices/cpu/nec/necinstr.hxx`).
 
-/* these come from the Intel 80186 datasheet */
-pub(super) const CYCLES_80186: [u64; 189] = [
-    45, 28, /* exception, IRET */
-    0, 2, 4, 3, /* INTs */
-    2, /* segment overrides */
-    2, 2, 3, /* flag operations */
-    8, 7, 19, 15, /* arithmetic adjusts */
-    4, 4, /* decimal adjusts */
-    2, 4, /* sign extension */
-    2, 18, 6, 2, 6, 11, /* misc */
-    14, 14, 14, /* direct JMPs */
-    11, 17, 26, /* indirect JMPs */
-    15, 23, /* direct CALLs */
-    13, 19, 38, /* indirect CALLs */
-    16, 22, 18, 25, /* returns */
-    4, 13, 5, 15, /* conditional JMPs */
-    6, 16, 6, 16, /* loops */
-    10, 10, 8, 8, /* port reads */
-    9, 9, 7, 7, /* port writes */
-    2, 9, 12, /* move, 8-bit */
-    3, 12, /* move, 8-bit immediate */
-    2, 9, 12, /* move, 16-bit */
-    4, 13, /* move, 16-bit immediate */
-    8, 8, 9, 9, /* move, AL/AX memory */
-    2, 11, 2, 11, /* move, segment registers */
-    4, 17, /* exchange, 8-bit */
-    4, 17, 3, /* exchange, 16-bit */
-    10, 16, 9, 9, /* pushes */
-    10, 20, 8, 8, /* pops */
-    3, 10, 10, /* ALU ops, 8-bit */
-    4, 16, 10, /* ALU ops, 8-bit immediate */
-    3, 10, 10, /* ALU ops, 16-bit */
-    4, 16, 10, /* ALU ops, 16-bit immediate */
-    4, 16, 10, /* ALU ops, 16-bit w/8-bit immediate */
-    26, 35, 32, 41, /* MUL */
-    25, 34, 31, 40, /* IMUL */
-    29, 38, 35, 44, /* DIV */
-    44, 53, 50, 59, /* IDIV */
-    3, 3, 15, 15, /* INC/DEC */
-    3, 3, 10, 10, /* NEG/NOT */
-    2, 5, 1, /* reg shift/rotate */
-    15, 17, 1, /* m8 shift/rotate */
-    15, 17, 1, /* m16 shift/rotate */
-    22, 5, 22, /* CMPS 8-bit */
-    22, 5, 22, /* CMPS 16-bit */
-    15, 5, 15, /* SCAS 8-bit */
-    15, 5, 15, /* SCAS 16-bit */
-    12, 6, 11, /* LODS 8-bit */
-    12, 6, 11, /* LODS 16-bit */
-    10, 6, 9, /* STOS 8-bit */
-    10, 6, 9, /* STOS 16-bit */
-    14, 8, 8, /* MOVS 8-bit */
-    14, 8, 8, /* MOVS 16-bit */
-    14, 8, 8, /* (80186) INS 8-bit */
-    14, 8, 8, /* (80186) INS 16-bit */
-    14, 8, 8, /* (80186) OUTS 8-bit */
-    14, 8, 8, /* (80186) OUTS 16-bit */
-    14, 68, 83, /* (80186) PUSH immediate, PUSHA/POPA */
-    22, 29, /* (80186) IMUL immediate 8-bit */
-    25, 32, /* (80186) IMUL immediate 16-bit */
-    15, 25, 4, 16, 8,  /* (80186) ENTER/LEAVE */
-    33, /* (80186) BOUND */
+pub(super) const CYCLES_V30: [u64; 212] = [
+    50, 39, /* exception, IRET */
+    0, 0, 3, 2, /* INT3 (+50=50), INT imm (+50=50), INTO nt (3), INTO t (+50=52) */
+    2, /* segment / REP / LOCK prefix overrides */
+    2, 3, 3, /* flag operations, LAHF, SAHF */
+    7, 7, 15, 7, /* arithmetic adjusts: AAA, AAS, AAM, AAD */
+    3, 3, /* decimal adjusts: DAA, DAS */
+    2, 4, /* sign extension: CBW, CWD */
+    2, 18, 4, 3, 5, 9, /* misc: HLT, LES/LDS, LEA, NOP, WAIT, XLAT */
+    12, 15, 27, /* direct JMPs: short, near, far */
+    13, 15, 26, /* indirect JMPs: r16, m16, m32 */
+    24, 21, /* direct CALLs: near, far */
+    16, 20, 26, /* indirect CALLs: r16, m16, m32 */
+    19, 29, 24, 32, /* returns: RET near, RET far, RET near imm, RET far imm */
+    4, 10, 5, 13, /* conditional JMPs: Jcc nt/t, JCXZ nt/t */
+    5, 13, 5, 14, /* loops: LOOP nt/t, LOOPE/LOOPNE nt/t */
+    9, 9, 8, 8, /* port reads: IN imm8/16, IN DX 8/16 */
+    8, 8, 8, 8, /* port writes: OUT imm8/16, OUT DX 8/16 */
+    2, 11, 9, /* move, 8-bit: r<-r, r<-m, m<-r */
+    4, 11, /* move, 8-bit immediate: r<-i, m<-i */
+    2, 11, 9, /* move, 16-bit: r<-r, r<-m, m<-r */
+    4, 15, /* move, 16-bit immediate: r<-i, m<-i */
+    10, 10, 9, 9, /* move, AL/AX memory: AL<-m, AX<-m, m<-AL, m<-AX */
+    2, 11, 2, 10, /* move, segment registers: s<-r, s<-m, r<-s, m<-s */
+    3, 16, /* exchange, 8-bit: r<->r, r<->m */
+    3, 16, 3, /* exchange, 16-bit: r<->r, r<->m, AX<->r */
+    8, 16, 8, 8, /* pushes: r16, m16, seg, flags */
+    8, 21, 8, 8, /* pops: r16, m16, seg, flags */
+    2, 11, 16, /* ALU ops, 8-bit: r<-r, r<-m, m<-r */
+    4, 18, 13, /* ALU ops, 8-bit immediate: r<-i, m<-i, m<-i(CMP/TEST) */
+    2, 11, 16, /* ALU ops, 16-bit: r<-r, r<-m, m<-r */
+    4, 18, 13, /* ALU ops, 16-bit immediate: r<-i, m<-i, m<-i(CMP/TEST) */
+    4, 18, 13, /* ALU ops, 16-bit w/8-bit immediate: r<-i8, m<-i8, m<-i8(CMP) */
+    30, 30, 36, 36, /* MUL: r8, r16, m8, m16 */
+    47, 47, 53, 53, /* IMUL: r8, r16, m8, m16 */
+    25, 25, 31, 31, /* DIV: r8, r16, m8, m16 */
+    43, 43, 49, 49, /* IDIV: r8, r16, m8, m16 */
+    2, 2, 16, 16, /* INC/DEC: r8, r16, m8, m16 */
+    2, 2, 16, 16, /* NEG/NOT: r8, r16, m8, m16 */
+    2, 7, 1, /* reg shift/rotate: 1, base, per-bit */
+    16, 19, 1, /* m8 shift/rotate: 1, base, per-bit */
+    16, 19, 1, /* m16 shift/rotate: 1, base, per-bit */
+    14, 7, 14, /* CMPS 8-bit: single, REP base, REP per-iter */
+    14, 7, 14, /* CMPS 16-bit */
+    11, 7, 9, /* SCAS 8-bit */
+    11, 7, 9, /* SCAS 16-bit */
+    9, 7, 9, /* LODS 8-bit */
+    9, 7, 9, /* LODS 16-bit */
+    8, 7, 4, /* STOS 8-bit */
+    8, 7, 4, /* STOS 16-bit */
+    11, 7, 8, /* MOVS 8-bit */
+    11, 7, 8, /* MOVS 16-bit */
+    10, 7, 8, /* INS 8-bit */
+    10, 7, 10, /* INS 16-bit */
+    10, 7, 8, /* OUTS 8-bit */
+    10, 7, 10, /* OUTS 16-bit */
+    8, 35, 43, /* PUSH immediate, PUSHA(PUSH R), POPA(POP R) */
+    34, 40, /* IMUL immediate 8-bit: r, m */
+    42, 48, /* IMUL immediate 16-bit: r, m */
+    23, 39, 23, 16, 8,  /* ENTER(PREPARE) 0/1/base/per-level, LEAVE(DISPOSE) */
+    20, /* BOUND(CHKIND) */
+    /* --- NEC V30 (0x0F) extended instructions --- */
+    3, 12, 4, 13, /* TEST1: CL reg/mem, imm reg/mem */
+    5, 14, 6, 15, /* CLR1:  CL reg/mem, imm reg/mem */
+    4, 14, 5, 15, /* SET1/NOT1: CL reg/mem, imm reg/mem */
+    7, 19, /* ADD4S/SUB4S/CMP4S: base, per-byte */
+    13, 28, 17, 32, /* ROL4 reg/mem, ROR4 reg/mem */
+    113, 87, 55, 44, /* INS reg/imm, EXT reg/imm */
+    50, /* BRKEM */
 ];
 
 /* these come from the MAME Project */
@@ -261,7 +269,37 @@ pub(super) enum TimingType {
     EnterCount,
     Leave,
     Bound,
+    /* NEC V30 0x0F extended instructions */
+    Test1ClReg,
+    Test1ClMem,
+    Test1ImmReg,
+    Test1ImmMem,
+    Clr1ClReg,
+    Clr1ClMem,
+    Clr1ImmReg,
+    Clr1ImmMem,
+    SetNot1ClReg,
+    SetNot1ClMem,
+    SetNot1ImmReg,
+    SetNot1ImmMem,
+    Bcd4sBase,
+    Bcd4sByte,
+    Rol4Reg,
+    Rol4Mem,
+    Ror4Reg,
+    Ror4Mem,
+    InsBitReg,
+    InsBitImm,
+    ExtBitReg,
+    ExtBitImm,
+    Brkem,
 }
+
+pub(crate) const REP_NONE: u8 = 0;
+pub(crate) const REP_E: u8 = 1; // 0xF3 REP / REPE / REPZ
+pub(crate) const REP_NE: u8 = 2; // 0xF2 REPNE / REPNZ
+pub(crate) const REP_NC: u8 = 3; // 0x64 REPNC (NEC V30)
+pub(crate) const REP_C: u8 = 4; // 0x65 REPC  (NEC V30)
 
 pub const REG_CS: usize = 1;
 pub const REG_DS: usize = 3;
@@ -301,6 +339,7 @@ pub struct Cpu {
     pub(super) ifl: u8,
     pub(super) df: u8,
     pub(super) of: u8,
+    pub(super) md: u8, // NEC V30 Mode Flag (bit 15): 1 = Native V30 mode, 0 = 8080 emulation
     pub(super) mode: u8,
     pub(super) reg: u8,
     pub(super) rm: u8,
@@ -317,7 +356,7 @@ impl Cpu {
         Cpu {
             regs: [0; 8],
             seg_override: false,
-            rep_type: 0,
+            rep_type: REP_NONE,
             hlt_state: false,
             seg_regs: [0; 4usize],
             ip: 0,
@@ -331,6 +370,7 @@ impl Cpu {
             ifl: 0,
             df: 0,
             of: 0,
+            md: 1,
             mode: 0,
             reg: 0,
             rm: 0,
@@ -472,10 +512,27 @@ impl Cpu {
     }
 
     pub fn reset(&mut self) {
-        self.seg_regs[REG_CS] = 0xFFFF;
+        self.regs = [0; 8];
+        // V30 (uPD70116) reset state: PS(CS)=0xFFFF, PC(IP)=0x0000, DS0/DS1/SS=0x0000, MD=1
+        self.seg_regs = [0, 0xFFFF, 0, 0]; // [ES, CS, SS, DS]
         self.ip = 0x0000;
+        self.first_ip = 0x0000;
+        self.use_seg = 0x0000;
+        self.seg_override = false;
+        self.rep_type = REP_NONE;
+        self.cf = 0;
+        self.pf = 0;
+        self.af = 0;
+        self.zf = 0;
+        self.sf = 0;
+        self.tf = 0;
+        self.ifl = 0;
+        self.df = 0;
+        self.of = 0;
+        self.md = 1;
         self.hlt_state = false;
         self.trap_toggle = false;
+        self.skip_intr = false;
     }
 
     pub fn step_ip(&mut self, x: u16) {
@@ -483,10 +540,13 @@ impl Cpu {
     }
 
     pub(super) fn build_flags_word(&self) -> u16 {
-        // Real 8086/80186 fixes bits 12..15 to 1 (0xF002), but intentionally keep
-        // them 0 (0x0002, matching 80286 real mode / XTulator) so DOS programs that
-        // check for 286+ while only using 80186 real-mode instructions can run.
-        0x0002
+        // NEC V30 (uPD70116) PSW:
+        // - bit 1 is always 1; bits 3, 5 are always 0
+        // - bits 12..14 are always 1 (0x7000)
+        // - bit 15 is MD (Mode Flag: 1 = Native V30 mode, 0 = 8080 emulation mode)
+        // In Native mode, PUSHF/INT always yields 0xF002 | flags.
+        0x7002
+            | ((self.md as u16) << 15)
             | self.cf as u16
             | (self.pf as u16) << 2
             | (self.af as u16) << 4

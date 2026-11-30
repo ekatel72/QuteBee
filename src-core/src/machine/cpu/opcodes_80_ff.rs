@@ -5,10 +5,10 @@
 
 use super::cpu_state::{
     Cpu, REG_AH, REG_AL, REG_AX, REG_BP, REG_BX, REG_CL, REG_CS, REG_CX, REG_DI, REG_DS, REG_DX,
-    REG_ES, REG_SI, REG_SP, REG_SS,
+    REG_ES, REG_SI, REG_SP, REG_SS, REP_NONE,
 };
 use crate::machine::{
-    cpu::{TimingType, CYCLES_80186},
+    cpu::{TimingType, CYCLES_V30},
     data_bus::DataBus,
 };
 
@@ -38,11 +38,11 @@ impl Cpu {
             self.write_rm_8(databus, self.rm, res);
         }
         if self.mode == 0b11 {
-            self.add_cycles(CYCLES_80186[TimingType::AluRi8 as usize]);
+            self.add_cycles(CYCLES_V30[TimingType::AluRi8 as usize]);
         } else if self.reg == 7 {
-            self.add_cycles(CYCLES_80186[TimingType::AluMi8Ro as usize]);
+            self.add_cycles(CYCLES_V30[TimingType::AluMi8Ro as usize]);
         } else {
-            self.add_cycles(CYCLES_80186[TimingType::AluMi8 as usize]);
+            self.add_cycles(CYCLES_V30[TimingType::AluMi8 as usize]);
         }
     }
     pub fn x81(&mut self, databus: &mut DataBus) {
@@ -69,11 +69,11 @@ impl Cpu {
             self.write_rm_16(databus, self.rm, res);
         }
         if self.mode == 0b11 {
-            self.add_cycles(CYCLES_80186[TimingType::AluRi16 as usize]);
+            self.add_cycles(CYCLES_V30[TimingType::AluRi16 as usize]);
         } else if self.reg == 7 {
-            self.add_cycles(CYCLES_80186[TimingType::AluMi16Ro as usize]);
+            self.add_cycles(CYCLES_V30[TimingType::AluMi16Ro as usize]);
         } else {
-            self.add_cycles(CYCLES_80186[TimingType::AluMi16 as usize]);
+            self.add_cycles(CYCLES_V30[TimingType::AluMi16 as usize]);
         }
     }
     pub fn x83(&mut self, databus: &mut DataBus) {
@@ -100,11 +100,11 @@ impl Cpu {
             self.write_rm_16(databus, self.rm, res);
         }
         if self.mode == 0b11 {
-            self.add_cycles(CYCLES_80186[TimingType::AluR16i8 as usize]);
+            self.add_cycles(CYCLES_V30[TimingType::AluR16i8 as usize]);
         } else if self.reg == 7 {
-            self.add_cycles(CYCLES_80186[TimingType::AluM16i8Ro as usize]);
+            self.add_cycles(CYCLES_V30[TimingType::AluM16i8Ro as usize]);
         } else {
-            self.add_cycles(CYCLES_80186[TimingType::AluM16i8 as usize]);
+            self.add_cycles(CYCLES_V30[TimingType::AluM16i8 as usize]);
         }
     }
     #[inline]
@@ -115,8 +115,8 @@ impl Cpu {
         let oper2 = self.read_rm_8(databus, self.rm);
         self.flag_log8(oper1 & oper2);
         self.add_cycles_m(
-            CYCLES_80186[TimingType::AluRr8 as usize],
-            CYCLES_80186[TimingType::AluRm8 as usize],
+            CYCLES_V30[TimingType::AluRr8 as usize],
+            CYCLES_V30[TimingType::AluRm8 as usize],
         );
     }
     #[inline]
@@ -127,8 +127,8 @@ impl Cpu {
         let oper2 = self.read_rm_16(databus, self.rm);
         self.flag_log16(oper1 & oper2);
         self.add_cycles_m(
-            CYCLES_80186[TimingType::AluRr16 as usize],
-            CYCLES_80186[TimingType::AluRm16 as usize],
+            CYCLES_V30[TimingType::AluRr16 as usize],
+            CYCLES_V30[TimingType::AluRm16 as usize],
         );
     }
     #[inline]
@@ -140,8 +140,8 @@ impl Cpu {
         self.set_modrm_reg_8(self.reg, v);
         self.write_rm_8(databus, self.rm, oper1);
         self.add_cycles_m(
-            CYCLES_80186[TimingType::XchgRr8 as usize],
-            CYCLES_80186[TimingType::XchgRm8 as usize],
+            CYCLES_V30[TimingType::XchgRr8 as usize],
+            CYCLES_V30[TimingType::XchgRm8 as usize],
         );
     }
     #[inline]
@@ -153,8 +153,8 @@ impl Cpu {
         self.set_modrm_reg_16(self.reg, v);
         self.write_rm_16(databus, self.rm, oper1);
         self.add_cycles_m(
-            CYCLES_80186[TimingType::XchgRr16 as usize],
-            CYCLES_80186[TimingType::XchgRm16 as usize],
+            CYCLES_V30[TimingType::XchgRr16 as usize],
+            CYCLES_V30[TimingType::XchgRm16 as usize],
         );
     }
     #[inline]
@@ -164,8 +164,8 @@ impl Cpu {
         let v = self.modrm_reg_8(self.reg);
         self.write_rm_8(databus, self.rm, v);
         self.add_cycles_m(
-            CYCLES_80186[TimingType::MovRr8 as usize],
-            CYCLES_80186[TimingType::MovMr8 as usize],
+            CYCLES_V30[TimingType::MovRr8 as usize],
+            CYCLES_V30[TimingType::MovMr8 as usize],
         );
     }
     #[inline]
@@ -174,8 +174,8 @@ impl Cpu {
         self.mod_reg_rm(databus);
         self.write_rm_16(databus, self.rm, self.modrm_reg_16(self.reg));
         self.add_cycles_m(
-            CYCLES_80186[TimingType::MovRr16 as usize],
-            CYCLES_80186[TimingType::MovMr16 as usize],
+            CYCLES_V30[TimingType::MovRr16 as usize],
+            CYCLES_V30[TimingType::MovMr16 as usize],
         );
     }
     #[inline]
@@ -185,8 +185,8 @@ impl Cpu {
         let v = self.read_rm_8(databus, self.rm) as u16;
         self.set_modrm_reg_8(self.reg, v);
         self.add_cycles_m(
-            CYCLES_80186[TimingType::MovRr8 as usize],
-            CYCLES_80186[TimingType::MovRm8 as usize],
+            CYCLES_V30[TimingType::MovRr8 as usize],
+            CYCLES_V30[TimingType::MovRm8 as usize],
         );
     }
     #[inline]
@@ -196,22 +196,19 @@ impl Cpu {
         let v = self.read_rm_16(databus, self.rm);
         self.set_modrm_reg_16(self.reg, v);
         self.add_cycles_m(
-            CYCLES_80186[TimingType::MovRr16 as usize],
-            CYCLES_80186[TimingType::MovRm16 as usize],
+            CYCLES_V30[TimingType::MovRr16 as usize],
+            CYCLES_V30[TimingType::MovRm16 as usize],
         );
     }
     #[inline]
     pub fn x8C(&mut self, databus: &mut DataBus) {
-        /* 8C MOV Ew Sw */
+        /* 8C MOV Ew Sw (V30: reg wraps mod 4, no #UD) */
         self.mod_reg_rm(databus);
-        if self.reg >= 4 {
-            self.raise_fault(databus, 6);
-            return;
-        }
-        self.write_rm_16(databus, self.rm, self.seg_reg(self.reg));
+        let seg_id = self.reg & 0x03;
+        self.write_rm_16(databus, self.rm, self.seg_reg(seg_id));
         self.add_cycles_m(
-            CYCLES_80186[TimingType::MovRs as usize],
-            CYCLES_80186[TimingType::MovMs as usize],
+            CYCLES_V30[TimingType::MovRs as usize],
+            CYCLES_V30[TimingType::MovMs as usize],
         );
     }
     #[inline]
@@ -223,45 +220,36 @@ impl Cpu {
             self.reg,
             (self.ea.wrapping_sub(Self::segbase(self.use_seg))) as u16,
         );
-        self.add_cycles(CYCLES_80186[TimingType::Lea as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::Lea as usize]);
     }
     #[inline]
     pub fn x8E(&mut self, databus: &mut DataBus) {
-        /* 8E MOV Sw Ew */
+        /* 8E MOV Sw Ew (V30: reg wraps mod 4, MOV CS allowed, no #UD) */
         self.mod_reg_rm(databus);
-        if self.reg >= 4 {
-            self.raise_fault(databus, 6);
-            return;
-        }
+        let seg_id = self.reg & 0x03;
         let v = self.read_rm_16(databus, self.rm);
-        self.set_seg_reg(self.reg, v);
-        if self.reg == REG_SS as u8 {
-            self.skip_intr = true;
-        }
+        self.set_seg_reg(seg_id, v);
+        self.skip_intr = true;
         self.add_cycles_m(
-            CYCLES_80186[TimingType::MovSr as usize],
-            CYCLES_80186[TimingType::MovSm as usize],
+            CYCLES_V30[TimingType::MovSr as usize],
+            CYCLES_V30[TimingType::MovSm as usize],
         );
     }
     #[inline]
     pub fn x8F(&mut self, databus: &mut DataBus) {
-        /* 8F POP Ev */
+        /* 8F POP Ev (V30: reg field ignored, no #UD) */
         self.mod_reg_rm(databus);
-        if self.reg != 0 {
-            self.raise_fault(databus, 6);
-            return;
-        }
         let v = self.pop(databus);
         self.write_rm_16(databus, self.rm, v);
         self.add_cycles_m(
-            CYCLES_80186[TimingType::PopR16 as usize],
-            CYCLES_80186[TimingType::PopM16 as usize],
+            CYCLES_V30[TimingType::PopR16 as usize],
+            CYCLES_V30[TimingType::PopM16 as usize],
         );
     }
     #[inline]
     pub fn x90(&mut self) {
         /* 90 NOP */
-        self.add_cycles(CYCLES_80186[TimingType::Nop as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::Nop as usize]);
     }
     #[inline]
     pub fn x98(&mut self) {
@@ -271,7 +259,7 @@ impl Cpu {
         } else {
             self.set_reg8(REG_AH, 0);
         }
-        self.add_cycles(CYCLES_80186[TimingType::Cbw as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::Cbw as usize]);
     }
     #[inline]
     pub fn x99(&mut self) {
@@ -281,7 +269,7 @@ impl Cpu {
         } else {
             self.regs[REG_DX] = 0;
         }
-        self.add_cycles(CYCLES_80186[TimingType::Cwd as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::Cwd as usize]);
     }
     #[inline]
     pub fn x9A(&mut self, databus: &mut DataBus) {
@@ -294,37 +282,37 @@ impl Cpu {
         self.push(databus, self.ip);
         self.ip = new_ip;
         self.seg_regs[REG_CS] = new_cs;
-        self.add_cycles(CYCLES_80186[TimingType::CallFar as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::CallFar as usize]);
     }
     #[inline]
     pub fn x9B(&mut self) {
         /* 9B WAIT */
-        self.add_cycles(CYCLES_80186[TimingType::Wait as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::Wait as usize]);
     }
     #[inline]
     pub fn x9C(&mut self, databus: &mut DataBus) {
         /* 9C PUSHF */
         self.push(databus, self.build_flags_word());
-        self.add_cycles(CYCLES_80186[TimingType::Pushf as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::Pushf as usize]);
     }
     #[inline]
     pub fn x9D(&mut self, databus: &mut DataBus) {
         /* 9D POPF */
         let flags = self.pop(databus);
         self.parse_flags_word(flags);
-        self.add_cycles(CYCLES_80186[TimingType::Popf as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::Popf as usize]);
     }
     #[inline]
     pub fn x9E(&mut self) {
         /* 9E SAHF */
         self.parse_flags_word((self.build_flags_word() & 0xFF00) | self.reg8(REG_AH) as u16);
-        self.add_cycles(CYCLES_80186[TimingType::Sahf as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::Sahf as usize]);
     }
     #[inline]
     pub fn x9F(&mut self) {
         /* 9F LAHF */
         self.set_reg8(REG_AH, (self.build_flags_word() & 0xFF) as u8);
-        self.add_cycles(CYCLES_80186[TimingType::Lahf as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::Lahf as usize]);
     }
     #[inline]
     pub fn xA0(&mut self, databus: &mut DataBus) {
@@ -332,7 +320,7 @@ impl Cpu {
         let y = databus.read_segment_u16(self.seg_regs[REG_CS], self.ip);
         self.set_reg8(REG_AL, databus.read_segment_u8(self.use_seg, y));
         self.step_ip(2);
-        self.add_cycles(CYCLES_80186[TimingType::MovAm8 as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::MovAm8 as usize]);
     }
     #[inline]
     pub fn xA1(&mut self, databus: &mut DataBus) {
@@ -341,7 +329,7 @@ impl Cpu {
         let val = databus.read_segment_u16(self.use_seg, y);
         self.step_ip(2);
         self.regs[REG_AX] = val;
-        self.add_cycles(CYCLES_80186[TimingType::MovAm16 as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::MovAm16 as usize]);
     }
     #[inline]
     pub fn xA2(&mut self, databus: &mut DataBus) {
@@ -349,7 +337,7 @@ impl Cpu {
         let y = databus.read_segment_u16(self.seg_regs[REG_CS], self.ip);
         databus.write_segment_u8(self.use_seg, y, self.reg8(REG_AL));
         self.step_ip(2);
-        self.add_cycles(CYCLES_80186[TimingType::MovMa8 as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::MovMa8 as usize]);
     }
     #[inline]
     pub fn xA3(&mut self, databus: &mut DataBus) {
@@ -357,12 +345,12 @@ impl Cpu {
         let y = databus.read_segment_u16(self.seg_regs[REG_CS], self.ip);
         databus.write_segment_u16(self.use_seg, y, self.regs[REG_AX]);
         self.step_ip(2);
-        self.add_cycles(CYCLES_80186[TimingType::MovMa16 as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::MovMa16 as usize]);
     }
     pub fn xA4(&mut self, databus: &mut DataBus) {
         /* A4 MOVSB */
-        if self.rep_type != 0 && (self.regs[REG_CX] == 0) {
-            self.add_cycles(CYCLES_80186[TimingType::Movs8 as usize]);
+        if self.rep_type != REP_NONE && self.regs[REG_CX] == 0 {
+            self.add_rep_zero_cycles(TimingType::RepMovs8Base);
             return;
         }
         let z = databus.read_segment_u8(self.use_seg, self.regs[REG_SI]);
@@ -374,18 +362,13 @@ impl Cpu {
             self.regs[REG_SI] = self.regs[REG_SI].wrapping_add(1);
             self.regs[REG_DI] = self.regs[REG_DI].wrapping_add(1);
         }
-        self.add_cycles(CYCLES_80186[TimingType::Movs8 as usize]);
-        if self.rep_type != 0 {
-            self.regs[REG_CX] = self.regs[REG_CX].wrapping_sub(1);
-            if self.regs[REG_CX] != 0 {
-                self.ip = self.first_ip;
-            }
-        }
+        self.add_string_cycles(TimingType::Movs8, TimingType::RepMovs8Count);
+        self.finish_rep_step(false);
     }
     pub fn xA5(&mut self, databus: &mut DataBus) {
         /* A5 MOVSW */
-        if self.rep_type != 0 && (self.regs[REG_CX] == 0) {
-            self.add_cycles(CYCLES_80186[TimingType::Movs16 as usize]);
+        if self.rep_type != REP_NONE && self.regs[REG_CX] == 0 {
+            self.add_rep_zero_cycles(TimingType::RepMovs16Base);
             return;
         }
         let z = databus.read_segment_u16(self.use_seg, self.regs[REG_SI]);
@@ -397,18 +380,13 @@ impl Cpu {
             self.regs[REG_SI] = self.regs[REG_SI].wrapping_add(2);
             self.regs[REG_DI] = self.regs[REG_DI].wrapping_add(2);
         }
-        self.add_cycles(CYCLES_80186[TimingType::Movs16 as usize]);
-        if self.rep_type != 0 {
-            self.regs[REG_CX] = self.regs[REG_CX].wrapping_sub(1);
-            if self.regs[REG_CX] != 0 {
-                self.ip = self.first_ip;
-            }
-        }
+        self.add_string_cycles(TimingType::Movs16, TimingType::RepMovs16Count);
+        self.finish_rep_step(false);
     }
     pub fn xA6(&mut self, databus: &mut DataBus) {
         /* A6 CMPSB */
-        if self.rep_type != 0 && (self.regs[REG_CX] == 0) {
-            self.add_cycles(CYCLES_80186[TimingType::Cmps8 as usize]);
+        if self.rep_type != REP_NONE && self.regs[REG_CX] == 0 {
+            self.add_rep_zero_cycles(TimingType::RepCmps8Base);
             return;
         }
         let oper1 = databus.read_segment_u8(self.use_seg, self.regs[REG_SI]);
@@ -421,24 +399,13 @@ impl Cpu {
             self.regs[REG_DI] = self.regs[REG_DI].wrapping_add(1);
         }
         self.flag_sub8(oper1, oper2);
-        self.add_cycles(CYCLES_80186[TimingType::Cmps8 as usize]);
-        if self.rep_type != 0 {
-            self.regs[REG_CX] = self.regs[REG_CX].wrapping_sub(1);
-            if self.rep_type == 1 && self.zf == 0 {
-                return;
-            }
-            if self.rep_type == 2 && self.zf != 0 {
-                return;
-            }
-            if self.regs[REG_CX] != 0 {
-                self.ip = self.first_ip;
-            }
-        }
+        self.add_string_cycles(TimingType::Cmps8, TimingType::RepCmps8Count);
+        self.finish_rep_step(true);
     }
     pub fn xA7(&mut self, databus: &mut DataBus) {
         /* A7 CMPSW */
-        if self.rep_type != 0 && (self.regs[REG_CX] == 0) {
-            self.add_cycles(CYCLES_80186[TimingType::Cmps16 as usize]);
+        if self.rep_type != REP_NONE && self.regs[REG_CX] == 0 {
+            self.add_rep_zero_cycles(TimingType::RepCmps16Base);
             return;
         }
         let oper1 = databus.read_segment_u16(self.use_seg, self.regs[REG_SI]);
@@ -451,19 +418,8 @@ impl Cpu {
             self.regs[REG_DI] = self.regs[REG_DI].wrapping_add(2);
         }
         self.flag_sub16(oper1, oper2);
-        self.add_cycles(CYCLES_80186[TimingType::Cmps16 as usize]);
-        if self.rep_type != 0 {
-            self.regs[REG_CX] = self.regs[REG_CX].wrapping_sub(1);
-            if self.rep_type == 1 && self.zf == 0 {
-                return;
-            }
-            if self.rep_type == 2 && self.zf != 0 {
-                return;
-            }
-            if self.regs[REG_CX] != 0 {
-                self.ip = self.first_ip;
-            }
-        }
+        self.add_string_cycles(TimingType::Cmps16, TimingType::RepCmps16Count);
+        self.finish_rep_step(true);
     }
     #[inline]
     pub fn xA8(&mut self, databus: &mut DataBus) {
@@ -472,7 +428,7 @@ impl Cpu {
         let oper2 = databus.read_segment_u8(self.seg_regs[REG_CS], self.ip);
         self.step_ip(1);
         self.flag_log8(oper1 & oper2);
-        self.add_cycles(CYCLES_80186[TimingType::AluRi8 as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::AluRi8 as usize]);
     }
     #[inline]
     pub fn xA9(&mut self, databus: &mut DataBus) {
@@ -481,12 +437,12 @@ impl Cpu {
         let oper2 = databus.read_segment_u16(self.seg_regs[REG_CS], self.ip);
         self.step_ip(2);
         self.flag_log16(oper1 & oper2);
-        self.add_cycles(CYCLES_80186[TimingType::AluRi16 as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::AluRi16 as usize]);
     }
     pub fn xAA(&mut self, databus: &mut DataBus) {
         /* AA STOSB */
-        if self.rep_type != 0 && (self.regs[REG_CX] == 0) {
-            self.add_cycles(CYCLES_80186[TimingType::Stos8 as usize]);
+        if self.rep_type != REP_NONE && self.regs[REG_CX] == 0 {
+            self.add_rep_zero_cycles(TimingType::RepStos8Base);
             return;
         }
         databus.write_segment_u8(self.seg_regs[REG_ES], self.regs[REG_DI], self.reg8(REG_AL));
@@ -495,18 +451,13 @@ impl Cpu {
         } else {
             self.regs[REG_DI] = self.regs[REG_DI].wrapping_add(1);
         }
-        self.add_cycles(CYCLES_80186[TimingType::Stos8 as usize]);
-        if self.rep_type != 0 {
-            self.regs[REG_CX] = self.regs[REG_CX].wrapping_sub(1);
-            if self.regs[REG_CX] != 0 {
-                self.ip = self.first_ip;
-            }
-        }
+        self.add_string_cycles(TimingType::Stos8, TimingType::RepStos8Count);
+        self.finish_rep_step(false);
     }
     pub fn xAB(&mut self, databus: &mut DataBus) {
         /* AB STOSW */
-        if self.rep_type != 0 && (self.regs[REG_CX] == 0) {
-            self.add_cycles(CYCLES_80186[TimingType::Stos16 as usize]);
+        if self.rep_type != REP_NONE && self.regs[REG_CX] == 0 {
+            self.add_rep_zero_cycles(TimingType::RepStos16Base);
             return;
         }
         databus.write_segment_u16(self.seg_regs[REG_ES], self.regs[REG_DI], self.regs[REG_AX]);
@@ -515,18 +466,13 @@ impl Cpu {
         } else {
             self.regs[REG_DI] = self.regs[REG_DI].wrapping_add(2);
         }
-        self.add_cycles(CYCLES_80186[TimingType::Stos16 as usize]);
-        if self.rep_type != 0 {
-            self.regs[REG_CX] = self.regs[REG_CX].wrapping_sub(1);
-            if self.regs[REG_CX] != 0 {
-                self.ip = self.first_ip;
-            }
-        }
+        self.add_string_cycles(TimingType::Stos16, TimingType::RepStos16Count);
+        self.finish_rep_step(false);
     }
     pub fn xAC(&mut self, databus: &mut DataBus) {
         /* AC LODSB */
-        if self.rep_type != 0 && (self.regs[REG_CX] == 0) {
-            self.add_cycles(CYCLES_80186[TimingType::Lods8 as usize]);
+        if self.rep_type != REP_NONE && self.regs[REG_CX] == 0 {
+            self.add_rep_zero_cycles(TimingType::RepLods8Base);
             return;
         }
         self.set_reg8(
@@ -538,18 +484,13 @@ impl Cpu {
         } else {
             self.regs[REG_SI] = self.regs[REG_SI].wrapping_add(1);
         }
-        self.add_cycles(CYCLES_80186[TimingType::Lods8 as usize]);
-        if self.rep_type != 0 {
-            self.regs[REG_CX] = self.regs[REG_CX].wrapping_sub(1);
-            if self.regs[REG_CX] != 0 {
-                self.ip = self.first_ip;
-            }
-        }
+        self.add_string_cycles(TimingType::Lods8, TimingType::RepLods8Count);
+        self.finish_rep_step(false);
     }
     pub fn xAD(&mut self, databus: &mut DataBus) {
         /* AD LODSW */
-        if self.rep_type != 0 && (self.regs[REG_CX] == 0) {
-            self.add_cycles(CYCLES_80186[TimingType::Lods16 as usize]);
+        if self.rep_type != REP_NONE && self.regs[REG_CX] == 0 {
+            self.add_rep_zero_cycles(TimingType::RepLods16Base);
             return;
         }
         let val = databus.read_segment_u16(self.use_seg, self.regs[REG_SI]);
@@ -559,18 +500,13 @@ impl Cpu {
         } else {
             self.regs[REG_SI] = self.regs[REG_SI].wrapping_add(2);
         }
-        self.add_cycles(CYCLES_80186[TimingType::Lods16 as usize]);
-        if self.rep_type != 0 {
-            self.regs[REG_CX] = self.regs[REG_CX].wrapping_sub(1);
-            if self.regs[REG_CX] != 0 {
-                self.ip = self.first_ip;
-            }
-        }
+        self.add_string_cycles(TimingType::Lods16, TimingType::RepLods16Count);
+        self.finish_rep_step(false);
     }
     pub fn xAE(&mut self, databus: &mut DataBus) {
         /* AE SCASB */
-        if self.rep_type != 0 && (self.regs[REG_CX] == 0) {
-            self.add_cycles(CYCLES_80186[TimingType::Scas8 as usize]);
+        if self.rep_type != REP_NONE && self.regs[REG_CX] == 0 {
+            self.add_rep_zero_cycles(TimingType::RepScas8Base);
             return;
         }
         let oper1 = self.reg8(REG_AL);
@@ -581,24 +517,13 @@ impl Cpu {
         } else {
             self.regs[REG_DI] = self.regs[REG_DI].wrapping_add(1);
         }
-        self.add_cycles(CYCLES_80186[TimingType::Scas8 as usize]);
-        if self.rep_type != 0 {
-            self.regs[REG_CX] = self.regs[REG_CX].wrapping_sub(1);
-            if self.rep_type == 1 && self.zf == 0 {
-                return;
-            }
-            if self.rep_type == 2 && self.zf != 0 {
-                return;
-            }
-            if self.regs[REG_CX] != 0 {
-                self.ip = self.first_ip;
-            }
-        }
+        self.add_string_cycles(TimingType::Scas8, TimingType::RepScas8Count);
+        self.finish_rep_step(true);
     }
     pub fn xAF(&mut self, databus: &mut DataBus) {
         /* AF SCASW */
-        if self.rep_type != 0 && (self.regs[REG_CX] == 0) {
-            self.add_cycles(CYCLES_80186[TimingType::Scas16 as usize]);
+        if self.rep_type != REP_NONE && self.regs[REG_CX] == 0 {
+            self.add_rep_zero_cycles(TimingType::RepScas16Base);
             return;
         }
         let oper1 = self.regs[REG_AX];
@@ -609,51 +534,40 @@ impl Cpu {
         } else {
             self.regs[REG_DI] = self.regs[REG_DI].wrapping_add(2);
         }
-        self.add_cycles(CYCLES_80186[TimingType::Scas16 as usize]);
-        if self.rep_type != 0 {
-            self.regs[REG_CX] = self.regs[REG_CX].wrapping_sub(1);
-            if self.rep_type == 1 && self.zf == 0 {
-                return;
-            }
-            if self.rep_type == 2 && self.zf != 0 {
-                return;
-            }
-            if self.regs[REG_CX] != 0 {
-                self.ip = self.first_ip;
-            }
-        }
+        self.add_string_cycles(TimingType::Scas16, TimingType::RepScas16Count);
+        self.finish_rep_step(true);
     }
     #[inline]
     pub fn xC0(&mut self, databus: &mut DataBus) {
-        /* C0 GRP2 byte imm8 (80186+) */
+        /* C0 GRP2 byte imm8 (V30: unmasked 8-bit count) */
         self.mod_reg_rm(databus);
         let val = self.read_rm_8(databus, self.rm);
         let imm = databus.read_segment_u8(self.seg_regs[REG_CS], self.ip);
         self.step_ip(1);
         let v = self.op_group2_8(val, imm);
         self.write_rm_8(databus, self.rm, v);
-        let count = (imm & 0x1f) as u64;
+        let count = imm as u64;
         self.add_cycles_m(
-            CYCLES_80186[TimingType::RotRegBase as usize],
-            CYCLES_80186[TimingType::RotM8Base as usize],
+            CYCLES_V30[TimingType::RotRegBase as usize],
+            CYCLES_V30[TimingType::RotM8Base as usize],
         );
-        self.add_cycles(CYCLES_80186[TimingType::RotRegBit as usize] * count);
+        self.add_cycles(CYCLES_V30[TimingType::RotRegBit as usize] * count);
     }
     #[inline]
     pub fn xC1(&mut self, databus: &mut DataBus) {
-        /* C1 GRP2 word imm8 (80186+) */
+        /* C1 GRP2 word imm8 (V30: unmasked 8-bit count) */
         self.mod_reg_rm(databus);
         let val = self.read_rm_16(databus, self.rm);
         let imm = databus.read_segment_u8(self.seg_regs[REG_CS], self.ip);
         self.step_ip(1);
         let v = self.op_group2_16(val, imm);
         self.write_rm_16(databus, self.rm, v);
-        let count = (imm & 0x1f) as u64;
+        let count = imm as u64;
         self.add_cycles_m(
-            CYCLES_80186[TimingType::RotRegBase as usize],
-            CYCLES_80186[TimingType::RotM16Base as usize],
+            CYCLES_V30[TimingType::RotRegBase as usize],
+            CYCLES_V30[TimingType::RotM16Base as usize],
         );
-        self.add_cycles(CYCLES_80186[TimingType::RotRegBit as usize] * count);
+        self.add_cycles(CYCLES_V30[TimingType::RotRegBit as usize] * count);
     }
     #[inline]
     pub fn xC2(&mut self, databus: &mut DataBus) {
@@ -661,14 +575,14 @@ impl Cpu {
         let pop_bytes = databus.read_segment_u16(self.seg_regs[REG_CS], self.ip);
         self.ip = self.pop(databus);
         self.regs[REG_SP] = self.regs[REG_SP].wrapping_add(pop_bytes);
-        self.add_cycles(CYCLES_80186[TimingType::RetNearImm as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::RetNearImm as usize]);
     }
     #[inline]
     pub fn xC3(&mut self, databus: &mut DataBus) {
         /* C3 RET */
         let v = self.pop(databus);
         self.ip = v;
-        self.add_cycles(CYCLES_80186[TimingType::RetNear as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::RetNear as usize]);
     }
     pub fn xC4(&mut self, databus: &mut DataBus) {
         /* C4 LES Gv Mp */
@@ -683,7 +597,7 @@ impl Cpu {
         let v3 = databus.read8(self.ea.wrapping_add(2));
         let v4 = databus.read8(self.ea.wrapping_add(3));
         self.seg_regs[REG_ES] = (v4 as u16).wrapping_mul(256).wrapping_add(v3 as u16);
-        self.add_cycles(CYCLES_80186[TimingType::LoadPtr as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::LoadPtr as usize]);
     }
     pub fn xC5(&mut self, databus: &mut DataBus) {
         /* LDS Gv Mp */
@@ -695,7 +609,7 @@ impl Cpu {
         let v3 = databus.read8(self.ea.wrapping_add(3)) as u16;
         let v4 = databus.read8(self.ea.wrapping_add(2)) as u16;
         self.seg_regs[REG_DS] = v3.wrapping_mul(256).wrapping_add(v4);
-        self.add_cycles(CYCLES_80186[TimingType::LoadPtr as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::LoadPtr as usize]);
     }
     #[inline]
     pub fn xC6(&mut self, databus: &mut DataBus) {
@@ -705,8 +619,8 @@ impl Cpu {
         self.write_rm_8(databus, self.rm, v);
         self.step_ip(1);
         self.add_cycles_m(
-            CYCLES_80186[TimingType::MovRi8 as usize],
-            CYCLES_80186[TimingType::MovMi8 as usize],
+            CYCLES_V30[TimingType::MovRi8 as usize],
+            CYCLES_V30[TimingType::MovMi8 as usize],
         );
     }
     #[inline]
@@ -717,24 +631,24 @@ impl Cpu {
         self.write_rm_16(databus, self.rm, v);
         self.step_ip(2);
         self.add_cycles_m(
-            CYCLES_80186[TimingType::MovRi16 as usize],
-            CYCLES_80186[TimingType::MovMi16 as usize],
+            CYCLES_V30[TimingType::MovRi16 as usize],
+            CYCLES_V30[TimingType::MovMi16 as usize],
         );
     }
     pub fn xC8(&mut self, databus: &mut DataBus) {
-        /* ENTER (80186+) */
+        /* ENTER / PREPARE (V30 / 80186+) */
         let stack_size = databus.read_segment_u16(self.seg_regs[REG_CS], self.ip);
         self.step_ip(2);
         let nest_level = databus.read_segment_u8(self.seg_regs[REG_CS], self.ip) & 0x1F;
         self.step_ip(1);
         let level = nest_level as u64;
         if level == 0 {
-            self.add_cycles(CYCLES_80186[TimingType::Enter0 as usize]);
+            self.add_cycles(CYCLES_V30[TimingType::Enter0 as usize]);
         } else if level == 1 {
-            self.add_cycles(CYCLES_80186[TimingType::Enter1 as usize]);
+            self.add_cycles(CYCLES_V30[TimingType::Enter1 as usize]);
         } else {
-            self.add_cycles(CYCLES_80186[TimingType::EnterBase as usize]);
-            self.add_cycles(CYCLES_80186[TimingType::EnterCount as usize] * level);
+            self.add_cycles(CYCLES_V30[TimingType::EnterBase as usize]);
+            self.add_cycles(CYCLES_V30[TimingType::EnterCount as usize] * (level - 1));
         }
         self.push(databus, self.regs[REG_BP]);
         let frame_temp = self.regs[REG_SP];
@@ -755,7 +669,7 @@ impl Cpu {
         /* LEAVE (80186+) */
         self.regs[REG_SP] = self.regs[REG_BP];
         self.regs[REG_BP] = self.pop(databus);
-        self.add_cycles(CYCLES_80186[TimingType::Leave as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::Leave as usize]);
     }
     #[inline]
     pub fn xCA(&mut self, databus: &mut DataBus) {
@@ -764,20 +678,20 @@ impl Cpu {
         self.ip = self.pop(databus);
         self.seg_regs[REG_CS] = self.pop(databus);
         self.regs[REG_SP] = self.regs[REG_SP].wrapping_add(pop_bytes);
-        self.add_cycles(CYCLES_80186[TimingType::RetFarImm as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::RetFarImm as usize]);
     }
     #[inline]
     pub fn xCB(&mut self, databus: &mut DataBus) {
         /* RETF */
         self.ip = self.pop(databus);
         self.seg_regs[REG_CS] = self.pop(databus);
-        self.add_cycles(CYCLES_80186[TimingType::RetFar as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::RetFar as usize]);
     }
     #[inline]
     pub fn xCC(&mut self, databus: &mut DataBus) {
         /* INT 3 */
         self.int_call(databus, 3);
-        self.add_cycles(CYCLES_80186[TimingType::Int3 as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::Int3 as usize]);
     }
     #[inline]
     pub fn xCD(&mut self, databus: &mut DataBus) {
@@ -785,16 +699,16 @@ impl Cpu {
         let int_num = databus.read_segment_u8(self.seg_regs[REG_CS], self.ip);
         self.step_ip(1);
         self.int_call(databus, int_num);
-        self.add_cycles(CYCLES_80186[TimingType::IntImm as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::IntImm as usize]);
     }
     #[inline]
     pub fn xCE(&mut self, databus: &mut DataBus) {
         /* INTO */
         if self.of != 0 {
             self.int_call(databus, 4);
-            self.add_cycles(CYCLES_80186[TimingType::IntoT as usize]);
+            self.add_cycles(CYCLES_V30[TimingType::IntoT as usize]);
         } else {
-            self.add_cycles(CYCLES_80186[TimingType::IntoNt as usize]);
+            self.add_cycles(CYCLES_V30[TimingType::IntoNt as usize]);
         }
     }
     #[inline]
@@ -804,7 +718,7 @@ impl Cpu {
         self.seg_regs[REG_CS] = self.pop(databus);
         let v = self.pop(databus);
         self.parse_flags_word(v);
-        self.add_cycles(CYCLES_80186[TimingType::Iret as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::Iret as usize]);
     }
     #[inline]
     pub fn xD0(&mut self, databus: &mut DataBus) {
@@ -814,8 +728,8 @@ impl Cpu {
         let v = self.op_group2_8(val, 1);
         self.write_rm_8(databus, self.rm, v);
         self.add_cycles_m(
-            CYCLES_80186[TimingType::RotReg1 as usize],
-            CYCLES_80186[TimingType::RotM8_1 as usize],
+            CYCLES_V30[TimingType::RotReg1 as usize],
+            CYCLES_V30[TimingType::RotM8_1 as usize],
         );
     }
     #[inline]
@@ -826,84 +740,74 @@ impl Cpu {
         let v = self.op_group2_16(val, 1);
         self.write_rm_16(databus, self.rm, v);
         self.add_cycles_m(
-            CYCLES_80186[TimingType::RotReg1 as usize],
-            CYCLES_80186[TimingType::RotM16_1 as usize],
+            CYCLES_V30[TimingType::RotReg1 as usize],
+            CYCLES_V30[TimingType::RotM16_1 as usize],
         );
     }
     #[inline]
     pub fn xD2(&mut self, databus: &mut DataBus) {
-        /* GRP2 Eb cpu->regs.byteregs[regcl] */
+        /* D2 GRP2 Eb CL (V30: unmasked 8-bit count) */
         self.mod_reg_rm(databus);
         let val = self.read_rm_8(databus, self.rm);
         let cl = self.reg8(REG_CL);
         let v = self.op_group2_8(val, cl);
         self.write_rm_8(databus, self.rm, v);
         self.add_cycles_m(
-            CYCLES_80186[TimingType::RotRegBase as usize],
-            CYCLES_80186[TimingType::RotM8Base as usize],
+            CYCLES_V30[TimingType::RotRegBase as usize],
+            CYCLES_V30[TimingType::RotM8Base as usize],
         );
-        self.add_cycles(CYCLES_80186[TimingType::RotRegBit as usize] * ((cl & 0x1f) as u64));
+        self.add_cycles(CYCLES_V30[TimingType::RotRegBit as usize] * (cl as u64));
     }
     #[inline]
     pub fn xD3(&mut self, databus: &mut DataBus) {
-        /* GRP2 Ev cpu->regs.byteregs[regcl] */
+        /* D3 GRP2 Ev CL (V30: unmasked 8-bit count) */
         self.mod_reg_rm(databus);
         let val = self.read_rm_16(databus, self.rm);
         let cl = self.reg8(REG_CL);
         let v = self.op_group2_16(val, cl);
         self.write_rm_16(databus, self.rm, v);
         self.add_cycles_m(
-            CYCLES_80186[TimingType::RotRegBase as usize],
-            CYCLES_80186[TimingType::RotM16Base as usize],
+            CYCLES_V30[TimingType::RotRegBase as usize],
+            CYCLES_V30[TimingType::RotM16Base as usize],
         );
-        self.add_cycles(CYCLES_80186[TimingType::RotRegBit as usize] * ((cl & 0x1f) as u64));
+        self.add_cycles(CYCLES_V30[TimingType::RotRegBit as usize] * (cl as u64));
     }
-    pub fn xD4(&mut self, databus: &mut DataBus) {
-        /* AAM I0 */
-        let base = databus.read_segment_u8(self.seg_regs[REG_CS], self.ip) as u16;
+    pub fn xD4(&mut self, _databus: &mut DataBus) {
         self.step_ip(1);
-        if base == 0 {
-            self.raise_fault(databus, 0); /* division by zero (#DE) */
-            return;
-        }
-        self.set_reg8(REG_AH, (self.reg8(REG_AL) as u16 / base) as u8);
-        self.set_reg8(REG_AL, (self.reg8(REG_AL) as u16 % base) as u8);
-        self.flag_szp8(self.reg8(REG_AL));
-        self.add_cycles(CYCLES_80186[TimingType::Aam as usize]);
+        let al = self.reg8(REG_AL);
+        self.set_reg8(REG_AH, al / 10);
+        self.set_reg8(REG_AL, al % 10);
+        self.flag_szp16(self.regs[REG_AX]);
+        self.add_cycles(CYCLES_V30[TimingType::Aam as usize]);
     }
-    pub fn xD5(&mut self, databus: &mut DataBus) {
-        /* AAD I0 */
-        let base = databus.read_segment_u8(self.seg_regs[REG_CS], self.ip) as u16;
+    pub fn xD5(&mut self, _databus: &mut DataBus) {
+        /* D5 AAD / CVTDB (NEC V30: immediate byte is ignored, base is always 10) */
         self.step_ip(1);
-        let v1 = self.reg8(REG_AH) as u16;
-        let v2 = self.reg8(REG_AL) as u16;
-        self.set_reg8(
-            REG_AL,
-            (v1.wrapping_mul(base).wrapping_add(v2) & 0xFF) as u8,
-        );
+        let v1 = self.reg8(REG_AH);
+        let v2 = self.reg8(REG_AL);
+        let res = v1.wrapping_mul(10).wrapping_add(v2);
+        self.set_reg8(REG_AL, res);
         self.set_reg8(REG_AH, 0);
-        self.flag_szp8(self.reg8(REG_AL));
-        self.add_cycles(CYCLES_80186[TimingType::Aad as usize]);
+        self.flag_szp8(res);
+        self.add_cycles(CYCLES_V30[TimingType::Aad as usize]);
     }
     #[inline]
-    pub fn xD6(&mut self) {
-        /* SALC */
-        /* D6 XLAT on V20/V30, SALC on 8086/8088 */
-        self.set_reg8(REG_AL, if self.cf == 1 { 0xFF } else { 0 });
-        self.add_cycles(CYCLES_80186[TimingType::AluRr8 as usize]);
+    pub fn xD6(&mut self, databus: &mut DataBus) {
+        /* D6 XLAT alias on NEC V20/V30 (NOT Intel SALC) */
+        self.xD7(databus);
     }
     #[inline]
     pub fn xD7(&mut self, databus: &mut DataBus) {
         /* XLAT */
         let off = self.regs[REG_BX].wrapping_add(self.reg8(REG_AL) as u16);
         self.set_reg8(REG_AL, databus.read_segment_u8(self.use_seg, off));
-        self.add_cycles(CYCLES_80186[TimingType::Xlat as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::Xlat as usize]);
     }
     #[inline]
     pub fn xD8_DF(&mut self, databus: &mut DataBus) {
         /* escape to x87 FPU (unsupported) */
         self.mod_reg_rm(databus);
-        self.add_cycles(CYCLES_80186[TimingType::Nop as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::Nop as usize]);
     }
     #[inline]
     pub fn xE0(&mut self, databus: &mut DataBus) {
@@ -913,9 +817,9 @@ impl Cpu {
         self.regs[REG_CX] = self.regs[REG_CX].wrapping_sub(1);
         if (self.regs[REG_CX] != 0) && (self.zf == 0) {
             self.ip = self.ip.wrapping_add(rel);
-            self.add_cycles(CYCLES_80186[TimingType::LoopT as usize]);
+            self.add_cycles(CYCLES_V30[TimingType::LoopT as usize]);
         } else {
-            self.add_cycles(CYCLES_80186[TimingType::LoopNt as usize]);
+            self.add_cycles(CYCLES_V30[TimingType::LoopNt as usize]);
         }
     }
     #[inline]
@@ -926,9 +830,9 @@ impl Cpu {
         self.regs[REG_CX] = self.regs[REG_CX].wrapping_sub(1);
         if (self.regs[REG_CX] != 0) && (self.zf != 0) {
             self.ip = self.ip.wrapping_add(rel);
-            self.add_cycles(CYCLES_80186[TimingType::LoopeT as usize]);
+            self.add_cycles(CYCLES_V30[TimingType::LoopeT as usize]);
         } else {
-            self.add_cycles(CYCLES_80186[TimingType::LoopeNt as usize]);
+            self.add_cycles(CYCLES_V30[TimingType::LoopeNt as usize]);
         }
     }
     #[inline]
@@ -939,9 +843,9 @@ impl Cpu {
         self.regs[REG_CX] = self.regs[REG_CX].wrapping_sub(1);
         if self.regs[REG_CX] != 0 {
             self.ip = self.ip.wrapping_add(rel);
-            self.add_cycles(CYCLES_80186[TimingType::LoopT as usize]);
+            self.add_cycles(CYCLES_V30[TimingType::LoopT as usize]);
         } else {
-            self.add_cycles(CYCLES_80186[TimingType::LoopNt as usize]);
+            self.add_cycles(CYCLES_V30[TimingType::LoopNt as usize]);
         }
     }
     #[inline]
@@ -951,9 +855,9 @@ impl Cpu {
         self.step_ip(1);
         if self.regs[REG_CX] == 0 {
             self.ip = self.ip.wrapping_add(rel);
-            self.add_cycles(CYCLES_80186[TimingType::JcxzT as usize]);
+            self.add_cycles(CYCLES_V30[TimingType::JcxzT as usize]);
         } else {
-            self.add_cycles(CYCLES_80186[TimingType::JcxzNt as usize]);
+            self.add_cycles(CYCLES_V30[TimingType::JcxzNt as usize]);
         }
     }
     #[inline]
@@ -962,7 +866,7 @@ impl Cpu {
         let port = databus.read_segment_u8(self.seg_regs[REG_CS], self.ip) as u16;
         self.step_ip(1);
         self.set_reg8(REG_AL, databus.read_port_u8(port));
-        self.add_cycles(CYCLES_80186[TimingType::InImm8 as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::InImm8 as usize]);
     }
     #[inline]
     pub fn xE5(&mut self, databus: &mut DataBus) {
@@ -970,7 +874,7 @@ impl Cpu {
         let port = databus.read_segment_u8(self.seg_regs[REG_CS], self.ip) as u16;
         self.step_ip(1);
         self.regs[REG_AX] = databus.read_port_u16(port);
-        self.add_cycles(CYCLES_80186[TimingType::InImm16 as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::InImm16 as usize]);
     }
     #[inline]
     pub fn xE6(&mut self, databus: &mut DataBus) {
@@ -978,7 +882,7 @@ impl Cpu {
         let port = databus.read_segment_u8(self.seg_regs[REG_CS], self.ip) as u16;
         self.step_ip(1);
         databus.write_port_u8(port, self.reg8(REG_AL));
-        self.add_cycles(CYCLES_80186[TimingType::OutImm8 as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::OutImm8 as usize]);
     }
     #[inline]
     pub fn xE7(&mut self, databus: &mut DataBus) {
@@ -986,7 +890,7 @@ impl Cpu {
         let port = databus.read_segment_u8(self.seg_regs[REG_CS], self.ip) as u16;
         self.step_ip(1);
         databus.write_port_u16(port, self.regs[REG_AX]);
-        self.add_cycles(CYCLES_80186[TimingType::OutImm16 as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::OutImm16 as usize]);
     }
     #[inline]
     pub fn xE8(&mut self, databus: &mut DataBus) {
@@ -995,7 +899,7 @@ impl Cpu {
         self.step_ip(2);
         self.push(databus, self.ip);
         self.ip = self.ip.wrapping_add(rel);
-        self.add_cycles(CYCLES_80186[TimingType::CallNear as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::CallNear as usize]);
     }
     #[inline]
     pub fn xE9(&mut self, databus: &mut DataBus) {
@@ -1003,7 +907,7 @@ impl Cpu {
         let rel = databus.read_segment_u16(self.seg_regs[REG_CS], self.ip);
         self.step_ip(2);
         self.ip = self.ip.wrapping_add(rel);
-        self.add_cycles(CYCLES_80186[TimingType::JmpNear as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::JmpNear as usize]);
     }
     #[inline]
     pub fn xEA(&mut self, databus: &mut DataBus) {
@@ -1013,7 +917,7 @@ impl Cpu {
         let new_cs = databus.read_segment_u16(self.seg_regs[REG_CS], self.ip);
         self.ip = new_ip;
         self.seg_regs[REG_CS] = new_cs;
-        self.add_cycles(CYCLES_80186[TimingType::JmpFar as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::JmpFar as usize]);
     }
     #[inline]
     pub fn xEB(&mut self, databus: &mut DataBus) {
@@ -1021,52 +925,53 @@ impl Cpu {
         let rel = Self::sign_ext(databus.read_segment_u8(self.seg_regs[REG_CS], self.ip)) as u16;
         self.step_ip(1);
         self.ip = self.ip.wrapping_add(rel);
-        self.add_cycles(CYCLES_80186[TimingType::JmpShort as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::JmpShort as usize]);
     }
     #[inline]
     pub fn xEC(&mut self, databus: &mut DataBus) {
         /* IN self.regs.byte_regs[regal] regdx */
         let port = self.regs[REG_DX];
         self.set_reg8(REG_AL, databus.read_port_u8(port));
-        self.add_cycles(CYCLES_80186[TimingType::InDx8 as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::InDx8 as usize]);
     }
     #[inline]
     pub fn xED(&mut self, databus: &mut DataBus) {
         /* IN eAX regdx */
         let port = self.regs[REG_DX];
         self.regs[REG_AX] = databus.read_port_u16(port);
-        self.add_cycles(CYCLES_80186[TimingType::InDx16 as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::InDx16 as usize]);
     }
     #[inline]
     pub fn xEE(&mut self, databus: &mut DataBus) {
         /* OUT regdx self.regs.byte_regs[regal] */
         let port = self.regs[REG_DX];
         databus.write_port_u8(port, self.reg8(REG_AL));
-        self.add_cycles(CYCLES_80186[TimingType::OutDx8 as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::OutDx8 as usize]);
     }
     #[inline]
     pub fn xEF(&mut self, databus: &mut DataBus) {
         /* OUT regdx eAX */
         let port = self.regs[REG_DX];
         databus.write_port_u16(port, self.regs[REG_AX]);
-        self.add_cycles(CYCLES_80186[TimingType::OutDx16 as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::OutDx16 as usize]);
     }
     #[inline]
     pub fn xF0(&mut self) {
-        /* LOCK */
-        self.add_cycles(CYCLES_80186[TimingType::Nop as usize]);
+        /* F0 LOCK / BUSLOCK prefix */
+        self.skip_intr = true;
+        self.add_cycles(CYCLES_V30[TimingType::Override as usize]);
     }
     #[inline]
     pub fn xF4(&mut self) {
         /* HLT */
         self.hlt_state = true;
-        self.add_cycles(CYCLES_80186[TimingType::Hlt as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::Hlt as usize]);
     }
     #[inline]
     pub fn xF5(&mut self) {
         /* CMC */
         self.cf = if self.cf == 0 { 1 } else { 0 };
-        self.add_cycles(CYCLES_80186[TimingType::FlagOps as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::FlagOps as usize]);
     }
     #[inline]
     pub fn xF6(&mut self, databus: &mut DataBus) {
@@ -1079,8 +984,8 @@ impl Cpu {
                 self.flag_log8(oper1 & databus.read_segment_u8(self.seg_regs[REG_CS], self.ip));
                 self.ip = self.ip.wrapping_add(1);
                 self.add_cycles_m(
-                    CYCLES_80186[TimingType::AluRi8 as usize],
-                    CYCLES_80186[TimingType::AluMi8Ro as usize],
+                    CYCLES_V30[TimingType::AluRi8 as usize],
+                    CYCLES_V30[TimingType::AluMi8Ro as usize],
                 );
             }
             2 => {
@@ -1088,8 +993,8 @@ impl Cpu {
                 let res = !oper1;
                 self.write_rm_8(databus, self.rm, res);
                 self.add_cycles_m(
-                    CYCLES_80186[TimingType::NegnotR8 as usize],
-                    CYCLES_80186[TimingType::NegnotM8 as usize],
+                    CYCLES_V30[TimingType::NegnotR8 as usize],
+                    CYCLES_V30[TimingType::NegnotM8 as usize],
                 );
             }
             3 => {
@@ -1099,15 +1004,14 @@ impl Cpu {
                 self.cf = if res == 0 { 0 } else { 1 };
                 self.write_rm_8(databus, self.rm, res);
                 self.add_cycles_m(
-                    CYCLES_80186[TimingType::NegnotR8 as usize],
-                    CYCLES_80186[TimingType::NegnotM8 as usize],
+                    CYCLES_V30[TimingType::NegnotR8 as usize],
+                    CYCLES_V30[TimingType::NegnotM8 as usize],
                 );
             }
             4 => {
-                /* MUL */
+                /* MUL r/m8 (V30: preserves SF/ZF/PF/AF, updates only CF/OF) */
                 let prod = oper1 as u32 * self.reg8(REG_AL) as u32;
                 self.regs[REG_AX] = (prod & 0xFFFF) as u16;
-                self.flag_szp8(prod as u8);
                 if self.reg8(REG_AH) != 0 {
                     self.cf = 1;
                     self.of = 1;
@@ -1116,40 +1020,39 @@ impl Cpu {
                     self.of = 0;
                 }
                 self.add_cycles_m(
-                    CYCLES_80186[TimingType::MulR8 as usize],
-                    CYCLES_80186[TimingType::MulM8 as usize],
+                    CYCLES_V30[TimingType::MulR8 as usize],
+                    CYCLES_V30[TimingType::MulM8 as usize],
                 );
             }
             5 => {
-                /* IMUL */
+                /* IMUL r/m8 (V30: preserves SF/ZF/PF/AF, updates only CF/OF) */
                 let op1 = self.reg8(REG_AL) as i8 as i16;
                 let op2 = oper1 as i8 as i16;
                 let prod = op1 * op2;
                 let res8 = prod as i8;
                 self.regs[REG_AX] = prod as u16;
-                self.flag_szp8(res8 as u8);
                 let overflow = prod != res8 as i16;
                 self.cf = overflow as u8;
                 self.of = overflow as u8;
                 self.add_cycles_m(
-                    CYCLES_80186[TimingType::ImulR8 as usize],
-                    CYCLES_80186[TimingType::ImulM8 as usize],
+                    CYCLES_V30[TimingType::ImulR8 as usize],
+                    CYCLES_V30[TimingType::ImulM8 as usize],
                 );
             }
             6 => {
                 /* DIV */
                 self.op_div_8(databus, self.regs[REG_AX], oper1);
                 self.add_cycles_m(
-                    CYCLES_80186[TimingType::DivR8 as usize],
-                    CYCLES_80186[TimingType::DivM8 as usize],
+                    CYCLES_V30[TimingType::DivR8 as usize],
+                    CYCLES_V30[TimingType::DivM8 as usize],
                 );
             }
             7 => {
                 /* IDIV */
                 self.op_idiv_8(databus, self.regs[REG_AX], oper1);
                 self.add_cycles_m(
-                    CYCLES_80186[TimingType::IdivR8 as usize],
-                    CYCLES_80186[TimingType::IdivM8 as usize],
+                    CYCLES_V30[TimingType::IdivR8 as usize],
+                    CYCLES_V30[TimingType::IdivM8 as usize],
                 );
             }
             _ => {}
@@ -1166,8 +1069,8 @@ impl Cpu {
                 self.flag_log16(oper1 & databus.read_segment_u16(self.seg_regs[REG_CS], self.ip));
                 self.ip = self.ip.wrapping_add(2);
                 self.add_cycles_m(
-                    CYCLES_80186[TimingType::AluRi16 as usize],
-                    CYCLES_80186[TimingType::AluMi16Ro as usize],
+                    CYCLES_V30[TimingType::AluRi16 as usize],
+                    CYCLES_V30[TimingType::AluMi16Ro as usize],
                 );
             }
             2 => {
@@ -1175,8 +1078,8 @@ impl Cpu {
                 let res = !oper1;
                 self.write_rm_16(databus, self.rm, res);
                 self.add_cycles_m(
-                    CYCLES_80186[TimingType::NegnotR16 as usize],
-                    CYCLES_80186[TimingType::NegnotM16 as usize],
+                    CYCLES_V30[TimingType::NegnotR16 as usize],
+                    CYCLES_V30[TimingType::NegnotM16 as usize],
                 );
             }
             3 => {
@@ -1186,16 +1089,15 @@ impl Cpu {
                 self.cf = if res != 0 { 1 } else { 0 };
                 self.write_rm_16(databus, self.rm, res);
                 self.add_cycles_m(
-                    CYCLES_80186[TimingType::NegnotR16 as usize],
-                    CYCLES_80186[TimingType::NegnotM16 as usize],
+                    CYCLES_V30[TimingType::NegnotR16 as usize],
+                    CYCLES_V30[TimingType::NegnotM16 as usize],
                 );
             }
             4 => {
-                /* mul */
+                /* MUL r/m16 (V30: preserves SF/ZF/PF/AF, updates only CF/OF) */
                 let prod = oper1 as u32 * self.regs[REG_AX] as u32;
                 self.regs[REG_AX] = (prod & 0xffff) as u16;
                 self.regs[REG_DX] = (prod >> 16) as u16;
-                self.flag_szp16(prod as u16);
                 if self.regs[REG_DX] != 0 {
                     self.cf = 1;
                     self.of = 1;
@@ -1204,8 +1106,8 @@ impl Cpu {
                     self.of = 0;
                 }
                 self.add_cycles_m(
-                    CYCLES_80186[TimingType::MulR16 as usize],
-                    CYCLES_80186[TimingType::MulM16 as usize],
+                    CYCLES_V30[TimingType::MulR16 as usize],
+                    CYCLES_V30[TimingType::MulM16 as usize],
                 );
             }
             5 => {
@@ -1232,8 +1134,8 @@ impl Cpu {
                     self.of = 1;
                 }
                 self.add_cycles_m(
-                    CYCLES_80186[TimingType::ImulR16 as usize],
-                    CYCLES_80186[TimingType::ImulM16 as usize],
+                    CYCLES_V30[TimingType::ImulR16 as usize],
+                    CYCLES_V30[TimingType::ImulM16 as usize],
                 );
             }
             6 => {
@@ -1244,8 +1146,8 @@ impl Cpu {
                     oper1,
                 );
                 self.add_cycles_m(
-                    CYCLES_80186[TimingType::DivR16 as usize],
-                    CYCLES_80186[TimingType::DivM16 as usize],
+                    CYCLES_V30[TimingType::DivR16 as usize],
+                    CYCLES_V30[TimingType::DivM16 as usize],
                 );
             }
             7 => {
@@ -1256,8 +1158,8 @@ impl Cpu {
                     oper1,
                 );
                 self.add_cycles_m(
-                    CYCLES_80186[TimingType::IdivR16 as usize],
-                    CYCLES_80186[TimingType::IdivM16 as usize],
+                    CYCLES_V30[TimingType::IdivR16 as usize],
+                    CYCLES_V30[TimingType::IdivM16 as usize],
                 );
             }
             _ => {}
@@ -1267,44 +1169,51 @@ impl Cpu {
     pub fn xF8(&mut self) {
         /* CLC */
         self.cf = 0;
-        self.add_cycles(CYCLES_80186[TimingType::FlagOps as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::FlagOps as usize]);
     }
     #[inline]
     pub fn xF9(&mut self) {
         /* STC */
         self.cf = 1;
-        self.add_cycles(CYCLES_80186[TimingType::FlagOps as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::FlagOps as usize]);
     }
     #[inline]
     pub fn xFA(&mut self) {
         /* CLI */
         self.ifl = 0;
-        self.add_cycles(CYCLES_80186[TimingType::FlagOps as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::FlagOps as usize]);
     }
     #[inline]
     pub fn xFB(&mut self) {
         /* STI */
         self.ifl = 1;
         self.skip_intr = true;
-        self.add_cycles(CYCLES_80186[TimingType::FlagOps as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::FlagOps as usize]);
     }
     #[inline]
     pub fn xFC(&mut self) {
         /* CLD */
         self.df = 0;
-        self.add_cycles(CYCLES_80186[TimingType::FlagOps as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::FlagOps as usize]);
     }
     #[inline]
     pub fn xFD(&mut self) {
         /* STD */
         self.df = 1;
-        self.add_cycles(CYCLES_80186[TimingType::FlagOps as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::FlagOps as usize]);
     }
     pub fn xFE(&mut self, databus: &mut DataBus) {
         /* GRP4 Eb */
         self.mod_reg_rm(databus);
         if self.reg >= 2 {
-            self.raise_fault(databus, 6);
+            #[cfg(debug_assertions)]
+            log::warn!(
+                "V30 undefined 0xFE /{} at {:04X}:{:04X}",
+                self.reg,
+                self.seg_regs[REG_CS],
+                self.first_ip
+            );
+            self.add_cycles(CYCLES_V30[TimingType::Nop as usize]);
             return;
         }
         let oper1 = self.read_rm_8(databus, self.rm);
@@ -1317,8 +1226,8 @@ impl Cpu {
         self.cf = old_cf;
         self.write_rm_8(databus, self.rm, res);
         self.add_cycles_m(
-            CYCLES_80186[TimingType::IncdecR8 as usize],
-            CYCLES_80186[TimingType::IncdecM8 as usize],
+            CYCLES_V30[TimingType::IncdecR8 as usize],
+            CYCLES_V30[TimingType::IncdecM8 as usize],
         );
     }
     #[inline]
@@ -1326,7 +1235,13 @@ impl Cpu {
         /* GRP5 Ev */
         self.mod_reg_rm(databus);
         if self.reg == 7 {
-            self.raise_fault(databus, 6);
+            #[cfg(debug_assertions)]
+            log::warn!(
+                "V30 undefined 0xFF /7 at {:04X}:{:04X}",
+                self.seg_regs[REG_CS],
+                self.first_ip
+            );
+            self.add_cycles(CYCLES_V30[TimingType::Nop as usize]);
             return;
         }
         let oper1 = self.read_rm_16(databus, self.rm);
@@ -1338,8 +1253,8 @@ impl Cpu {
                 self.cf = old_cf;
                 self.write_rm_16(databus, self.rm, res);
                 self.add_cycles_m(
-                    CYCLES_80186[TimingType::IncdecR16 as usize],
-                    CYCLES_80186[TimingType::IncdecM16 as usize],
+                    CYCLES_V30[TimingType::IncdecR16 as usize],
+                    CYCLES_V30[TimingType::IncdecM16 as usize],
                 );
             }
             1 => {
@@ -1349,8 +1264,8 @@ impl Cpu {
                 self.cf = old_cf;
                 self.write_rm_16(databus, self.rm, res);
                 self.add_cycles_m(
-                    CYCLES_80186[TimingType::IncdecR16 as usize],
-                    CYCLES_80186[TimingType::IncdecM16 as usize],
+                    CYCLES_V30[TimingType::IncdecR16 as usize],
+                    CYCLES_V30[TimingType::IncdecM16 as usize],
                 );
             }
             2 => {
@@ -1358,8 +1273,8 @@ impl Cpu {
                 self.push(databus, self.ip);
                 self.ip = oper1;
                 self.add_cycles_m(
-                    CYCLES_80186[TimingType::CallR16 as usize],
-                    CYCLES_80186[TimingType::CallM16 as usize],
+                    CYCLES_V30[TimingType::CallR16 as usize],
+                    CYCLES_V30[TimingType::CallM16 as usize],
                 );
             }
             3 => {
@@ -1375,14 +1290,14 @@ impl Cpu {
                 self.push(databus, self.ip);
                 self.ip = new_ip;
                 self.seg_regs[REG_CS] = new_cs;
-                self.add_cycles(CYCLES_80186[TimingType::CallM32 as usize]);
+                self.add_cycles(CYCLES_V30[TimingType::CallM32 as usize]);
             }
             4 => {
                 /* jmp ev */
                 self.ip = oper1;
                 self.add_cycles_m(
-                    CYCLES_80186[TimingType::JmpR16 as usize],
-                    CYCLES_80186[TimingType::JmpM16 as usize],
+                    CYCLES_V30[TimingType::JmpR16 as usize],
+                    CYCLES_V30[TimingType::JmpM16 as usize],
                 );
             }
             5 => {
@@ -1394,14 +1309,19 @@ impl Cpu {
                 let v3 = databus.read8(self.ea.wrapping_add(2)) as u16;
                 let v4 = (databus.read8(self.ea.wrapping_add(3)) as u16) << 8;
                 self.seg_regs[REG_CS] = v3 | v4;
-                self.add_cycles(CYCLES_80186[TimingType::JmpM32 as usize]);
+                self.add_cycles(CYCLES_V30[TimingType::JmpM32 as usize]);
             }
             6 => {
-                /* push ev */
-                self.push(databus, oper1);
+                /* push ev (V30: PUSH SP pushes SP - 2) */
+                let val = if self.mode == 0b11 && self.rm == REG_SP as u8 {
+                    self.regs[REG_SP].wrapping_sub(2)
+                } else {
+                    oper1
+                };
+                self.push(databus, val);
                 self.add_cycles_m(
-                    CYCLES_80186[TimingType::PushR16 as usize],
-                    CYCLES_80186[TimingType::PushM16 as usize],
+                    CYCLES_V30[TimingType::PushR16 as usize],
+                    CYCLES_V30[TimingType::PushM16 as usize],
                 );
             }
             _ => {}

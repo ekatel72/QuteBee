@@ -135,7 +135,9 @@ impl Machine {
             self.cpu.set_use_seg(self.cpu.seg_regs(REG_DS));
             self.cpu.set_first_ip(self.cpu.ip());
 
+            const MAX_PREFIXES: u8 = 16;
             let mut opcode = 0;
+            let mut prefix_count: u8 = 0;
             let mut do_continue = false;
             while !do_continue {
                 opcode = self
@@ -153,9 +155,20 @@ impl Machine {
                     /* repetition prefix check */
                     0xF3 => self.cpu.xF3(),
                     0xF2 => self.cpu.xF2(),
+                    0x64 => self.cpu.x64(), // V30 REPNC
+                    0x65 => self.cpu.x65(), // V30 REPC
+                    /* bus lock prefix */
+                    0xF0 => self.cpu.xF0(),
                     _ => {
                         do_continue = true;
+                        continue;
                     }
+                }
+                prefix_count += 1;
+                if prefix_count >= MAX_PREFIXES {
+                    // Guard against pathological all-prefix memory regions without raising #UD
+                    opcode = 0x90;
+                    do_continue = true;
                 }
             }
             {
@@ -175,22 +188,7 @@ impl Machine {
                     0xC => self.cpu.x0C(&mut self.data_bus),
                     0xD => self.cpu.x0D(&mut self.data_bus),
                     0xE => self.cpu.x0E(&mut self.data_bus),
-                    0x0F => {
-                        #[cfg(debug_assertions)]
-                        {
-                            let second = self
-                                .data_bus
-                                .read_segment_u8(self.cpu.seg_regs(REG_CS), self.cpu.ip());
-                            log::warn!(
-                                "80286/80386 two-byte opcode 0x0F {:02X} ({}) at {:04X}:{:04X}",
-                                second,
-                                Self::describe_0f_opcode(second),
-                                self.cpu.seg_regs(REG_CS),
-                                self.cpu.first_ip()
-                            );
-                        }
-                        self.cpu.raise_fault(&mut self.data_bus, 6);
-                    }
+                    0x0F => self.cpu.x0F(&mut self.data_bus),
                     0x10 => self.cpu.x10(&mut self.data_bus),
                     0x11 => self.cpu.x11(&mut self.data_bus),
                     0x12 => self.cpu.x12(&mut self.data_bus),
@@ -255,23 +253,18 @@ impl Machine {
                     0x60 => self.cpu.x60(&mut self.data_bus),
                     0x61 => self.cpu.x61(&mut self.data_bus),
                     0x62 => self.cpu.x62(&mut self.data_bus),
-                    0x66 => {
+                    0x63 | 0x66 | 0x67 | 0xF1 => {
+                        // NEC V30: reserved / undefined opcodes act as NOP (no INT 6 / #UD)
                         #[cfg(debug_assertions)]
-                        log::warn!(
-                            "80286/80386 operand-size prefix (0x66) at {:04X}:{:04X}",
-                            self.cpu.seg_regs(REG_CS),
-                            self.cpu.first_ip()
-                        );
-                        self.cpu.raise_fault(&mut self.data_bus, 6);
-                    }
-                    0x67 => {
-                        #[cfg(debug_assertions)]
-                        log::warn!(
-                            "80286/80386 address-size prefix (0x67) at {:04X}:{:04X}",
-                            self.cpu.seg_regs(REG_CS),
-                            self.cpu.first_ip()
-                        );
-                        self.cpu.raise_fault(&mut self.data_bus, 6);
+                        if LOGGING_ENABLED.load(Ordering::Relaxed) {
+                            log::warn!(
+                                "V30 undefined opcode {:02X}h at {:04X}:{:04X}",
+                                opcode,
+                                self.cpu.seg_regs(REG_CS),
+                                self.cpu.first_ip()
+                            );
+                        }
+                        self.cpu.add_cycles(2);
                     }
                     0x68 => self.cpu.x68(&mut self.data_bus),
                     0x69 => self.cpu.x69(&mut self.data_bus),
@@ -359,7 +352,7 @@ impl Machine {
                     0xD3 => self.cpu.xD3(&mut self.data_bus),
                     0xD4 => self.cpu.xD4(&mut self.data_bus),
                     0xD5 => self.cpu.xD5(&mut self.data_bus),
-                    0xD6 => self.cpu.xD6(),
+                    0xD6 => self.cpu.xD6(&mut self.data_bus),
                     0xD7 => self.cpu.xD7(&mut self.data_bus),
                     0xD8..=0xDF => self.cpu.xD8_DF(&mut self.data_bus),
                     0xE0 => self.cpu.xE0(&mut self.data_bus),
@@ -378,7 +371,6 @@ impl Machine {
                     0xED => self.cpu.xED(&mut self.data_bus),
                     0xEE => self.cpu.xEE(&mut self.data_bus),
                     0xEF => self.cpu.xEF(&mut self.data_bus),
-                    0xF0 => self.cpu.xF0(),
                     0xF4 => self.cpu.xF4(),
                     0xF5 => self.cpu.xF5(),
                     0xF6 => self.cpu.xF6(&mut self.data_bus),
@@ -392,12 +384,11 @@ impl Machine {
                     0xFE => self.cpu.xFE(&mut self.data_bus),
                     0xFF => self.cpu.xFF(&mut self.data_bus),
                     _ => {
-                        self.cpu.raise_fault(&mut self.data_bus, 6); /* trip invalid opcode exception (#UD). */
-                        /* technically they aren't exactly like NOPs in most cases, but for our pursoses, that's accurate enough. */
+                        self.cpu.add_cycles(2);
                         #[cfg(debug_assertions)]
                         if LOGGING_ENABLED.load(Ordering::Relaxed) {
                             log::warn!(
-                                "Invalid opcode {:02X}h exception at {:04X}:{:04X}",
+                                "V30 unhandled opcode {:02X}h at {:04X}:{:04X}",
                                 opcode,
                                 self.cpu.seg_regs(REG_CS),
                                 self.cpu.first_ip()
@@ -480,35 +471,5 @@ impl Machine {
 
     fn min_cycles_between_keys(freq: u64) -> u64 {
         (MIN_KEY_SPACING_MS / 1000.0 * freq as f64) as u64
-    }
-
-    #[cfg(debug_assertions)]
-    fn describe_0f_opcode(second: u8) -> &'static str {
-        match second {
-            0x00 => "SLDT/STR/LLDT/LTR/VERR/VERW (286 protected)",
-            0x01 => "SGDT/SIDT/LGDT/LIDT/SMSW/LMSW (286 protected)",
-            0x02 => "LAR (286 protected)",
-            0x03 => "LSL (286 protected)",
-            0x06 => "CLTS (286 protected)",
-            0x08 => "INVD (486)",
-            0x09 => "WBINVD (486)",
-            0x0B => "UD2",
-            0x20..=0x23 => "MOV CR/DR/TR (386)",
-            0x30 => "WRMSR (Pentium)",
-            0x31 => "RDTSC (Pentium)",
-            0x32 => "RDMSR (Pentium)",
-            0x33 => "RDPMC (Pentium)",
-            0x80..=0x8F => "Jcc near (386)",
-            0x90..=0x9F => "SETcc (386)",
-            0xA0..=0xA3 => "PUSH FS/POP FS/CPUID/BT (386)",
-            0xA4..=0xA7 => "SHLD/SHRD (386)",
-            0xA8..=0xAB => "PUSH GS/POP GS/RSM/BS (386)",
-            0xAC..=0xAF => "SHRD/IMUL/CMPSx/SCASx (386)",
-            0xB0..=0xB7 => "CMPXCHG/XADD (486)",
-            0xB8..=0xBF => "BSF/BSR/MOVZX/MOVSX (386)",
-            0xC0..=0xC1 => "XADD (486)",
-            0xC8..=0xCF => "BSWAP (486)",
-            _ => "unknown 286/386 two-byte opcode",
-        }
     }
 }

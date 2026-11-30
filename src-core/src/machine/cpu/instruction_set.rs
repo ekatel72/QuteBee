@@ -4,11 +4,11 @@
 // Original work: Copyright (C) 2020 Mike Chambers (GPL-2.0-or-later).
 
 use super::cpu_state::{
-    Cpu, REG_AH, REG_AL, REG_AX, REG_BH, REG_BL, REG_BP, REG_BX, REG_CH, REG_CL, REG_CS, REG_DH,
-    REG_DI, REG_DL, REG_DX, REG_SI, REG_SP, REG_SS,
+    Cpu, REG_AH, REG_AL, REG_AX, REG_BH, REG_BL, REG_BP, REG_BX, REG_CH, REG_CL, REG_CS, REG_CX,
+    REG_DH, REG_DI, REG_DL, REG_DX, REG_SI, REG_SP, REG_SS, REP_C, REP_E, REP_NC, REP_NE, REP_NONE,
 };
 use crate::machine::{
-    cpu::{TimingType, CYCLES_80186},
+    cpu::{TimingType, CYCLES_V30},
     data_bus::DataBus,
     modules::disk::bios_disk_hle,
 };
@@ -35,7 +35,7 @@ const PARITY: [u8; 0x100] = [
     0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 0, 1,
 ];
 
-const INTCALL_CYCLES: u64 = 44;
+const INTCALL_CYCLES: u64 = 50;
 
 impl Cpu {
     pub(crate) fn mod_reg_rm(&mut self, data_bus: &mut DataBus) {
@@ -77,6 +77,8 @@ impl Cpu {
 
     pub(crate) fn int_call(&mut self, data_bus: &mut DataBus, int_num: u8) {
         self.add_cycles(INTCALL_CYCLES);
+        /* For PC-98 mode implementation, since it must pass through the physical BIOS's IVT,
+        the following XT HLE hooks will be branched (or routed) based on the machine type */
         match int_num {
             0x13 => {
                 bios_disk_hle::handle_int_13h(self, data_bus);
@@ -98,11 +100,7 @@ impl Cpu {
         self.set_ip(ip);
         self.set_ifl(0);
         self.set_tf(0);
-    }
-
-    pub(crate) fn raise_fault(&mut self, data_bus: &mut DataBus, int_num: u8) {
-        self.set_ip(self.first_ip());
-        self.int_call(data_bus, int_num);
+        self.md = 1; // V30: interrupt always enters Native V30 mode
     }
 
     pub(crate) fn push(&mut self, data_bus: &mut DataBus, push_val: u16) {
@@ -347,7 +345,6 @@ impl Cpu {
     }
 
     pub(super) fn op_group2_16(&mut self, val: u16, count: u8) -> u16 {
-        let count = count & 0x1F;
         if count == 0 {
             return val;
         }
@@ -357,19 +354,18 @@ impl Cpu {
 
         match self.reg {
             0 => {
-                /* ROL r/m8 */
-                for _ in 1..=count as u32 {
+                /* ROL r/m16 */
+                for _ in 0..count {
                     self.cf = ((s & 0x8000) != 0) as u8;
-                    s <<= 1;
-                    s |= self.cf as u32
+                    s = ((s << 1) | (self.cf as u32)) & 0xFFFF;
                 }
                 if count == 1 {
                     self.of = (self.cf as u32 ^ ((s >> 15) & 1)) as u8;
                 }
             }
             1 => {
-                /* ROR r/m8 */
-                for _ in 1..=count as u32 {
+                /* ROR r/m16 */
+                for _ in 0..count {
                     self.cf = (s & 1) as u8;
                     s = (s >> 1) | ((self.cf as u32) << 15);
                 }
@@ -378,20 +374,19 @@ impl Cpu {
                 }
             }
             2 => {
-                /* RCL r/m8 */
-                for _ in 1..=count as u32 {
+                /* RCL r/m16 */
+                for _ in 0..count {
                     old_cf = self.cf as u32;
                     self.cf = ((s & 0x8000) != 0) as u8;
-                    s <<= 1;
-                    s |= old_cf;
+                    s = ((s << 1) | old_cf) & 0xFFFF;
                 }
                 if count == 1 {
                     self.of = (self.cf as u32 ^ ((s >> 15) & 1)) as u8;
                 }
             }
             3 => {
-                /* RCR r/m8 */
-                for _ in 1..=count as u32 {
+                /* RCR r/m16 */
+                for _ in 0..count {
                     old_cf = self.cf as u32;
                     self.cf = (s & 1) as u8;
                     s = (s >> 1) | (old_cf << 15);
@@ -401,37 +396,37 @@ impl Cpu {
                 }
             }
             4 | 6 => {
-                /* SHL r/m16 */
-                for _ in 1..=count as u32 {
+                /* SHL / SAL r/m16 */
+                for _ in 0..count {
                     self.cf = ((s & 0x8000) != 0) as u8;
                     s = (s << 1) & 0xFFFF;
                 }
                 if count == 1 {
-                    self.of = (self.cf as u32 != (s >> 15)) as u8;
+                    self.of = (self.cf as u32 != ((s >> 15) & 1)) as u8;
                 }
                 self.flag_szp16(s as u16);
             }
             5 => {
-                /* SHR r/m8 */
-                self.of = if count == 1 && (s & 0x8000) != 0 {
-                    1
-                } else {
-                    0
-                };
-                for _ in 1..=count as u32 {
+                /* SHR r/m16 */
+                if count == 1 {
+                    self.of = ((s & 0x8000) != 0) as u8;
+                }
+                for _ in 0..count {
                     self.cf = (s & 1) as u8;
                     s >>= 1;
                 }
                 self.flag_szp16(s as u16);
             }
             7 => {
-                /* SAR r/m8 */
-                for _ in 1..=count as u32 {
+                /* SAR r/m16 */
+                for _ in 0..count {
                     msb = s & 0x8000;
                     self.cf = (s & 1) as u8;
                     s = (s >> 1) | msb;
                 }
-                self.of = 0;
+                if count == 1 {
+                    self.of = 0;
+                }
                 self.flag_szp16(s as u16);
             }
             _ => {}
@@ -440,7 +435,6 @@ impl Cpu {
     }
 
     pub(super) fn op_group2_8(&mut self, val: u8, count: u8) -> u8 {
-        let count = count & 0x1F;
         if count == 0 {
             return val;
         }
@@ -451,38 +445,30 @@ impl Cpu {
         match self.reg {
             0 => {
                 /* ROL r/m8 */
-                for _ in 1..=count as u16 {
-                    self.cf = if (s & 0x80) != 0 { 1 } else { 0 };
-                    s <<= 1;
-                    s |= self.cf as u16;
+                for _ in 0..count {
+                    self.cf = ((s & 0x80) != 0) as u8;
+                    s = ((s << 1) | (self.cf as u16)) & 0xFF;
                 }
-                self.of = if count == 1 {
-                    if ((s & 0x80) != 0) ^ (self.cf != 0) {
-                        1
-                    } else {
-                        0
-                    }
-                } else {
-                    0
-                };
+                if count == 1 {
+                    self.of = (self.cf as u16 ^ ((s >> 7) & 1)) as u8;
+                }
             }
             1 => {
                 /* ROR r/m8 */
-                for _ in 1..=count as u16 {
+                for _ in 0..count {
                     self.cf = (s & 1) as u8;
                     s = (s >> 1) | ((self.cf as u16) << 7);
                 }
                 if count == 1 {
-                    self.of = ((s >> 7) ^ ((s >> 6) & 1)) as u8;
+                    self.of = (((s >> 7) ^ ((s >> 6) & 1)) & 1) as u8;
                 }
             }
             2 => {
                 /* RCL r/m8 */
-                for _ in 1..=count as u16 {
+                for _ in 0..count {
                     old_cf = self.cf as u16;
-                    self.cf = if (s & 0x80) != 0 { 1 } else { 0 };
-                    s <<= 1;
-                    s |= old_cf;
+                    self.cf = ((s & 0x80) != 0) as u8;
+                    s = ((s << 1) | old_cf) & 0xFF;
                 }
                 if count == 1 {
                     self.of = (self.cf as u16 ^ ((s >> 7) & 1)) as u8;
@@ -490,34 +476,32 @@ impl Cpu {
             }
             3 => {
                 /* RCR r/m8 */
-                for _ in 1..=count as u16 {
+                for _ in 0..count {
                     old_cf = self.cf as u16;
                     self.cf = (s & 1) as u8;
                     s = (s >> 1) | (old_cf << 7);
                 }
                 if count == 1 {
-                    self.of = (((s >> 7) ^ ((s >> 6) & 1)) & 0xFF) as u8;
+                    self.of = (((s >> 7) ^ ((s >> 6) & 1)) & 1) as u8;
                 }
             }
             4 | 6 => {
-                /* SHL r/m8 */
-                for _ in 1..=count as u16 {
-                    self.cf = if (s & 0x80) != 0 { 1 } else { 0 };
+                /* SHL / SAL r/m8 */
+                for _ in 0..count {
+                    self.cf = ((s & 0x80) != 0) as u8;
                     s = (s << 1) & 0xFF;
                 }
                 if count == 1 {
-                    self.of = (self.cf as u16 != (s >> 7)) as u8;
+                    self.of = (self.cf as u16 != ((s >> 7) & 1)) as u8;
                 }
                 self.flag_szp8(s as u8);
             }
             5 => {
                 /* SHR r/m8 */
-                self.of = if (count == 1) && ((s & 0x80) != 0) {
-                    1
-                } else {
-                    0
-                };
-                for _ in 1..=count as u16 {
+                if count == 1 {
+                    self.of = ((s & 0x80) != 0) as u8;
+                }
+                for _ in 0..count {
                     self.cf = (s & 1) as u8;
                     s >>= 1;
                 }
@@ -525,12 +509,14 @@ impl Cpu {
             }
             7 => {
                 /* SAR r/m8 */
-                for _ in 1..=count as u16 {
+                for _ in 0..count {
                     msb = s & 0x80;
                     self.cf = (s & 1) as u8;
                     s = (s >> 1) | msb;
                 }
-                self.of = 0;
+                if count == 1 {
+                    self.of = 0;
+                }
                 self.flag_szp8(s as u8);
             }
             _ => {}
@@ -541,7 +527,7 @@ impl Cpu {
 
     pub(super) fn op_idiv_8(&mut self, data_bus: &mut DataBus, val_div: u16, divisor: u8) {
         if divisor == 0 {
-            self.raise_fault(data_bus, 0);
+            self.int_call(data_bus, 0);
             return;
         }
 
@@ -550,7 +536,7 @@ impl Cpu {
         let quotient = dividend / divisor;
         let remainder = dividend % divisor;
         if !(-128..=127).contains(&quotient) {
-            self.raise_fault(data_bus, 0);
+            self.int_call(data_bus, 0);
             return;
         }
 
@@ -560,12 +546,12 @@ impl Cpu {
 
     pub(super) fn op_div_8(&mut self, data_bus: &mut DataBus, val_div: u16, divisor: u8) {
         if divisor == 0 {
-            self.raise_fault(data_bus, 0);
+            self.int_call(data_bus, 0);
             return;
         }
 
         if (val_div / divisor as u16) > 0xFF {
-            self.raise_fault(data_bus, 0);
+            self.int_call(data_bus, 0);
             return;
         }
 
@@ -575,19 +561,19 @@ impl Cpu {
 
     pub(super) fn op_idiv_16(&mut self, data_bus: &mut DataBus, val_div: u32, divisor: u16) {
         if divisor == 0 {
-            self.raise_fault(data_bus, 0);
+            self.int_call(data_bus, 0);
             return;
         }
 
         let dividend = val_div as i32;
         let divisor = divisor as i16 as i32;
         if dividend == i32::MIN && divisor == -1 {
-            self.raise_fault(data_bus, 0);
+            self.int_call(data_bus, 0);
             return;
         }
         let quotient = dividend / divisor;
         if !(-32768..=32767).contains(&quotient) {
-            self.raise_fault(data_bus, 0);
+            self.int_call(data_bus, 0);
             return;
         }
 
@@ -597,12 +583,12 @@ impl Cpu {
 
     pub(super) fn op_div_16(&mut self, data_bus: &mut DataBus, val_div: u32, divisor: u16) {
         if divisor == 0 {
-            self.raise_fault(data_bus, 0);
+            self.int_call(data_bus, 0);
             return;
         }
 
         if (val_div / divisor as u32) > 0xFFFF {
-            self.raise_fault(data_bus, 0);
+            self.int_call(data_bus, 0);
             return;
         }
 
@@ -621,6 +607,7 @@ impl Cpu {
         self.ifl = ((tmp >> 9) & 1) as u8;
         self.df = ((tmp >> 10) & 1) as u8;
         self.of = ((tmp >> 11) & 1) as u8;
+        self.md = 1;
     }
 
     #[inline]
@@ -720,7 +707,7 @@ impl Cpu {
         let res = self.alu_add16(self.regs[reg], 1);
         self.cf = old_cf;
         self.regs[reg] = res;
-        self.add_cycles(CYCLES_80186[TimingType::IncdecR16 as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::IncdecR16 as usize]);
     }
 
     #[inline]
@@ -729,7 +716,7 @@ impl Cpu {
         let res = self.alu_sub16(self.regs[reg], 1);
         self.cf = old_cf;
         self.regs[reg] = res;
-        self.add_cycles(CYCLES_80186[TimingType::IncdecR16 as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::IncdecR16 as usize]);
     }
 
     #[inline]
@@ -741,20 +728,20 @@ impl Cpu {
             self.regs[reg]
         };
         self.push(databus, val);
-        self.add_cycles(CYCLES_80186[TimingType::PushR16 as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::PushR16 as usize]);
     }
 
     #[inline]
     pub(crate) fn pop_reg16(&mut self, databus: &mut DataBus, reg: usize) {
         let val = self.pop(databus);
         self.regs[reg] = val;
-        self.add_cycles(CYCLES_80186[TimingType::PopR16 as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::PopR16 as usize]);
     }
 
     #[inline]
     pub(crate) fn xchg_ax_reg16(&mut self, reg: usize) {
         self.regs.swap(REG_AX, reg);
-        self.add_cycles(CYCLES_80186[TimingType::XchgAr16 as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::XchgAr16 as usize]);
     }
 
     #[inline]
@@ -762,7 +749,7 @@ impl Cpu {
         let imm = databus.read_segment_u8(self.seg_regs[REG_CS], self.ip);
         self.step_ip(1);
         self.set_reg8(reg, imm);
-        self.add_cycles(CYCLES_80186[TimingType::MovRi8 as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::MovRi8 as usize]);
     }
 
     #[inline]
@@ -770,7 +757,7 @@ impl Cpu {
         let imm = databus.read_segment_u16(self.seg_regs[REG_CS], self.ip);
         self.step_ip(2);
         self.regs[reg] = imm;
-        self.add_cycles(CYCLES_80186[TimingType::MovRi16 as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::MovRi16 as usize]);
     }
 
     #[inline]
@@ -781,8 +768,8 @@ impl Cpu {
         let res = op(self, lhs, rhs);
         self.write_rm_8(databus, self.rm, res);
         self.add_cycles_m(
-            CYCLES_80186[TimingType::AluRr8 as usize],
-            CYCLES_80186[TimingType::AluMr8 as usize],
+            CYCLES_V30[TimingType::AluRr8 as usize],
+            CYCLES_V30[TimingType::AluMr8 as usize],
         );
     }
 
@@ -798,8 +785,8 @@ impl Cpu {
         let res = op(self, lhs, rhs);
         self.write_rm_16(databus, self.rm, res);
         self.add_cycles_m(
-            CYCLES_80186[TimingType::AluRr16 as usize],
-            CYCLES_80186[TimingType::AluMr16 as usize],
+            CYCLES_V30[TimingType::AluRr16 as usize],
+            CYCLES_V30[TimingType::AluMr16 as usize],
         );
     }
 
@@ -811,8 +798,8 @@ impl Cpu {
         let res = op(self, lhs, rhs);
         self.set_modrm_reg_8(self.reg, res as u16);
         self.add_cycles_m(
-            CYCLES_80186[TimingType::AluRr8 as usize],
-            CYCLES_80186[TimingType::AluRm8 as usize],
+            CYCLES_V30[TimingType::AluRr8 as usize],
+            CYCLES_V30[TimingType::AluRm8 as usize],
         );
     }
 
@@ -828,8 +815,8 @@ impl Cpu {
         let res = op(self, lhs, rhs);
         self.set_modrm_reg_16(self.reg, res);
         self.add_cycles_m(
-            CYCLES_80186[TimingType::AluRr16 as usize],
-            CYCLES_80186[TimingType::AluRm16 as usize],
+            CYCLES_V30[TimingType::AluRr16 as usize],
+            CYCLES_V30[TimingType::AluRm16 as usize],
         );
     }
 
@@ -840,7 +827,7 @@ impl Cpu {
         self.step_ip(1);
         let res = op(self, lhs, rhs);
         self.set_reg8(REG_AL, res);
-        self.add_cycles(CYCLES_80186[TimingType::AluRi8 as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::AluRi8 as usize]);
     }
 
     #[inline]
@@ -854,6 +841,61 @@ impl Cpu {
         self.step_ip(2);
         let res = op(self, lhs, rhs);
         self.regs[REG_AX] = res;
-        self.add_cycles(CYCLES_80186[TimingType::AluRi16 as usize]);
+        self.add_cycles(CYCLES_V30[TimingType::AluRi16 as usize]);
+    }
+
+    #[inline]
+    pub(super) fn add_rep_zero_cycles(&mut self, rep_base: TimingType) {
+        let rem =
+            CYCLES_V30[rep_base as usize].saturating_sub(CYCLES_V30[TimingType::Override as usize]);
+        self.add_cycles(rem);
+    }
+
+    #[inline]
+    pub(super) fn add_string_cycles(&mut self, single: TimingType, rep_count: TimingType) {
+        if self.rep_type != REP_NONE {
+            // Re-executing the prefix each iteration adds Override (2) cycles;
+            // subtract it here so total per-iteration cycles match V30 datasheet.
+            let per_iter = CYCLES_V30[rep_count as usize]
+                .saturating_sub(CYCLES_V30[TimingType::Override as usize]);
+            self.add_cycles(per_iter);
+        } else {
+            self.add_cycles(CYCLES_V30[single as usize]);
+        }
+    }
+
+    #[inline]
+    pub(super) fn finish_rep_step(&mut self, check_zf: bool) {
+        if self.rep_type == REP_NONE {
+            return;
+        }
+        self.regs[REG_CX] = self.regs[REG_CX].wrapping_sub(1);
+        if self.regs[REG_CX] == 0 {
+            return;
+        }
+        match self.rep_type {
+            REP_E => {
+                if check_zf && self.zf == 0 {
+                    return;
+                }
+            }
+            REP_NE => {
+                if check_zf && self.zf != 0 {
+                    return;
+                }
+            }
+            REP_NC => {
+                if self.cf != 0 {
+                    return;
+                }
+            }
+            REP_C => {
+                if self.cf == 0 {
+                    return;
+                }
+            }
+            _ => return,
+        }
+        self.ip = self.first_ip;
     }
 }
