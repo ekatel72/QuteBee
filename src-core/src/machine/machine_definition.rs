@@ -10,7 +10,7 @@ use crate::{
     types::{DEFAULT_SPEED, MOUSE_BAUDRATE},
 };
 use serde::{Deserialize, Serialize};
-use std::str::FromStr;
+use std::{path::PathBuf, str::FromStr};
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -20,6 +20,12 @@ pub enum MachineKind {
     Pc98,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pc98FddImage {
+    pub data: Vec<u8>,
+    pub path: Option<PathBuf>,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct Pc98Config {
@@ -27,6 +33,8 @@ pub struct Pc98Config {
     pub itf_rom: Option<String>,
     pub font_rom: Option<String>,
     pub sound_rom: Option<String>,
+    pub fd0: Option<String>,
+    pub fd1: Option<String>,
     pub dipsw: [u8; 3],
     #[serde(skip)]
     pub bios_data: Option<Vec<u8>>,
@@ -34,6 +42,10 @@ pub struct Pc98Config {
     pub itf_data: Option<Vec<u8>>,
     #[serde(skip)]
     pub font_data: Option<Vec<u8>>,
+    #[serde(skip)]
+    pub fd0_data: Option<Pc98FddImage>,
+    #[serde(skip)]
+    pub fd1_data: Option<Pc98FddImage>,
 }
 
 impl Default for Pc98Config {
@@ -43,10 +55,14 @@ impl Default for Pc98Config {
             itf_rom: None,
             font_rom: None,
             sound_rom: None,
+            fd0: None,
+            fd1: None,
             dipsw: PC98_DEFAULT_DIPSW,
             bios_data: None,
             itf_data: None,
             font_data: None,
+            fd0_data: None,
+            fd1_data: None,
         }
     }
 }

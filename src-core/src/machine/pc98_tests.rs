@@ -3,7 +3,10 @@
 use super::{
     cpu::REG_CS, modules::disk::BiosDisk, Machine, MachineConfig, MachineKind, Pc98Config,
 };
-use crate::types::{PC98_BIOS_ROM_SIZE, PC98_DEFAULT_SPEED, PC98_ITF_ROM_SIZE};
+use crate::{
+    machine::Pc98FddImage,
+    types::{PC98_BIOS_ROM_SIZE, PC98_DEFAULT_SPEED, PC98_ITF_ROM_SIZE},
+};
 use std::collections::VecDeque;
 use std::path::Path;
 
@@ -93,8 +96,8 @@ fn pc98_chipset_wiring_smoke_test() {
 
 #[test]
 fn pc98_real_itf_ux_post_advances() {
-    let bios_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../roms98/pc9801ux/bios_ux.rom");
-    let itf_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../roms98/pc9801ux/itf_ux.rom");
+    let bios_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../roms98/mixed/bios_ux.rom");
+    let itf_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../roms98/mixed/itf_ux.rom");
     if !bios_path.exists() || !itf_path.exists() {
         // Skip if the ROM environment is not configured
         return;
@@ -224,4 +227,67 @@ fn pc98_p4_real_rom_renders_japanese_bios_text() {
         max_nonblack_pixels > 100,
         "Expected visible text pixels on 640x400 framebuffer, got max_nonblack={max_nonblack_pixels}"
     );
+}
+
+fn verify_pc98_bios_reads_ipl_from_image(image_rel: &str) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let rom_dir = root.join("roms98/mixed");
+    let bios_path = rom_dir.join("bios_ux.rom");
+    let itf_path = rom_dir.join("itf_ux.rom");
+    let font_path = rom_dir.join("font_ux.rom");
+    let fdd_path = root.join(image_rel);
+    if !bios_path.exists() || !itf_path.exists() || !font_path.exists() || !fdd_path.exists() {
+        return;
+    }
+
+    let config = MachineConfig {
+        kind: MachineKind::Pc98,
+        speed: PC98_DEFAULT_SPEED,
+        mem_configs: Vec::new(),
+        attributes: Vec::new(),
+        pc98: Pc98Config {
+            bios_data: Some(std::fs::read(&bios_path).expect("read bios_ux.rom")),
+            itf_data: Some(std::fs::read(&itf_path).expect("read itf_ux.rom")),
+            font_data: Some(std::fs::read(&font_path).expect("read font_ux.rom")),
+            fd0_data: Some(Pc98FddImage {
+                data: std::fs::read(&fdd_path).expect("read floppy image"),
+                path: None,
+            }),
+            ..Pc98Config::default()
+        },
+        ..MachineConfig::default()
+    };
+
+    let mut m = Machine::new();
+    m.init(config, BiosDisk::new());
+
+    let mut events = VecDeque::new();
+    let mut ipl_loaded = false;
+
+    for _frame in 0..360 {
+        m.execute_frame(&mut events);
+        let sig: [u8; 8] = std::array::from_fn(|i| m.data_bus.read8(0x1FC03 + i as u32));
+        if &sig == b"NEC 2.00" {
+            ipl_loaded = true;
+            break;
+        }
+    }
+
+    assert!(
+        ipl_loaded,
+        "BIOS did not load MS-DOS 3.3 IPL to 1FC0:0000 from {image_rel} (CS:IP={:04X}:{:04X}, itf={})",
+        m.cpu.seg_regs(REG_CS),
+        m.cpu.ip(),
+        m.data_bus.is_itf_bank()
+    );
+}
+
+#[test]
+fn pc98_p5_bios_boots_msdos33_from_fdi() {
+    verify_pc98_bios_reads_ipl_from_image("bin98/msdos33/dos33-1.fdi");
+}
+
+#[test]
+fn pc98_p5_bios_boots_msdos33_from_d88() {
+    verify_pc98_bios_reads_ipl_from_image("bin98/msdos33/dos33-1.D88");
 }

@@ -31,6 +31,9 @@ impl Machine {
         data: Vec<u8>,
         path: Option<PathBuf>,
     ) -> Result<()> {
+        if self.data_bus.is_pc98() {
+            return self.data_bus.pc98_fdc_insert(drive_num, data, path);
+        }
         let res = self.data_bus.bios_disk_insert(drive_num, data, path)?;
         if let Some((addr, cnt)) = res {
             self.data_bus.write8(addr, cnt);
@@ -64,6 +67,9 @@ impl Machine {
     }
 
     pub fn flush_to_disk(&self) -> Result<()> {
+        if self.data_bus.is_pc98() {
+            return self.data_bus.flush_pc98_fdc_to_disk();
+        }
         self.data_bus.flush_bios_disk_to_disk()
     }
 
@@ -458,6 +464,10 @@ impl Machine {
                 TimerCalleeId::VgaHBlankEnd => self.data_bus.vga_hblank_end_callback(),
                 TimerCalleeId::Pc98Vsync => {
                     self.data_bus.pc98_vsync_tick();
+                    None
+                }
+                TimerCalleeId::Pc98FdcInt => {
+                    self.data_bus.pc98_fdc_int_tick();
                     None
                 }
             };

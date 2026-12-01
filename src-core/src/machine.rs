@@ -13,7 +13,7 @@ mod timing;
 
 pub use machine_definition::{
     Machine, MachineAttribute, MachineConfig, MachineKind, MemoryConfig, MemoryType, Pc98Config,
-    SoundBlasterConfig,
+    Pc98FddImage, SoundBlasterConfig,
 };
 pub use modules::disk::bios_disk::BootDrive;
 pub use ports::{PortsCalleeId, PortsPair};

@@ -247,7 +247,6 @@ impl Pc98Artic {
 pub struct Pc98P3Stubs {
     kbd_cmd: u8,
     rs232c_status: u8,
-    fdc_ctrl_be: u8,
 }
 
 impl Default for Pc98P3Stubs {
@@ -259,13 +258,11 @@ impl Default for Pc98P3Stubs {
 impl Pc98P3Stubs {
     pub const KBD_STUB_PORTS: &'static [u16] = &[0x41, 0x43];
     pub const RS232C_STUB_PORTS: &'static [u16] = &[0x30, 0x32];
-    pub const FDC_STUB_PORTS: &'static [u16] = &[0x90, 0x92, 0x94, 0xBE, 0xC8, 0xCA, 0xCC];
 
     pub fn new() -> Self {
         Self {
             kbd_cmd: 0,
             rs232c_status: 0x05, // TxRDY | TxE
-            fdc_ctrl_be: 0xFB,
         }
     }
 
@@ -300,23 +297,6 @@ impl Pc98P3Stubs {
     }
 
     pub fn write_rs232c(&mut self, _portnum: u16, _value: u8) {}
-
-    pub fn read_fdc(&self, portnum: u16) -> u8 {
-        match portnum {
-            0x90 | 0xC8 => 0x80,
-            0x92 | 0xCA => 0x00,
-            0x94 => 0x44,
-            0xCC => 0x74,
-            0xBE => self.fdc_ctrl_be,
-            _ => 0xFF,
-        }
-    }
-
-    pub fn write_fdc(&mut self, portnum: u16, value: u8) {
-        if portnum == 0xBE {
-            self.fdc_ctrl_be = (value & 0x03) | 0xF8;
-        }
-    }
 }
 
 #[derive(Debug, Default, Clone)]

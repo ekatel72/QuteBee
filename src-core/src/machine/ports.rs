@@ -66,13 +66,13 @@ pub enum PortsCalleeId {
     Pc98CrtcWrite,
     Pc98CgRomRead,
     Pc98CgRomWrite,
-    // --- PC-98 P3/P4 stub ---
+    Pc98FdcRead,
+    Pc98FdcWrite,
+    // --- PC-98 P5/P6 stub ---
     Pc98KbdStubRead,
     Pc98KbdStubWrite,
     Pc98Rs232cStubRead,
     Pc98Rs232cStubWrite,
-    Pc98FdcStubRead,
-    Pc98FdcStubWrite,
 }
 
 pub type PortsPair = (Range<u16>, PortsCalleeId);

@@ -1,7 +1,9 @@
 use anyhow::{bail, Context, Result};
 use directories::ProjectDirs;
 use qutebee_core::machine::modules::disk::BiosDisk;
-use qutebee_core::machine::{BootDrive, MachineConfig, MachineKind, SoundBlasterConfig};
+use qutebee_core::machine::{
+    BootDrive, MachineConfig, MachineKind, Pc98FddImage, SoundBlasterConfig,
+};
 use qutebee_core::types::{PC98_BIOS_ROM_SIZE, PC98_FONT_ROM_SIZE, PC98_ITF_ROM_SIZE};
 use serde::Deserialize;
 use std::fs;
@@ -86,9 +88,11 @@ impl ConfigLoader {
         let mut app_config: AppConfig = toml::from_str(&toml_str)
             .with_context(|| format!("Failed to parse config: {}", config_path.display()))?;
 
+        let mut bios_disk = BiosDisk::new();
         match app_config.machine.kind {
             MachineKind::Pc98 => {
                 Self::load_pc98_roms(base_dir, &mut app_config.machine)?;
+                Self::load_pc98_floppies(base_dir, &app_config.disk, &mut app_config.machine)?;
             }
             MachineKind::Xt => {
                 Self::validate_sound_blaster(&app_config.machine.sound_blaster)?;
@@ -117,55 +121,53 @@ impl ConfigLoader {
                         mem.data = Some(file_data);
                     }
                 }
-            }
-        }
-        let mut bios_disk = BiosDisk::new();
 
-        // Load floppy/HDD images. If any specified file is missing, return Err.
-        let disk_entries: [(Option<&String>, usize); 4] = [
-            (app_config.disk.fd0.as_ref(), 0),
-            (app_config.disk.fd1.as_ref(), 1),
-            (app_config.disk.hd0.as_ref(), 2),
-            (app_config.disk.hd1.as_ref(), 3),
-        ];
+                // Load XT floppy/HDD images.
+                let disk_entries: [(Option<&String>, usize); 4] = [
+                    (app_config.disk.fd0.as_ref(), 0),
+                    (app_config.disk.fd1.as_ref(), 1),
+                    (app_config.disk.hd0.as_ref(), 2),
+                    (app_config.disk.hd1.as_ref(), 3),
+                ];
 
-        for (opt_filename, drivenum) in &disk_entries {
-            if let Some(filename) = opt_filename {
-                let path = base_dir.join(filename);
-                let disp = path.display();
-                if !path.exists() {
-                    bail!("Disk image not found: {}", disp);
+                for (opt_filename, drivenum) in &disk_entries {
+                    if let Some(filename) = opt_filename {
+                        let path = base_dir.join(filename);
+                        let disp = path.display();
+                        if !path.exists() {
+                            bail!("Disk image not found: {}", disp);
+                        }
+                        let disk_data = fs::read(&path)
+                            .with_context(|| format!("Failed to read disk image: {}", disp))?;
+                        bios_disk
+                            .insert(*drivenum, disk_data, Some(path.clone()))
+                            .with_context(|| format!("Failed to load disk image: {}", disp))?;
+                    }
                 }
-                let disk_data = fs::read(&path)
-                    .with_context(|| format!("Failed to read disk image: {}", disp))?;
-                bios_disk
-                    .insert(*drivenum, disk_data, Some(path.clone()))
-                    .with_context(|| format!("Failed to load disk image: {}", disp))?;
-            }
-        }
 
-        // Determine boot drive.
-        if let Some(boot) = app_config.disk.boot {
-            let drive = match boot.as_str() {
-                "fd0" => BootDrive::Fd0,
-                "fd1" => BootDrive::Fd1,
-                "hd0" => BootDrive::Hd0,
-                "hd1" => BootDrive::Hd1,
-                _ => bail!("Invalid boot drive: {}", boot),
-            };
-            bios_disk.set_boot(drive);
-        } else {
-            // Priority: HDD0 -> HDD1 -> FDD0 -> FDD1
-            let priority = [
-                (app_config.disk.hd0.as_ref(), BootDrive::Hd0),
-                (app_config.disk.hd1.as_ref(), BootDrive::Hd1),
-                (app_config.disk.fd0.as_ref(), BootDrive::Fd0),
-                (app_config.disk.fd1.as_ref(), BootDrive::Fd1),
-            ];
-            for (opt_filename, drive) in &priority {
-                if opt_filename.is_some() {
-                    bios_disk.set_boot(*drive);
-                    break;
+                // Determine XT boot drive.
+                if let Some(boot) = app_config.disk.boot {
+                    let drive = match boot.as_str() {
+                        "fd0" => BootDrive::Fd0,
+                        "fd1" => BootDrive::Fd1,
+                        "hd0" => BootDrive::Hd0,
+                        "hd1" => BootDrive::Hd1,
+                        _ => bail!("Invalid boot drive: {}", boot),
+                    };
+                    bios_disk.set_boot(drive);
+                } else {
+                    let priority = [
+                        (app_config.disk.hd0.as_ref(), BootDrive::Hd0),
+                        (app_config.disk.hd1.as_ref(), BootDrive::Hd1),
+                        (app_config.disk.fd0.as_ref(), BootDrive::Fd0),
+                        (app_config.disk.fd1.as_ref(), BootDrive::Fd1),
+                    ];
+                    for (opt_filename, drive) in &priority {
+                        if opt_filename.is_some() {
+                            bios_disk.set_boot(*drive);
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -218,6 +220,34 @@ impl ConfigLoader {
         machine.pc98.bios_data = Some(bios_data);
         machine.pc98.itf_data = Some(itf_data);
         machine.pc98.font_data = font_data;
+        Ok(())
+    }
+
+    fn load_pc98_floppies(
+        base_dir: &Path,
+        disk: &DiskConfig,
+        machine: &mut MachineConfig,
+    ) -> Result<()> {
+        let load_fdd = |rel: Option<&String>| -> Result<Option<Pc98FddImage>> {
+            let Some(filename) = rel else {
+                return Ok(None);
+            };
+            let path = base_dir.join(filename);
+            if !path.exists() {
+                bail!("PC-98 FDD image not found: {}", path.display());
+            }
+            let data = fs::read(&path)
+                .with_context(|| format!("Failed to read PC-98 FDD image: {}", path.display()))?;
+            Ok(Some(Pc98FddImage {
+                data,
+                path: Some(path),
+            }))
+        };
+
+        let fd0_rel = machine.pc98.fd0.as_ref().or(disk.fd0.as_ref()).cloned();
+        let fd1_rel = machine.pc98.fd1.as_ref().or(disk.fd1.as_ref()).cloned();
+        machine.pc98.fd0_data = load_fdd(fd0_rel.as_ref())?;
+        machine.pc98.fd1_data = load_fdd(fd1_rel.as_ref())?;
         Ok(())
     }
 

@@ -32,6 +32,7 @@ struct I8237Channel {
     addrinc: i8,
     count: u16,
     reloadcount: u16,
+    mode: u8,
     autoinit: u8,
     masked: u8,
     dreq: u8,
@@ -160,6 +161,14 @@ impl I8237A {
         }
         let c = &self.chan[ch];
         c.dreq != 0 && c.masked == 0
+    }
+
+    pub fn channel_mode(&self, ch: u8) -> u8 {
+        let ch = ch as usize;
+        if ch >= self.chan.len() {
+            return 0;
+        }
+        self.chan[ch].mode
     }
 
     fn reset(&mut self) {
@@ -306,6 +315,7 @@ impl I8237A {
             }
             0x0B => {
                 let idx = (value & 3) as usize + ch_offset;
+                self.chan[idx].mode = value;
                 self.chan[idx].autoinit = (value >> 4) & 1u8;
                 self.chan[idx].addrinc = if value & 0x20 != 0 { -1 } else { 1 };
             }

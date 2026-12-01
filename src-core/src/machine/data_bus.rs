@@ -28,7 +28,7 @@ use crate::{
     sync_state::EmuInputEvent,
     types::{
         Timer, TimerCalleeId, TimerRequest, AUDIO_SAMPLES_PER_VIDEO_FRAME, MOUSE_BAUDRATE,
-        PC98_VSYNC_TICK_HZ, POST_PORT, SAMPLE_RATE,
+        PC98_FDC_INT_DELAY_CYCLES, PC98_VSYNC_TICK_HZ, POST_PORT, SAMPLE_RATE,
     },
 };
 use anyhow::Result;
@@ -50,7 +50,10 @@ use super::{
             pcspeaker::{PcSpeaker, PC_SPEAKER_USE_DIRECT, PC_SPEAKER_USE_TIMER2},
             sb16::SbDevice,
         },
-        disk::bios_disk::{BiosDisk, BootDrive, Disk, DiskAccessError, DiskReadRequest},
+        disk::{
+            bios_disk::{BiosDisk, BootDrive, Disk, DiskAccessError, DiskReadRequest},
+            fdc::Pc98Fdc,
+        },
         input::mouse::Mouse,
         video::{
             pc98_cgrom::Pc98CgRom, pc98_crtc::Pc98Crtc, pc98_gdc::Pc98Gdc, pc98_video::Pc98Video,
@@ -85,6 +88,8 @@ pub struct DataBus {
     upd4990: Upd4990,
     pc98_sys: Pc98SystemIo,
     pc98_video: Pc98Video,
+    pc98_fdc: Pc98Fdc,
+    pc98_fdc_timer_id: Option<u32>,
     scancode: u8,
     port_60_has_new_data: bool,
     pending_key_was_read: bool,
@@ -119,6 +124,8 @@ impl DataBus {
             upd4990: Upd4990::new(),
             pc98_sys: Pc98SystemIo::new(PC98_DEFAULT_DIPSW),
             pc98_video: Pc98Video::new(),
+            pc98_fdc: Pc98Fdc::new(),
+            pc98_fdc_timer_id: None,
             scancode: 0,
             port_60_has_new_data: false,
             pending_key_was_read: true,
@@ -150,6 +157,27 @@ impl DataBus {
         if self.pc98_video.tick_vsync() {
             self.pic_pc98.doirq(2);
         }
+    }
+
+    pub fn pc98_fdc_int_tick(&mut self) {
+        if let Some(id) = self.pc98_fdc_timer_id {
+            self.timing.disable_timer(id);
+        }
+        let irq = self.pc98_fdc.fire_delayed_irq();
+        self.pic_pc98.doirq(irq);
+    }
+
+    pub fn pc98_fdc_insert(
+        &mut self,
+        drive_num: usize,
+        data: Vec<u8>,
+        path: Option<PathBuf>,
+    ) -> Result<()> {
+        self.pc98_fdc.insert_disk(drive_num, data, path)
+    }
+
+    pub fn flush_pc98_fdc_to_disk(&self) -> Result<()> {
+        self.pc98_fdc.flush_to_disk()
     }
 
     pub fn init(&mut self, config: &MachineConfig, bios_disk: BiosDisk) {
@@ -591,7 +619,9 @@ impl DataBus {
                 PortsCalleeId::Pc98Rs232cStubRead => {
                     return self.pc98_sys.stubs.read_rs232c(portnum);
                 }
-                PortsCalleeId::Pc98FdcStubRead => return self.pc98_sys.stubs.read_fdc(portnum),
+                PortsCalleeId::Pc98FdcRead => {
+                    return self.pc98_fdc.read_port(portnum, self.pc98_sys.dipsw.sw[0]);
+                }
                 _ => {}
             };
         }
@@ -785,6 +815,7 @@ impl DataBus {
                 }
                 PortsCalleeId::Pc98DmacWritePort => {
                     self.i8237.write_port_pc98(portnum, value);
+                    self.pump_pc98_fdc_dma();
                 }
                 PortsCalleeId::Pc98DmacWritePage => {
                     self.i8237.write_page_pc98(portnum, value);
@@ -839,8 +870,9 @@ impl DataBus {
                 PortsCalleeId::Pc98Rs232cStubWrite => {
                     self.pc98_sys.stubs.write_rs232c(portnum, value);
                 }
-                PortsCalleeId::Pc98FdcStubWrite => {
-                    self.pc98_sys.stubs.write_fdc(portnum, value);
+                PortsCalleeId::Pc98FdcWrite => {
+                    self.pc98_fdc.write_port(portnum, value);
+                    self.pump_pc98_fdc_dma();
                 }
                 _ => {}
             };
@@ -881,6 +913,51 @@ impl DataBus {
         }
         self.write_port_u8(portnum, value as u8);
         self.write_port_u8(portnum + 1, (value >> 8) as u8);
+    }
+
+    fn sync_pc98_fdc_dreq_and_irq(&mut self) {
+        let ch = self.pc98_fdc.active_dma_channel();
+        let other = if ch == 2 { 3 } else { 2 };
+        self.i8237.set_dreq(other, false);
+        self.i8237.set_dreq(ch, self.pc98_fdc.dma_ready());
+
+        if self.pc98_fdc.take_irq_schedule().is_some() {
+            if let Some(id) = self.pc98_fdc_timer_id {
+                self.timing.update_interval(id, PC98_FDC_INT_DELAY_CYCLES);
+                self.timing.enable_timer(id);
+            }
+        }
+    }
+
+    fn pump_pc98_fdc_dma(&mut self) {
+        self.sync_pc98_fdc_dreq_and_irq();
+        let ch = self.pc98_fdc.active_dma_channel();
+        let mut transferred = 0usize;
+        while self.pc98_fdc.dma_ready() && self.i8237.can_transfer(ch) && transferred < 0x1_0000 {
+            let mode = self.i8237.channel_mode(ch) & 0x0C;
+            let (addr, is_tc) = self.i8237.next_address(ch);
+            if is_tc {
+                self.pc98_fdc.set_tc();
+            }
+            match mode {
+                0x00 => {
+                    // Verify
+                    let _ = self.pc98_fdc.dma_read_byte();
+                }
+                0x04 => {
+                    // Write to memory (FDC -> RAM)
+                    let byte = self.pc98_fdc.dma_read_byte();
+                    self.write8(addr, byte);
+                }
+                _ => {
+                    // Read from memory (RAM -> FDC)
+                    let byte = self.read8(addr);
+                    self.pc98_fdc.dma_write_byte(byte);
+                }
+            }
+            transferred += 1;
+        }
+        self.sync_pc98_fdc_dreq_and_irq();
     }
 
     fn i8237_set_dreq(&mut self, ch: u8, active: bool) {
@@ -936,7 +1013,16 @@ impl DataBus {
         self.printer_pc98.reset();
         self.upd4990.reset();
         self.pc98_sys.reset(config.pc98.dipsw);
-
+        if let Some(ref img) = config.pc98.fd0_data {
+            self.pc98_fdc
+                .insert_disk(0, img.data.clone(), img.path.clone())
+                .expect("Failed to mount PC-98 fd0 image");
+        }
+        if let Some(ref img) = config.pc98.fd1_data {
+            self.pc98_fdc
+                .insert_disk(1, img.data.clone(), img.path.clone())
+                .expect("Failed to mount PC-98 fd1 image");
+        }
         let vsync_timer = Timer {
             interval: 564,
             previous: 0,
@@ -947,6 +1033,17 @@ impl DataBus {
         let vsync_id = self.timing.add_timer(vsync_timer);
         self.timing
             .update_interval_freq(vsync_id, PC98_VSYNC_TICK_HZ);
+        let fdc_timer = Timer {
+            interval: 1000,
+            previous: 0,
+            callee_id: TimerCalleeId::Pc98FdcInt,
+            enabled: false,
+            hz: 0,
+        };
+        let fdc_timer_id = self.timing.add_timer(fdc_timer);
+        self.timing
+            .update_interval(fdc_timer_id, PC98_FDC_INT_DELAY_CYCLES);
+        self.pc98_fdc_timer_id = Some(fdc_timer_id);
 
         self.ports.register_ports(
             DualPic8259::PC98_PORTS,
@@ -1032,9 +1129,9 @@ impl DataBus {
             Some(PortsCalleeId::Pc98Rs232cStubWrite),
         );
         self.ports.register_ports(
-            Pc98P3Stubs::FDC_STUB_PORTS,
-            Some(PortsCalleeId::Pc98FdcStubRead),
-            Some(PortsCalleeId::Pc98FdcStubWrite),
+            Pc98Fdc::PC98_PORTS,
+            Some(PortsCalleeId::Pc98FdcRead),
+            Some(PortsCalleeId::Pc98FdcWrite),
         );
     }
 
