@@ -1,0 +1,11 @@
+[machine]
+kind = "pc98"
+speed = 10.0
+
+[machine.pc98]
+bios_rom = "./roms98/mixed/bios_ux.rom"
+itf_rom = "./roms98/mixed/itf_ux.rom"
+font_rom = "./roms98/mixed/font_ux.rom"
+sound_rom = "./roms98/mixed/sound_ux.rom"
+# DIP SW1 / SW2 / SW3
+dipsw = [0x3E, 0xE3, 0x7B]

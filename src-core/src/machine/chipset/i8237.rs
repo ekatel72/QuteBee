@@ -2,6 +2,7 @@
 //
 // Ported to Rust and modified from XTulator (`XTulator/chipset/i8237.c`).
 // Original work: Copyright (C) 2020 Mike Chambers (GPL-2.0-or-later).
+// PC-98 DMAC port/page mapping referenced from NP2 (`io/dmac.c`).
 
 use crate::machine::{PortsCalleeId, PortsPair};
 
@@ -51,14 +52,23 @@ impl I8237Channel {
 pub struct I8237A {
     chan: [I8237Channel; 8usize],
     flipflop: [u8; 2], // [0] = DMA1 (ch0-3), [1] = DMA2 (ch4-7)
+    bound: [u8; 4],
     pending_events: Vec<DmaEvent>,
 }
 
 impl I8237A {
+    pub const PC98_DMAC_PORTS: &'static [u16] = &[
+        0x01, 0x03, 0x05, 0x07, 0x09, 0x0B, 0x0D, 0x0F, 0x11, 0x13, 0x15, 0x17, 0x19, 0x1B, 0x1D,
+        0x1F,
+    ];
+    pub const PC98_PAGE_PORTS: &'static [u16] = &[0x21, 0x23, 0x25, 0x27];
+    pub const PC98_BOUND_PORT: u16 = 0x29;
+
     pub fn new() -> I8237A {
         I8237A {
             chan: std::array::from_fn(|ch| I8237Channel::new(ch >= 5)),
             flipflop: [0; 2],
+            bound: [0; 4],
             pending_events: Vec::new(),
         }
     }
@@ -95,6 +105,13 @@ impl I8237A {
     }
 
     pub fn init(&mut self) {
+        self.reset();
+    }
+
+    pub fn init_pc98(&mut self) {
+        self.chan = std::array::from_fn(|_| I8237Channel::new(false));
+        self.bound = [0; 4];
+        self.pending_events.clear();
         self.reset();
     }
 
@@ -181,14 +198,70 @@ impl I8237A {
         self.chan[ch].page = (value as u32) << 16;
     }
 
+    pub fn read_page_pc98(&self, addr: u16) -> u8 {
+        let ch = match addr {
+            0x21 => 1,
+            0x23 => 2,
+            0x25 => 3,
+            0x27 => 0,
+            _ => return 0xFF,
+        };
+        (self.chan[ch].page >> 16) as u8
+    }
+
+    pub fn write_page_pc98(&mut self, addr: u16, value: u8) {
+        let ch = match addr {
+            0x21 => 1,
+            0x23 => 2,
+            0x25 => 3,
+            0x27 => 0,
+            _ => return,
+        };
+        self.chan[ch].page = ((value & 0x0F) as u32) << 16;
+    }
+
+    pub fn write_bound_pc98(&mut self, value: u8) {
+        self.bound[(value & 3) as usize] = value;
+    }
+
     pub fn write_port(&mut self, portnum: u16, value: u8) {
         let ctrl = usize::from(portnum >= 0xC0);
-        let ch_offset = ctrl * 4;
         let addr = if portnum >= 0xC0 {
             ((portnum - 0xC0) >> 1) & 0x0F
         } else {
             portnum & 0x0F
         };
+        self.write_reg(ctrl, addr, value);
+    }
+
+    pub fn read_port(&mut self, portnum: u16) -> u8 {
+        let ctrl = usize::from(portnum >= 0xC0);
+        let addr = if portnum >= 0xC0 {
+            ((portnum - 0xC0) >> 1) & 0x0F
+        } else {
+            portnum & 0x0F
+        };
+        self.read_reg(ctrl, addr)
+    }
+
+    pub fn write_port_pc98(&mut self, portnum: u16, value: u8) {
+        if (portnum & 1) == 0 {
+            return;
+        }
+        let addr = ((portnum - 1) >> 1) & 0x0F;
+        self.write_reg(0, addr, value);
+    }
+
+    pub fn read_port_pc98(&mut self, portnum: u16) -> u8 {
+        if (portnum & 1) == 0 {
+            return 0xFF;
+        }
+        let addr = ((portnum - 1) >> 1) & 0x0F;
+        self.read_reg(0, addr)
+    }
+
+    fn write_reg(&mut self, ctrl: usize, addr: u16, value: u8) {
+        let ch_offset = ctrl * 4;
         match addr {
             0..=7 => {
                 let ch = ((addr >> 1) & 3) as usize + ch_offset;
@@ -212,12 +285,12 @@ impl I8237A {
             }
             0x08 => {
                 log::debug!(
-                    "write_port() 0x08: DMA controller {} command register",
-                    ctrl
+                    "write_reg() 0x08: DMA controller {} command register = {:#04X}",
+                    ctrl,
+                    value
                 );
             }
             0x09 => {
-                // DMA request register
                 let ch = (value & 3) as usize + ch_offset;
                 self.chan[ch].dreq = (value >> 2) & 1u8;
             }
@@ -237,11 +310,9 @@ impl I8237A {
                 self.chan[idx].addrinc = if value & 0x20 != 0 { -1 } else { 1 };
             }
             0x0C => {
-                // Clear byte pointer flip-flop for this controller only
                 self.flipflop[ctrl] = 0;
             }
             0x0D => {
-                // Master Clear: reset only this controller's 4 channels and flip-flop
                 for i in 0..4 {
                     let ch = ch_offset + i;
                     let was_unmasked = self.chan[ch].masked == 0;
@@ -254,7 +325,6 @@ impl I8237A {
                 self.flipflop[ctrl] = 0;
             }
             0x0E => {
-                // Clear Mask Register: unmask all 4 channels on this controller
                 for i in 0..4 {
                     let ch = ch_offset + i;
                     if self.chan[ch].masked != 0 {
@@ -264,7 +334,6 @@ impl I8237A {
                 }
             }
             0x0F => {
-                // Write All Mask Register Bits
                 for i in 0..4 {
                     let ch = ch_offset + i;
                     let old_masked = self.chan[ch].masked;
@@ -281,27 +350,19 @@ impl I8237A {
         }
     }
 
-    pub fn read_port(&mut self, portnum: u16) -> u8 {
+    fn read_reg(&mut self, ctrl: usize, addr: u16) -> u8 {
         let mut ret: u8 = 0xFF;
-        let ctrl = usize::from(portnum >= 0xC0);
         let ch_offset = ctrl * 4;
-        let addr = if portnum >= 0xC0 {
-            ((portnum - 0xC0) >> 1) & 0x0F
-        } else {
-            portnum & 0x0F
-        };
         match addr {
             0..=7 => {
                 let ch = ((addr >> 1) & 3) as usize + ch_offset;
                 ret = if addr & 1 != 0 {
-                    // count
                     if self.flipflop[ctrl] != 0 {
                         (self.chan[ch].count >> 8) as u8
                     } else {
                         self.chan[ch].count as u8
                     }
                 } else {
-                    // address
                     let word_addr = self.chan[ch].addr;
                     if self.flipflop[ctrl] != 0 {
                         (word_addr >> 8) as u8
@@ -333,5 +394,43 @@ impl I8237A {
 
     fn clear_terminal_on_start(&mut self, ch: usize) {
         self.chan[ch].terminal = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pc98_dmac_odd_ports_and_page_order() {
+        let mut dma = I8237A::new();
+        dma.init_pc98();
+
+        // 0x21=ch1, 0x23=ch2, 0x25=ch3, 0x27=ch0
+        dma.write_page_pc98(0x21, 0x01);
+        dma.write_page_pc98(0x23, 0x02);
+        dma.write_page_pc98(0x25, 0x03);
+        dma.write_page_pc98(0x27, 0x04);
+        assert_eq!(dma.read_page_pc98(0x21), 0x01);
+        assert_eq!(dma.read_page_pc98(0x23), 0x02);
+        assert_eq!(dma.read_page_pc98(0x25), 0x03);
+        assert_eq!(dma.read_page_pc98(0x27), 0x04);
+
+        // ch2 (1MB FDD): addr port=0x09, count port=0x0B, flipflop clear=0x19, mask=0x15
+        dma.write_port_pc98(0x19, 0x00); // clear flip-flop
+        dma.write_port_pc98(0x09, 0x34); // addr lo
+        dma.write_port_pc98(0x09, 0x12); // addr hi -> 0x1234
+        dma.write_port_pc98(0x0B, 0x01); // count lo
+        dma.write_port_pc98(0x0B, 0x00); // count hi -> 2 bytes (count=1)
+        dma.write_port_pc98(0x15, 0x02); // unmask ch2
+        dma.set_dreq(2, true);
+        assert!(dma.can_transfer(2));
+
+        let (addr0, last0) = dma.next_address(2);
+        assert_eq!(addr0, 0x21234);
+        assert!(!last0);
+        let (addr1, last1) = dma.next_address(2);
+        assert_eq!(addr1, 0x21235);
+        assert!(last1);
     }
 }

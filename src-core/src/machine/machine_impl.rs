@@ -46,7 +46,9 @@ impl Machine {
             let callees = self.data_bus.take_callees();
             self.tick_machine(callees);
         }
-        self.data_bus.pcspeaker_tick();
+        if !self.data_bus.is_pc98() {
+            self.data_bus.pcspeaker_tick();
+        }
     }
 
     pub fn do_irq_i8259(&mut self, val: u8) {
@@ -73,6 +75,9 @@ impl Machine {
         let mut loop_count: u32 = 0;
         let mut key_injected_this_frame = false;
         while self.data_bus.can_continue_exec() {
+            if self.data_bus.take_cpu_reset_request() {
+                self.cpu.reset();
+            }
             if !self.cpu.hltstate() && self.cpu.trap_toggle() {
                 self.cpu.int_call(&mut self.data_bus, 1);
                 self.data_bus.update_timing(self.cpu.cycles());
@@ -81,37 +86,42 @@ impl Machine {
                 self.data_bus.update_timing(self.cpu.cycles());
             }
             if loop_count % 2 == 0 {
-                while let Some(evt) = input_events.front() {
-                    match evt.kind {
-                        EmuInputKind::MouseMove
-                        | EmuInputKind::MouseLeft
-                        | EmuInputKind::MouseRight => {
-                            let evt = input_events.pop_front().unwrap();
-                            self.data_bus.handle_mouse_event(&evt);
-                        }
-                        EmuInputKind::Key => {
-                            if key_injected_this_frame
-                                || !self.data_bus.pending_key_was_read()
-                                || self.data_bus.is_irq1_pending()
-                                || self.data_bus.is_irq1_in_service()
-                                || self
-                                    .cpu
-                                    .cycles()
-                                    .saturating_sub(self.data_bus.last_key_read_cycle())
-                                    < Self::min_cycles_between_keys(self.data_bus.timing_freq())
-                                || self.cpu.cycles() < evt.fire_cycle
-                            {
-                                // Cannot inject this key yet; stop draining.
-                                break;
+                if self.data_bus.is_pc98() {
+                    // Only poll the input queue until connecting to the 8251 keyboard via Port 6 (P6)
+                    input_events.clear();
+                } else {
+                    while let Some(evt) = input_events.front() {
+                        match evt.kind {
+                            EmuInputKind::MouseMove
+                            | EmuInputKind::MouseLeft
+                            | EmuInputKind::MouseRight => {
+                                let evt = input_events.pop_front().unwrap();
+                                self.data_bus.handle_mouse_event(&evt);
                             }
-                            let evt = input_events.pop_front().unwrap();
-                            if self.data_bus.set_scancode(evt.scan_code) {
-                                self.do_irq_i8259(1);
-                                key_injected_this_frame = true;
+                            EmuInputKind::Key => {
+                                if key_injected_this_frame
+                                    || !self.data_bus.pending_key_was_read()
+                                    || self.data_bus.is_irq1_pending()
+                                    || self.data_bus.is_irq1_in_service()
+                                    || self
+                                        .cpu
+                                        .cycles()
+                                        .saturating_sub(self.data_bus.last_key_read_cycle())
+                                        < Self::min_cycles_between_keys(self.data_bus.timing_freq())
+                                    || self.cpu.cycles() < evt.fire_cycle
+                                {
+                                    // Cannot inject this key yet; stop draining.
+                                    break;
+                                }
+                                let evt = input_events.pop_front().unwrap();
+                                if self.data_bus.set_scancode(evt.scan_code) {
+                                    self.do_irq_i8259(1);
+                                    key_injected_this_frame = true;
+                                }
                             }
-                        }
-                        _ => {
-                            input_events.pop_front();
+                            _ => {
+                                input_events.pop_front();
+                            }
                         }
                     }
                 }
@@ -446,6 +456,10 @@ impl Machine {
                 }
                 TimerCalleeId::VgaHBlank => self.data_bus.vga_hblank_callback(),
                 TimerCalleeId::VgaHBlankEnd => self.data_bus.vga_hblank_end_callback(),
+                TimerCalleeId::Pc98Vsync => {
+                    self.data_bus.pc98_vsync_tick();
+                    None
+                }
             };
             if let Some(req) = req {
                 if req.enabled {

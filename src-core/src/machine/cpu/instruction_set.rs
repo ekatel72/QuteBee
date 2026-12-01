@@ -77,18 +77,18 @@ impl Cpu {
 
     pub(crate) fn int_call(&mut self, data_bus: &mut DataBus, int_num: u8) {
         self.add_cycles(INTCALL_CYCLES);
-        /* For PC-98 mode implementation, since it must pass through the physical BIOS's IVT,
-        the following XT HLE hooks will be branched (or routed) based on the machine type */
-        match int_num {
-            0x13 => {
-                bios_disk_hle::handle_int_13h(self, data_bus);
-                return;
+        if !data_bus.is_pc98() {
+            match int_num {
+                0x13 => {
+                    bios_disk_hle::handle_int_13h(self, data_bus);
+                    return;
+                }
+                0x19 => {
+                    bios_disk_hle::handle_int_19h(self, data_bus);
+                    return;
+                }
+                _ => {}
             }
-            0x19 => {
-                bios_disk_hle::handle_int_19h(self, data_bus);
-                return;
-            }
-            _ => {}
         }
         self.push(data_bus, self.build_flags_word());
         self.push(data_bus, self.seg_regs(REG_CS));

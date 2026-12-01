@@ -5,8 +5,17 @@
 
 use crate::{
     machine::{
-        chipset::{i8255::I8255Response, pit8253::Pit8253Response},
-        machine_definition::{MachineAttribute, MachineConfig, MemoryType},
+        chipset::{
+            i8255::{I8255Response, Pc98Printer8255, Pc98SysPort8255},
+            pc98_sys::{
+                Pc98Artic, Pc98CpuCtrl, Pc98NecIo, Pc98Nmi, Pc98P3Stubs, Pc98SystemIo,
+                PC98_DEFAULT_DIPSW,
+            },
+            pic8259::DualPic8259,
+            pit8253::Pit8253Response,
+            upd4990::Upd4990,
+        },
+        machine_definition::{MachineAttribute, MachineConfig, MachineKind, MemoryType},
         modules::{
             audio::{
                 pcspeaker::PC_SPEAKER_GATE_TIMER2,
@@ -17,7 +26,10 @@ use crate::{
         rtc_init, PortsPair,
     },
     sync_state::EmuInputEvent,
-    types::{Timer, TimerCalleeId, TimerRequest, MOUSE_BAUDRATE, POST_PORT, SAMPLE_RATE},
+    types::{
+        Timer, TimerCalleeId, TimerRequest, AUDIO_SAMPLES_PER_VIDEO_FRAME, MOUSE_BAUDRATE,
+        PC98_FB_HEIGHT, PC98_FB_WIDTH, PC98_VSYNC_TICK_HZ, POST_PORT, SAMPLE_RATE,
+    },
 };
 use anyhow::Result;
 use std::path::PathBuf;
@@ -50,6 +62,7 @@ use super::{
 const INS8250_BASE_CLOCK: u32 = 1_843_200;
 
 pub struct DataBus {
+    machine_kind: MachineKind,
     vga: Vga,
     mem_map: MemoryMap,
     ports: Ports,
@@ -63,6 +76,12 @@ pub struct DataBus {
     blaster: SbDevice,
     mouse: Mouse,
     timing: Timing,
+    pic_pc98: DualPic8259,
+    sysport_pc98: Pc98SysPort8255,
+    printer_pc98: Pc98Printer8255,
+    upd4990: Upd4990,
+    pc98_sys: Pc98SystemIo,
+    pc98_fb: Vec<u32>,
     scancode: u8,
     port_60_has_new_data: bool,
     pending_key_was_read: bool,
@@ -77,6 +96,7 @@ impl DataBus {
     pub fn new() -> DataBus {
         let mem_map = MemoryMap::new();
         DataBus {
+            machine_kind: MachineKind::Xt,
             vga: Vga::new(),
             mem_map,
             ports: Ports::new(),
@@ -90,6 +110,12 @@ impl DataBus {
             blaster: SbDevice::new(),
             mouse: Mouse::new(),
             timing: Timing::new(),
+            pic_pc98: DualPic8259::new(),
+            sysport_pc98: Pc98SysPort8255::new(),
+            printer_pc98: Pc98Printer8255::new(),
+            upd4990: Upd4990::new(),
+            pc98_sys: Pc98SystemIo::new(PC98_DEFAULT_DIPSW),
+            pc98_fb: Vec::new(),
             scancode: 0,
             port_60_has_new_data: false,
             pending_key_was_read: true,
@@ -101,8 +127,38 @@ impl DataBus {
         }
     }
 
+    pub fn is_pc98(&self) -> bool {
+        self.machine_kind == MachineKind::Pc98
+    }
+
+    pub fn is_itf_bank(&self) -> bool {
+        self.mem_map.is_itf_bank()
+    }
+
+    pub fn take_cpu_reset_request(&mut self) -> bool {
+        if self.is_pc98() {
+            self.pc98_sys.cpu_ctrl.take_reset_request()
+        } else {
+            false
+        }
+    }
+
+    pub fn pc98_vsync_tick(&mut self) {
+        if self.pc98_sys.stubs.tick_vsync() {
+            self.pic_pc98.doirq(2);
+        }
+    }
+
     pub fn init(&mut self, config: &MachineConfig, bios_disk: BiosDisk) {
-        // Initialize machine memory map
+        self.machine_kind = config.kind;
+        self.ports.clear();
+        if config.kind == MachineKind::Pc98 {
+            self.bios_disk = bios_disk;
+            self.init_pc98(config);
+            return;
+        }
+
+        // Initialize XT machine memory map
         for mem_config in config.mem_configs.iter() {
             match mem_config.memtype {
                 MemoryType::Ram => {
@@ -128,10 +184,21 @@ impl DataBus {
     }
 
     pub fn render_vga(&mut self) {
+        if self.is_pc98() {
+            return;
+        }
         self.vga.render();
     }
 
     pub fn vga_texture_data(&mut self) -> Option<(&[u32], usize, u32, u32)> {
+        if self.is_pc98() {
+            return Some((
+                &self.pc98_fb,
+                (PC98_FB_WIDTH * 4) as usize,
+                PC98_FB_WIDTH,
+                PC98_FB_HEIGHT,
+            ));
+        }
         self.vga.texture_data()
     }
 
@@ -144,7 +211,11 @@ impl DataBus {
     }
 
     pub fn is_irq1_pending(&self) -> bool {
-        self.pic8259.is_pending(1)
+        if self.is_pc98() {
+            self.pic_pc98.is_pending(1)
+        } else {
+            self.pic8259.is_pending(1)
+        }
     }
 
     pub fn set_scancode(&mut self, code: u8) -> bool {
@@ -228,21 +299,35 @@ impl DataBus {
     pub fn pit8253_tick(&mut self) -> Pit8253Response {
         let cpu_cycles = self.timing.cycles();
         let res = self.pit8253.tick(cpu_cycles);
-        self.pcspeaker.add_transitions(&res.transitions);
-        self.accumulate_pit_elapsed_samples(cpu_cycles);
+        if !self.is_pc98() {
+            self.pcspeaker.add_transitions(&res.transitions);
+            self.accumulate_pit_elapsed_samples(cpu_cycles);
+        }
         res
     }
 
     pub fn pic8259_nextintr(&mut self) -> Option<u8> {
-        self.pic8259.nextintr()
+        if self.is_pc98() {
+            self.pic_pc98.nextintr()
+        } else {
+            self.pic8259.nextintr()
+        }
     }
 
     pub fn pic8259_doirq(&mut self, irq: u8) {
-        self.pic8259.doirq(irq);
+        if self.is_pc98() {
+            self.pic_pc98.doirq(irq);
+        } else {
+            self.pic8259.doirq(irq);
+        }
     }
 
     pub fn is_irq1_in_service(&self) -> bool {
-        self.pic8259.is_in_service(1)
+        if self.is_pc98() {
+            self.pic_pc98.is_in_service(1)
+        } else {
+            self.pic8259.is_in_service(1)
+        }
     }
 
     pub fn last_key_read_cycle(&self) -> u64 {
@@ -250,6 +335,10 @@ impl DataBus {
     }
 
     pub fn drain_audio_samples(&mut self) -> Vec<f32> {
+        if self.is_pc98() {
+            // return silence before P6 (beep) / P9 (OPNA)
+            return vec![0.0f32; AUDIO_SAMPLES_PER_VIDEO_FRAME];
+        }
         self.pcspeaker.flush_samples();
         let pc_samples = self.pcspeaker.drain_samples();
         let cpu_cycles = self.timing.cycles();
@@ -301,8 +390,10 @@ impl DataBus {
 
     pub fn update_timing(&mut self, cpu_cycles: u64) {
         self.timing.update(cpu_cycles);
-        self.blaster
-            .update_opl3_timer(cpu_cycles, self.timing.freq());
+        if !self.is_pc98() {
+            self.blaster
+                .update_opl3_timer(cpu_cycles, self.timing.freq());
+        }
     }
 
     pub fn remaining_cycles(&self) -> u64 {
@@ -452,6 +543,41 @@ impl DataBus {
                     let cycles = self.timing.cycles();
                     return self.vga.read_port(portnum, cycles);
                 }
+                PortsCalleeId::Pc98PicRead => return self.pic_pc98.read(portnum),
+                PortsCalleeId::Pc98PitRead => {
+                    return self.pit8253.read_pc98(portnum, self.timing.cycles());
+                }
+                PortsCalleeId::Pc98DmacReadPort => return self.i8237.read_port_pc98(portnum),
+                PortsCalleeId::Pc98DmacReadPage => return self.i8237.read_page_pc98(portnum),
+                PortsCalleeId::Pc98SysPortRead => {
+                    return self.sysport_pc98.read_port(
+                        portnum,
+                        &self.pc98_sys.dipsw.sw,
+                        self.upd4990.cdat(),
+                        self.pc98_sys.stubs.rs232c_stat(),
+                    );
+                }
+                PortsCalleeId::Pc98PrinterRead => {
+                    return self
+                        .printer_pc98
+                        .read_port(portnum, &self.pc98_sys.dipsw.sw);
+                }
+                PortsCalleeId::Pc98CpuCtrlRead => return self.pc98_sys.cpu_ctrl.read(portnum),
+                PortsCalleeId::Pc98DipSwRead => return self.pc98_sys.dipsw.read(portnum),
+                PortsCalleeId::Pc98NecIoRead => return self.pc98_sys.necio.read(portnum),
+                PortsCalleeId::Pc98ArticRead => {
+                    return self.pc98_sys.artic.read(
+                        portnum,
+                        self.timing.cycles(),
+                        self.timing.freq(),
+                    );
+                }
+                PortsCalleeId::Pc98GdcStubRead => return self.pc98_sys.stubs.read_gdc(portnum),
+                PortsCalleeId::Pc98KbdStubRead => return self.pc98_sys.stubs.read_kbd(portnum),
+                PortsCalleeId::Pc98Rs232cStubRead => {
+                    return self.pc98_sys.stubs.read_rs232c(portnum);
+                }
+                PortsCalleeId::Pc98FdcStubRead => return self.pc98_sys.stubs.read_fdc(portnum),
                 _ => {}
             };
         }
@@ -459,6 +585,10 @@ impl DataBus {
     }
 
     pub fn read_port_u16(&mut self, portnum: u16) -> u16 {
+        if self.is_pc98() {
+            let lo = self.read_port_u8(portnum) as u16;
+            return lo | ((self.read_port_u8(portnum.wrapping_add(1)) as u16) << 8);
+        }
         let portnum = portnum & 0x0FFF;
         if portnum == POST_PORT {
             return self.post_code as u16 | ((self.read_port_u8(portnum + 1) as u16) << 8);
@@ -629,6 +759,65 @@ impl DataBus {
                         self.timing.disable_timer(req.timer_requests[1].id);
                     }
                 }
+                PortsCalleeId::Pc98PicWrite => {
+                    self.pic_pc98.write(portnum, value);
+                }
+                PortsCalleeId::Pc98PitWrite => {
+                    let cpu_cycles = self.timing.cycles();
+                    let res = self.pit8253.write_pc98(portnum, value, cpu_cycles);
+                    if res.clear_irq0 {
+                        self.pic_pc98.clear_irq(0);
+                    }
+                }
+                PortsCalleeId::Pc98DmacWritePort => {
+                    self.i8237.write_port_pc98(portnum, value);
+                }
+                PortsCalleeId::Pc98DmacWritePage => {
+                    self.i8237.write_page_pc98(portnum, value);
+                }
+                PortsCalleeId::Pc98DmacWriteBound => {
+                    self.i8237.write_bound_pc98(value);
+                }
+                PortsCalleeId::Pc98SysPortWrite => {
+                    self.sysport_pc98.write_port(portnum, value);
+                }
+                PortsCalleeId::Pc98PrinterWrite => {
+                    self.printer_pc98.write_port(portnum, value);
+                }
+                PortsCalleeId::Pc98RtcWrite => {
+                    self.upd4990.write_port(value);
+                }
+                PortsCalleeId::Pc98NmiWrite => {
+                    self.pc98_sys.nmi.write(portnum, value);
+                }
+                PortsCalleeId::Pc98CpuCtrlWrite => {
+                    self.pc98_sys.cpu_ctrl.write(portnum, value);
+                }
+                PortsCalleeId::Pc98DipSwWrite => {
+                    self.pc98_sys.dipsw.write(portnum, value);
+                }
+                PortsCalleeId::Pc98NecIoWrite => {
+                    if let Some(itf_bank) = self.pc98_sys.necio.write(portnum, value) {
+                        self.mem_map.set_itf_bank(itf_bank);
+                    }
+                }
+                PortsCalleeId::Pc98ArticWrite => {
+                    self.pc98_sys.artic.write(portnum, value);
+                }
+                PortsCalleeId::Pc98GdcStubWrite => {
+                    if let Some(analog_16color) = self.pc98_sys.stubs.write_gdc(portnum, value) {
+                        self.mem_map.set_analog_16color(analog_16color);
+                    }
+                }
+                PortsCalleeId::Pc98KbdStubWrite => {
+                    self.pc98_sys.stubs.write_kbd(portnum, value);
+                }
+                PortsCalleeId::Pc98Rs232cStubWrite => {
+                    self.pc98_sys.stubs.write_rs232c(portnum, value);
+                }
+                PortsCalleeId::Pc98FdcStubWrite => {
+                    self.pc98_sys.stubs.write_fdc(portnum, value);
+                }
                 _ => {}
             };
         }
@@ -655,6 +844,11 @@ impl DataBus {
     }
 
     pub fn write_port_u16(&mut self, portnum: u16, value: u16) {
+        if self.is_pc98() {
+            self.write_port_u8(portnum, value as u8);
+            self.write_port_u8(portnum.wrapping_add(1), (value >> 8) as u8);
+            return;
+        }
         let portnum = portnum & 0x0FFF;
         if portnum == POST_PORT {
             self.post_code = value as u8;
@@ -689,6 +883,121 @@ impl DataBus {
             self.last_key_read_cycle = self.timing.cycles();
         }
         code
+    }
+
+    fn init_pc98(&mut self, config: &MachineConfig) {
+        let bios_data = config
+            .pc98
+            .bios_data
+            .as_deref()
+            .expect("PC-98 bios.rom data must be loaded");
+        let itf_data = config
+            .pc98
+            .itf_data
+            .as_deref()
+            .expect("PC-98 itf.rom data must be loaded");
+
+        self.mem_map.init_pc98(bios_data, itf_data);
+
+        // 2. Allocation of a provisional 640x400 black frame buffer (Connecting rendering/drawing to TVRAM via P4).
+        self.pc98_fb = vec![0xFF00_0000; (PC98_FB_WIDTH * PC98_FB_HEIGHT) as usize];
+
+        self.pic_pc98.init();
+        self.pit8253.init_pc98(&mut self.timing);
+        self.i8237.init_pc98();
+        self.sysport_pc98.reset();
+        self.printer_pc98.reset();
+        self.upd4990.reset();
+        self.pc98_sys.reset(config.pc98.dipsw);
+
+        let vsync_timer = Timer {
+            interval: 564,
+            previous: 0,
+            callee_id: TimerCalleeId::Pc98Vsync,
+            enabled: true,
+            hz: 0,
+        };
+        let vsync_id = self.timing.add_timer(vsync_timer);
+        self.timing
+            .update_interval_freq(vsync_id, PC98_VSYNC_TICK_HZ);
+
+        self.ports.register_ports(
+            DualPic8259::PC98_PORTS,
+            Some(PortsCalleeId::Pc98PicRead),
+            Some(PortsCalleeId::Pc98PicWrite),
+        );
+        self.ports.register_ports(
+            Pit8253::PC98_PORTS,
+            Some(PortsCalleeId::Pc98PitRead),
+            Some(PortsCalleeId::Pc98PitWrite),
+        );
+        self.ports.register_ports(
+            I8237A::PC98_DMAC_PORTS,
+            Some(PortsCalleeId::Pc98DmacReadPort),
+            Some(PortsCalleeId::Pc98DmacWritePort),
+        );
+        self.ports.register_ports(
+            I8237A::PC98_PAGE_PORTS,
+            Some(PortsCalleeId::Pc98DmacReadPage),
+            Some(PortsCalleeId::Pc98DmacWritePage),
+        );
+        self.ports.register_port(
+            I8237A::PC98_BOUND_PORT,
+            None,
+            Some(PortsCalleeId::Pc98DmacWriteBound),
+        );
+        self.ports.register_ports(
+            Pc98SysPort8255::PC98_PORTS,
+            Some(PortsCalleeId::Pc98SysPortRead),
+            Some(PortsCalleeId::Pc98SysPortWrite),
+        );
+        self.ports.register_ports(
+            Pc98Printer8255::PC98_PORTS,
+            Some(PortsCalleeId::Pc98PrinterRead),
+            Some(PortsCalleeId::Pc98PrinterWrite),
+        );
+        self.ports
+            .register_port(Upd4990::PC98_PORT, None, Some(PortsCalleeId::Pc98RtcWrite));
+        self.ports
+            .register_ports(Pc98Nmi::PC98_PORTS, None, Some(PortsCalleeId::Pc98NmiWrite));
+        self.ports.register_ports(
+            Pc98CpuCtrl::PC98_PORTS,
+            Some(PortsCalleeId::Pc98CpuCtrlRead),
+            Some(PortsCalleeId::Pc98CpuCtrlWrite),
+        );
+        self.ports.enable_pc98_dipsw();
+        self.ports.register_ports(
+            Pc98NecIo::PC98_PORTS,
+            Some(PortsCalleeId::Pc98NecIoRead),
+            Some(PortsCalleeId::Pc98NecIoWrite),
+        );
+        self.ports.register_ports(
+            Pc98Artic::PC98_PORTS,
+            Some(PortsCalleeId::Pc98ArticRead),
+            Some(PortsCalleeId::Pc98ArticWrite),
+        );
+
+        // --- P3 Temporary Stub Registration (Sequentially replaced by P4, P5, and P6) ---
+        self.ports.register_ports(
+            Pc98P3Stubs::GDC_STUB_PORTS,
+            Some(PortsCalleeId::Pc98GdcStubRead),
+            Some(PortsCalleeId::Pc98GdcStubWrite),
+        );
+        self.ports.register_ports(
+            Pc98P3Stubs::KBD_STUB_PORTS,
+            Some(PortsCalleeId::Pc98KbdStubRead),
+            Some(PortsCalleeId::Pc98KbdStubWrite),
+        );
+        self.ports.register_ports(
+            Pc98P3Stubs::RS232C_STUB_PORTS,
+            Some(PortsCalleeId::Pc98Rs232cStubRead),
+            Some(PortsCalleeId::Pc98Rs232cStubWrite),
+        );
+        self.ports.register_ports(
+            Pc98P3Stubs::FDC_STUB_PORTS,
+            Some(PortsCalleeId::Pc98FdcStubRead),
+            Some(PortsCalleeId::Pc98FdcStubWrite),
+        );
     }
 
     fn init_generic_xt(&mut self, config: &MachineConfig) {

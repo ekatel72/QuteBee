@@ -1,3 +1,10 @@
+pub const PC98_DEFAULT_SPEED: f64 = 10.0;
+pub const PC98_FB_WIDTH: u32 = 640;
+pub const PC98_FB_HEIGHT: u32 = 400;
+pub const PC98_VSYNC_HZ: f64 = 56.4;
+pub const PC98_VSYNC_TICK_HZ: f64 = PC98_VSYNC_HZ * 10.0; // 564.0Hz
+pub const PC98_BIOS_ROM_SIZE: usize = 0x18000; // 96KB (0xE8000-0xFFFFF)
+pub const PC98_ITF_ROM_SIZE: usize = 0x08000; // 32KB (0xF8000-0xFFFFF overlay)
 pub const SAMPLE_RATE: f64 = 48000.0;
 pub const MACHINE_CONFIG_FILE: &str = "config.toml";
 pub const POST_PORT: u16 = 0x0080; // Power-On Self-Test
@@ -32,7 +39,9 @@ pub enum TimerCalleeId {
     VgaHBlank,
     VgaHBlankEnd,
     VgaDraw,
+    Pc98Vsync,
 }
+
 pub struct Timer {
     pub interval: u64,
     pub previous: u64,

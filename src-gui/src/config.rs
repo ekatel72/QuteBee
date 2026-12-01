@@ -1,7 +1,8 @@
 use anyhow::{bail, Context, Result};
 use directories::ProjectDirs;
 use qutebee_core::machine::modules::disk::BiosDisk;
-use qutebee_core::machine::{BootDrive, MachineConfig, SoundBlasterConfig};
+use qutebee_core::machine::{BootDrive, MachineConfig, MachineKind, SoundBlasterConfig};
+use qutebee_core::types::{PC98_BIOS_ROM_SIZE, PC98_ITF_ROM_SIZE};
 use serde::Deserialize;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,7 +19,9 @@ const APP_DIRS_QUALIFIER: &str = "";
 const APP_DIRS_ORGANIZATION: &str = "";
 const APP_DIRS_APPLICATION: &str = "qutebee";
 const CLI_HINT: &str = "Use -c/--config <PATH> to specify the config file explicitly.";
-#[derive(Debug, Deserialize)]
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 struct DiskConfig {
     fd0: Option<String>,
     fd1: Option<String>,
@@ -29,15 +32,25 @@ struct DiskConfig {
 
 #[derive(Debug, Deserialize)]
 struct AppConfig {
+    #[serde(default)]
     disk: DiskConfig,
     machine: MachineConfig,
+    #[serde(default)]
     sdl: SdlConfig,
 }
 
 #[derive(Debug, Deserialize, Clone)]
+#[serde(default)]
 struct SdlConfig {
-    #[serde(default = "default_mouse_sensitivity")]
     mouse_sensitivity: f32,
+}
+
+impl Default for SdlConfig {
+    fn default() -> Self {
+        Self {
+            mouse_sensitivity: default_mouse_sensitivity(),
+        }
+    }
 }
 
 fn default_mouse_sensitivity() -> f32 {
@@ -72,32 +85,40 @@ impl ConfigLoader {
             .with_context(|| format!("Failed to read config: {}", config_path.display()))?;
         let mut app_config: AppConfig = toml::from_str(&toml_str)
             .with_context(|| format!("Failed to parse config: {}", config_path.display()))?;
-        Self::validate_sound_blaster(&app_config.machine.sound_blaster)?;
 
-        // Load BIOS/ROM files: check existence and size.
-        for mem in &mut app_config.machine.mem_configs {
-            if let Some(ref filename) = mem.filename {
-                let path = base_dir.join(filename);
-                if !path.exists() {
-                    bail!("BIOS/ROM file not found: {}", path.display());
+        match app_config.machine.kind {
+            MachineKind::Pc98 => {
+                Self::load_pc98_roms(base_dir, &mut app_config.machine)?;
+            }
+            MachineKind::Xt => {
+                Self::validate_sound_blaster(&app_config.machine.sound_blaster)?;
+                // Load XT BIOS/ROM files: check existence and size.
+                for mem in &mut app_config.machine.mem_configs {
+                    if let Some(ref filename) = mem.filename {
+                        let path = base_dir.join(filename);
+                        if !path.exists() {
+                            bail!("BIOS/ROM file not found: {}", path.display());
+                        }
+                        let metadata = fs::metadata(&path).with_context(|| {
+                            format!("Failed to read metadata: {}", path.display())
+                        })?;
+                        let file_size = metadata.len() as u32;
+                        if file_size != mem.size {
+                            bail!(
+                                "BIOS/ROM size mismatch for {}: expected {} but got {}",
+                                path.display(),
+                                mem.size,
+                                file_size
+                            );
+                        }
+                        let file_data = fs::read(&path).with_context(|| {
+                            format!("Failed to read ROM file: {}", path.display())
+                        })?;
+                        mem.data = Some(file_data);
+                    }
                 }
-                let metadata = fs::metadata(&path)
-                    .with_context(|| format!("Failed to read metadata: {}", path.display()))?;
-                let file_size = metadata.len() as u32;
-                if file_size != mem.size {
-                    bail!(
-                        "BIOS/ROM size mismatch for {}: expected {} but got {}",
-                        path.display(),
-                        mem.size,
-                        file_size
-                    );
-                }
-                let file_data = fs::read(&path)
-                    .with_context(|| format!("Failed to read ROM file: {}", path.display()))?;
-                mem.data = Some(file_data);
             }
         }
-
         let mut bios_disk = BiosDisk::new();
 
         // Load floppy/HDD images. If any specified file is missing, return Err.
@@ -154,6 +175,39 @@ impl ConfigLoader {
             machine_config: app_config.machine,
             sdl_config: app_config.sdl,
         })
+    }
+
+    fn load_pc98_roms(base_dir: &Path, machine: &mut MachineConfig) -> Result<()> {
+        let load_exact = |label: &str, rel: Option<&String>, expected: usize| -> Result<Vec<u8>> {
+            let filename = rel.ok_or_else(|| {
+                anyhow::anyhow!("machine.pc98.{label} must be specified in PC-98 mode")
+            })?;
+            let path = base_dir.join(filename);
+            if !path.exists() {
+                bail!("PC-98 {label} file not found: {}", path.display());
+            }
+            let data = fs::read(&path)
+                .with_context(|| format!("Failed to read PC-98 {label}: {}", path.display()))?;
+            if data.len() != expected {
+                bail!(
+                    "PC-98 {label} size mismatch for {}: expected {} bytes but got {}",
+                    path.display(),
+                    expected,
+                    data.len()
+                );
+            }
+            Ok(data)
+        };
+
+        let bios_data = load_exact(
+            "bios_rom",
+            machine.pc98.bios_rom.as_ref(),
+            PC98_BIOS_ROM_SIZE,
+        )?;
+        let itf_data = load_exact("itf_rom", machine.pc98.itf_rom.as_ref(), PC98_ITF_ROM_SIZE)?;
+        machine.pc98.bios_data = Some(bios_data);
+        machine.pc98.itf_data = Some(itf_data);
+        Ok(())
     }
 
     fn validate_sound_blaster(cfg: &SoundBlasterConfig) -> Result<()> {

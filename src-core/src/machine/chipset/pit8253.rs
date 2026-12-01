@@ -16,7 +16,13 @@ use std::sync::atomic::Ordering;
 const MINIMUM_COUNTER_F: f32 = 50.0;
 const NUM_PORTS: usize = 4;
 const PIT_BASE_FREQUENCY: f64 = 1_193_182.0;
+pub const PIT_PC98_FREQUENCY_10MHZ: f64 = 2_457_600.0;
 const MS_PER_PIT_TICK: f32 = 1000.0 / 1_193_182.0;
+
+pub struct Pit8253WriteResult {
+    pub transitions: Vec<Transition>,
+    pub clear_irq0: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Transition {
@@ -495,6 +501,9 @@ pub struct Pit8253 {
     last_out: [u8; 3usize],
     last_cpu_cycles: u64,
     cpu_freq: u64,
+    base_freq: f64,
+    pc98_mode: bool,
+    pending_irq0: bool,
     gate: [bool; 3usize],
     gate_prev: [bool; 3usize],
     waiting_trigger: [bool; 3usize],
@@ -504,8 +513,13 @@ pub struct Pit8253 {
 }
 
 impl Pit8253 {
+    pub const PC98_PORTS: &'static [u16] =
+        &[0x71, 0x73, 0x75, 0x77, 0x3FD9, 0x3FDB, 0x3FDD, 0x3FDF];
+
     pub fn new() -> Pit8253 {
         let mut pit = Pit8253::default();
+        pit.base_freq = PIT_BASE_FREQUENCY;
+        pit.pc98_mode = false;
         pit.gate[0] = true;
         pit.gate[1] = true;
         pit.gate_prev[0] = true;
@@ -518,7 +532,7 @@ impl Pit8253 {
         let mut transitions = Vec::new();
         if channel < 3 {
             self.gate[channel] = high;
-            if channel == 2 {
+            if channel == 2 && !self.pc98_mode {
                 transitions.extend(self.sync_pit2(cpu_cycles, |pit| pit.enable_gate(high)));
             }
         }
@@ -538,6 +552,9 @@ impl Pit8253 {
     }
 
     pub fn init(&mut self, timing: &mut Timing) {
+        self.base_freq = PIT_BASE_FREQUENCY;
+        self.pc98_mode = false;
+        self.pending_irq0 = false;
         self.cpu_freq = timing.freq();
         self.last_cpu_cycles = 0;
         let timer = Timer {
@@ -550,122 +567,152 @@ impl Pit8253 {
         timing.add_timer(timer);
     }
 
-    pub fn tick(&mut self, cpu_cycles: u64) -> Pit8253Response {
+    pub fn init_pc98(&mut self, timing: &mut Timing) {
+        *self = Pit8253::new();
+        self.base_freq = PIT_PC98_FREQUENCY_10MHZ;
+        self.pc98_mode = true;
+        self.cpu_freq = timing.freq();
+        self.last_cpu_cycles = 0;
+        self.gate = [true, true, true];
+        self.gate_prev = [true, true, true];
+
+        // ch0: system timer (mode 3, reload=0x10000)
+        self.mode[0] = 3;
+        self.rlmode[0] = 3;
+        self.reload[0] = 0x10000;
+        self.counter[0] = 0x10000;
+        self.active[0] = 1;
+        self.out[0] = 1;
+        // ch1: BEEP (mode 3, 2.4576MHz / 1229 ≈ 2000Hz)
+        self.mode[1] = 3;
+        self.rlmode[1] = 3;
+        self.reload[1] = 1229;
+        self.counter[1] = 1229;
+        self.active[1] = 1;
+        self.out[1] = 1;
+        // ch2: RS-232C  (mode 3)
+        self.mode[2] = 3;
+        self.rlmode[2] = 3;
+        self.reload[2] = 0x10000;
+        self.counter[2] = 0x10000;
+        self.active[2] = 0;
+        self.out[2] = 1;
+
+        let timer = Timer {
+            interval: 48000,
+            previous: 0,
+            callee_id: TimerCalleeId::I8253,
+            enabled: true,
+            hz: 0,
+        };
+        timing.add_timer(timer);
+    }
+
+    fn advance_counters_to(&mut self, cpu_cycles: u64) {
         let elapsed_cpu = cpu_cycles.saturating_sub(self.last_cpu_cycles);
         self.last_cpu_cycles = cpu_cycles;
-
-        let mut response = Pit8253Response {
-            i8259_irq: None,
-            transitions: Vec::new(),
-        };
-        if self.cpu_freq == 0 {
-            return response;
+        if self.cpu_freq == 0 || elapsed_cpu == 0 {
+            return;
         }
 
-        let pit_per_cpu = PIT_BASE_FREQUENCY / self.cpu_freq as f64;
+        let pit_per_cpu = self.base_freq / self.cpu_freq as f64;
         let exact_clocks = elapsed_cpu as f64 * pit_per_cpu + self.pit_clock_frac;
         let pit_clocks = exact_clocks.floor() as i32;
         self.pit_clock_frac = exact_clocks - pit_clocks as f64;
+
+        let ch_limit = if self.pc98_mode { 3 } else { 2 };
         if pit_clocks > 0 {
-            for i in 0..2 {
+            for i in 0..ch_limit {
                 if self.active[i] != 0 {
                     let gated_mode = matches!(self.mode[i], 0 | 2 | 3 | 4);
                     if !self.gate[i] && gated_mode {
-                        // Counting suspended; do nothing this tick.
-                    } else {
-                        match self.mode[i] {
-                            0 => {
-                                // Interrupt on Terminal Count
-                                self.counter[i] -= pit_clocks;
-                                if self.counter[i] <= 0 {
-                                    self.counter[i] = 0;
-                                    self.out[i] = 1;
-                                    self.last_out[i] = 1;
-                                    self.active[i] = 0; // stop counting after terminal count
-                                    if i == 0 {
-                                        response.i8259_irq = Some(0);
-                                    }
+                        continue;
+                    }
+                    match self.mode[i] {
+                        0 => {
+                            self.counter[i] -= pit_clocks;
+                            if self.counter[i] <= 0 {
+                                self.counter[i] = 0;
+                                self.out[i] = 1;
+                                self.last_out[i] = 1;
+                                self.active[i] = 0;
+                                if i == 0 {
+                                    self.pending_irq0 = true;
                                 }
                             }
-                            1 => {
-                                // One-Shot (Hardware Retriggerable)
-                                self.counter[i] -= pit_clocks;
-                                if self.counter[i] <= 0 {
-                                    self.counter[i] = 0;
-                                    self.out[i] = 1;
-                                    self.last_out[i] = 1;
-                                    self.active[i] = 0; // stop counting until next trigger
-                                }
+                        }
+                        1 => {
+                            self.counter[i] -= pit_clocks;
+                            if self.counter[i] <= 0 {
+                                self.counter[i] = 0;
+                                self.out[i] = 1;
+                                self.last_out[i] = 1;
+                                self.active[i] = 0;
                             }
-                            2 => {
-                                // Rate Generator
-                                self.counter[i] -= pit_clocks;
+                        }
+                        2 => {
+                            self.counter[i] -= pit_clocks;
+                            let reload = self.reload[i].max(1);
+                            while self.counter[i] <= 0 {
+                                self.last_out[i] = self.out[i];
+                                self.out[i] ^= 1;
+                                if i == 0 {
+                                    self.pending_irq0 = true;
+                                }
+                                self.counter[i] += reload;
+                            }
+                        }
+                        3 => {
+                            self.counter[i] -= pit_clocks;
+                            if self.counter[i] <= 0 {
+                                let reload = self.reload[i].max(1);
+                                let mut toggle_count = 0;
                                 while self.counter[i] <= 0 {
+                                    self.counter[i] += reload;
+                                    toggle_count += 1;
+                                }
+                                if toggle_count % 2 != 0 {
                                     self.last_out[i] = self.out[i];
                                     self.out[i] ^= 1;
-                                    if i == 0 {
-                                        response.i8259_irq = Some(0);
-                                    }
-                                    self.counter[i] += self.reload[i];
+                                }
+                                if i == 0 && (toggle_count >= 2 || self.out[i] != self.last_out[i])
+                                {
+                                    self.pending_irq0 = true;
                                 }
                             }
-                            3 => {
-                                // Square Wave Generator
-                                self.counter[i] -= pit_clocks;
-                                if self.counter[i] <= 0 {
-                                    let reload = self.reload[i].max(1);
-                                    let mut toggle_count = 0;
-                                    while self.counter[i] <= 0 {
-                                        self.counter[i] += reload;
-                                        toggle_count += 1;
-                                    }
-                                    if toggle_count % 2 != 0 {
-                                        self.last_out[i] = self.out[i];
-                                        self.out[i] ^= 1;
-                                    }
-                                    if i == 0 && self.out[i] != self.last_out[i] {
-                                        response.i8259_irq = Some(0);
-                                    }
-                                }
-                            }
-                            4 => {
-                                // Software Triggered Strobe
-                                self.counter[i] -= pit_clocks;
-                                if self.counter[i] <= 0 {
-                                    self.counter[i] = 0;
-                                    self.out[i] = 0; // 1-clock LOW strobe
-                                    self.last_out[i] = 0;
-                                    self.active[i] = 0;
-                                    if i == 0 {
-                                        response.i8259_irq = Some(0);
-                                    }
-                                }
-                            }
-                            5 => {
-                                // Hardware Triggered Strobe
-                                self.counter[i] -= pit_clocks;
-                                if self.counter[i] <= 0 {
-                                    self.counter[i] = 0;
-                                    self.out[i] = 0; // 1-clock LOW strobe
-                                    self.last_out[i] = 0;
-                                    self.active[i] = 0;
-                                    self.waiting_trigger[i] = true;
-                                    if i == 0 {
-                                        response.i8259_irq = Some(0);
-                                    }
-                                }
-                            }
-                            _ => {}
                         }
+                        4 => {
+                            self.counter[i] -= pit_clocks;
+                            if self.counter[i] <= 0 {
+                                self.counter[i] = 0;
+                                self.out[i] = 0;
+                                self.last_out[i] = 0;
+                                self.active[i] = 0;
+                                if i == 0 {
+                                    self.pending_irq0 = true;
+                                }
+                            }
+                        }
+                        5 => {
+                            self.counter[i] -= pit_clocks;
+                            if self.counter[i] <= 0 {
+                                self.counter[i] = 0;
+                                self.out[i] = 0;
+                                self.last_out[i] = 0;
+                                self.active[i] = 0;
+                                self.waiting_trigger[i] = true;
+                                if i == 0 {
+                                    self.pending_irq0 = true;
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
         }
-        response
-            .transitions
-            .extend(self.advance_pit2_if_needed(cpu_cycles));
 
-        for i in 0..2 {
+        for i in 0..ch_limit {
             if matches!(self.mode[i], 1 | 5)
                 && !self.gate_prev[i]
                 && self.gate[i]
@@ -680,80 +727,106 @@ impl Pit8253 {
             }
             self.gate_prev[i] = self.gate[i];
         }
+    }
+
+    pub fn tick(&mut self, cpu_cycles: u64) -> Pit8253Response {
+        self.advance_counters_to(cpu_cycles);
+        let mut response = Pit8253Response {
+            i8259_irq: if self.pending_irq0 {
+                self.pending_irq0 = false;
+                Some(0)
+            } else {
+                None
+            },
+            transitions: Vec::new(),
+        };
+        if !self.pc98_mode {
+            response
+                .transitions
+                .extend(self.advance_pit2_if_needed(cpu_cycles));
+        }
         response
     }
 
     pub fn write(&mut self, portnum: u16, value: u8, cpu_cycles: u64) -> Vec<Transition> {
+        let reg = (portnum as usize) & 3;
+        self.write_reg(reg, value, cpu_cycles).transitions
+    }
+
+    pub fn write_pc98(&mut self, portnum: u16, value: u8, cpu_cycles: u64) -> Pit8253WriteResult {
+        self.advance_counters_to(cpu_cycles);
+        let reg = ((portnum >> 1) & 3) as usize;
+        self.write_reg(reg, value, cpu_cycles)
+    }
+
+    fn write_reg(&mut self, reg: usize, value: u8, cpu_cycles: u64) -> Pit8253WriteResult {
         let mut transitions = Vec::new();
-        let portnum = portnum as usize & 3;
-        match portnum {
+        let mut clear_irq0 = false;
+        match reg {
             0..=2 => {
-                //load counters
                 let mut loaded = false;
-                match self.rlmode[portnum] {
+                match self.rlmode[reg] {
                     1 => {
-                        //LSB only
-                        self.reload[portnum] = value as i32;
-                        if self.reload[portnum] == 0 {
-                            self.reload[portnum] = 65536;
+                        self.reload[reg] = value as i32;
+                        if self.reload[reg] == 0 {
+                            self.reload[reg] = 65536;
                         }
-                        self.counter[portnum] = self.reload[portnum];
-                        self.active[portnum] = 1;
+                        self.counter[reg] = self.reload[reg];
+                        self.active[reg] = 1;
                         loaded = true;
                     }
                     2 => {
-                        //MSB only
-                        self.reload[portnum] = (value as i32) << 8;
-                        if self.reload[portnum] == 0 {
-                            self.reload[portnum] = 65536;
+                        self.reload[reg] = (value as i32) << 8;
+                        if self.reload[reg] == 0 {
+                            self.reload[reg] = 65536;
                         }
-                        self.counter[portnum] = self.reload[portnum];
-                        self.active[portnum] = 1;
+                        self.counter[reg] = self.reload[reg];
+                        self.active[reg] = 1;
                         loaded = true;
                     }
                     3 => {
-                        //LSB, then MSB
-                        if self.dataflipflop[portnum] == 0 {
-                            //LSB
-                            self.reload[portnum] = (self.reload[portnum] & 0xFF00) | value as i32;
+                        if self.dataflipflop[reg] == 0 {
+                            self.reload[reg] = (self.reload[reg] & 0xFF00) | value as i32;
                         } else {
-                            //MSB
-                            self.reload[portnum] =
-                                (self.reload[portnum] & 0x00FF) | ((value as i32) << 8);
-                            self.counter[portnum] = self.reload[portnum];
-                            if self.reload[portnum] == 0 {
-                                self.reload[portnum] = 65536;
-                                self.counter[portnum] = 65536;
+                            self.reload[reg] = (self.reload[reg] & 0x00FF) | ((value as i32) << 8);
+                            self.counter[reg] = self.reload[reg];
+                            if self.reload[reg] == 0 {
+                                self.reload[reg] = 65536;
+                                self.counter[reg] = 65536;
                             }
-                            self.active[portnum] = 1;
+                            self.active[reg] = 1;
                             loaded = true;
                         }
-                        self.dataflipflop[portnum] ^= 1;
+                        self.dataflipflop[reg] ^= 1;
                     }
                     _ => {}
                 }
                 if loaded {
-                    if portnum == 2 {
+                    if reg == 0 && self.pc98_mode {
+                        self.pending_irq0 = false;
+                        clear_irq0 = true;
+                    }
+                    if reg == 2 && !self.pc98_mode {
                         let reload = self.reload[2];
                         transitions
                             .extend(self.sync_pit2(cpu_cycles, |pit| pit.write_count(reload)));
                     } else {
-                        match self.mode[portnum] {
+                        match self.mode[reg] {
                             0 => {
-                                self.out[portnum] = 0;
-                                self.active[portnum] = 1;
+                                self.out[reg] = 0;
+                                self.active[reg] = 1;
                             }
                             1 | 5 => {
-                                self.out[portnum] = 1;
-                                self.waiting_trigger[portnum] = true;
-                                self.active[portnum] = 0;
+                                self.out[reg] = 1;
+                                self.waiting_trigger[reg] = true;
+                                self.active[reg] = 0;
                             }
                             2 | 3 => {
-                                self.out[portnum] = 1;
+                                self.out[reg] = 1;
                             }
                             4 => {
-                                self.out[portnum] = 1;
-                                self.active[portnum] = 1;
+                                self.out[reg] = 1;
+                                self.active[reg] = 1;
                             }
                             _ => {}
                         }
@@ -761,17 +834,18 @@ impl Pit8253 {
                 }
             }
             3 => {
-                //control word
                 let sel: usize = value as usize >> 6;
                 if sel == 3 {
-                    return transitions;
+                    return Pit8253WriteResult {
+                        transitions,
+                        clear_irq0,
+                    };
                 }
 
-                let rl: u8 = (value >> 4) & 3u8; //read/load mode
+                let rl: u8 = (value >> 4) & 3u8;
                 if rl == 0 {
-                    // counter latching operation (ignored if already latched until read completes)
                     if !self.latched[sel] {
-                        if sel == 2 {
+                        if sel == 2 && !self.pc98_mode {
                             transitions.extend(self.advance_pit2_if_needed(cpu_cycles));
                             self.latch[2] = self.pit_counter.current_count();
                         } else {
@@ -781,19 +855,22 @@ impl Pit8253 {
                         self.dataflipflop[sel] = 0;
                     }
                 } else {
-                    //set mode
                     self.rlmode[sel] = rl;
                     self.latched[sel] = false;
                     self.mode[sel] = (value >> 1) & 7u8;
                     if self.mode[sel] & 0x02 != 0 {
-                        self.mode[sel] &= 3; //MSB is "don't care" if bit 1 is set
+                        self.mode[sel] &= 3;
                     }
                     match self.mode[sel] {
                         0 => self.out[sel] = 0,
                         1..=5 => self.out[sel] = 1,
                         _ => {}
                     }
-                    if sel == 2 {
+                    if sel == 0 && self.pc98_mode {
+                        self.pending_irq0 = false;
+                        clear_irq0 = true;
+                    }
+                    if sel == 2 && !self.pc98_mode {
                         let mode = PitMode::from_u8(self.mode[sel]);
                         transitions
                             .extend(self.sync_pit2(cpu_cycles, |pit| pit.write_control(mode)));
@@ -803,45 +880,52 @@ impl Pit8253 {
             }
             _ => {}
         }
-        transitions
+        Pit8253WriteResult {
+            transitions,
+            clear_irq0,
+        }
     }
 
     pub fn read(&mut self, portnum: u16, cpu_cycles: u64) -> u8 {
-        let portnum = portnum as usize & 3;
+        let reg = (portnum as usize) & 3;
+        self.read_reg(reg, cpu_cycles)
+    }
 
-        if portnum == 3 {
-            return 0xFF; //no read of control word possible
+    pub fn read_pc98(&mut self, portnum: u16, cpu_cycles: u64) -> u8 {
+        self.advance_counters_to(cpu_cycles);
+        let reg = ((portnum >> 1) & 3) as usize;
+        self.read_reg(reg, cpu_cycles)
+    }
+
+    fn read_reg(&mut self, reg: usize, cpu_cycles: u64) -> u8 {
+        if reg == 3 {
+            return 0xFF;
         }
 
-        let value = if self.latched[portnum] {
-            self.latch[portnum]
-        } else if portnum == 2 {
+        let value = if self.latched[reg] {
+            self.latch[reg]
+        } else if reg == 2 && !self.pc98_mode {
             self.current_pit2_count(cpu_cycles)
         } else {
-            self.counter[portnum] as u16
+            self.counter[reg] as u16
         };
 
-        match self.rlmode[portnum] {
+        match self.rlmode[reg] {
             1 => {
-                //LSB only
-                self.latched[portnum] = false;
+                self.latched[reg] = false;
                 value as u8
             }
             2 => {
-                //MSB only
-                self.latched[portnum] = false;
+                self.latched[reg] = false;
                 (value >> 8) as u8
             }
             _ => {
-                //LSB, then MSB (case 3, but say default so MSVC stops warning me about control paths not all returning a value)
-                if self.dataflipflop[portnum] == 0 {
-                    //LSB
-                    self.dataflipflop[portnum] = 1;
+                if self.dataflipflop[reg] == 0 {
+                    self.dataflipflop[reg] = 1;
                     value as u8
                 } else {
-                    //MSB
-                    self.dataflipflop[portnum] = 0;
-                    self.latched[portnum] = false;
+                    self.dataflipflop[reg] = 0;
+                    self.latched[reg] = false;
                     (value >> 8) as u8
                 }
             }
@@ -1151,5 +1235,37 @@ mod tests {
         let lo_l = pit.read(2, 200);
         let hi_l = pit.read(2, 200);
         assert_eq!(u16::from_le_bytes([lo_l, hi_l]), 800);
+    }
+
+    #[test]
+    fn pc98_pit_24576khz_ports_and_irq0() {
+        let mut timing = Timing::new();
+        timing.set_freq(10_000_000); // V30 10MHz
+        let mut pit = Pit8253::new();
+        pit.init_pc98(&mut timing);
+
+        // ch0 = mode 0, LSB+MSB, reload = 2457 (約 1ms @ 2.4576MHz)
+        let r = pit.write_pc98(0x77, 0x30, 0);
+        assert!(r.clear_irq0);
+        let _ = pit.write_pc98(0x71, (2457 & 0xFF) as u8, 0);
+        let r2 = pit.write_pc98(0x71, (2457 >> 8) as u8, 0);
+        assert!(r2.clear_irq0);
+
+        // 0.5ms (= 5000 CPU cycles)
+        let resp1 = pit.tick(5_000);
+        assert!(resp1.i8259_irq.is_none());
+        // (2457 - ~1228 = ~1229)
+        let _ = pit.write_pc98(0x77, 0x00, 5_000);
+        let lo = pit.read_pc98(0x71, 5_000);
+        let hi = pit.read_pc98(0x71, 5_000);
+        let rem = u16::from_le_bytes([lo, hi]);
+        assert!(
+            rem > 1100 && rem < 1350,
+            "unexpected remaining count: {rem}"
+        );
+
+        // 1.1ms (= 11000 CPU cycles)
+        let resp2 = pit.tick(11_000);
+        assert_eq!(resp2.i8259_irq, Some(0));
     }
 }

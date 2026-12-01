@@ -8,10 +8,12 @@ use crate::machine::{
     data_bus::DataBus,
     machine_definition::{MachineConfig, MemoryConfig, MemoryType},
     modules::disk::BiosDisk,
+    MachineKind, Pc98Config,
 };
 
 fn setup_test_env() -> (Cpu, DataBus) {
     let config = MachineConfig {
+        kind: MachineKind::Xt,
         speed: 10.0,
         baudrate: 1200,
         attributes: vec![],
@@ -23,6 +25,7 @@ fn setup_test_env() -> (Cpu, DataBus) {
             data: None,
         }],
         sound_blaster: Default::default(),
+        pc98: Pc98Config::default(),
     };
     let mut bus = DataBus::new();
     bus.init(&config, BiosDisk::new());

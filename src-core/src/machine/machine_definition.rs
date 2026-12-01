@@ -3,7 +3,7 @@
 // Ported to Rust and modified from XTulator (`XTulator/machine.c`, `machine.h`).
 // Original work: Copyright (C) 2020 Mike Chambers (GPL-2.0-or-later).
 
-use super::{cpu::Cpu, data_bus::DataBus};
+use super::{chipset::pc98_sys::PC98_DEFAULT_DIPSW, cpu::Cpu, data_bus::DataBus};
 use crate::{
     machine::modules::disk::BiosDisk,
     speed_control::SpeedControl,
@@ -11,6 +11,42 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MachineKind {
+    #[default]
+    Xt,
+    Pc98,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(default)]
+pub struct Pc98Config {
+    pub bios_rom: Option<String>,
+    pub itf_rom: Option<String>,
+    pub font_rom: Option<String>,
+    pub sound_rom: Option<String>,
+    pub dipsw: [u8; 3],
+    #[serde(skip)]
+    pub bios_data: Option<Vec<u8>>,
+    #[serde(skip)]
+    pub itf_data: Option<Vec<u8>>,
+}
+
+impl Default for Pc98Config {
+    fn default() -> Self {
+        Self {
+            bios_rom: None,
+            itf_rom: None,
+            font_rom: None,
+            sound_rom: None,
+            dipsw: PC98_DEFAULT_DIPSW,
+            bios_data: None,
+            itf_data: None,
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -66,6 +102,7 @@ impl Default for SoundBlasterConfig {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct MachineConfig {
+    pub kind: MachineKind,
     pub speed: f64,
     pub baudrate: u32,
     pub attributes: Vec<MachineAttribute>,
@@ -73,6 +110,7 @@ pub struct MachineConfig {
     pub mem_configs: Vec<MemoryConfig>,
     #[serde(rename = "sound_blaster")]
     pub sound_blaster: SoundBlasterConfig,
+    pub pc98: Pc98Config,
 }
 
 pub struct Machine {
@@ -147,6 +185,7 @@ impl Default for MachineConfig {
             },
         ];
         MachineConfig {
+            kind: MachineKind::Xt,
             speed: DEFAULT_SPEED,
             baudrate: MOUSE_BAUDRATE,
             mem_configs,
@@ -156,6 +195,7 @@ impl Default for MachineConfig {
                 MachineAttribute::HasRtc,
             ],
             sound_blaster: SoundBlasterConfig::default(),
+            pc98: Pc98Config::default(),
         }
     }
 }
