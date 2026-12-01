@@ -9,6 +9,12 @@ use std::cmp::min;
 pub const MEMORY_RANGE: usize = 0x100000;
 pub const MEMORY_MASK: u32 = 0x0FFFFF;
 
+const PC98_TVRAM_START: usize = 0xA0000;
+const PC98_TVRAM_ATTR_START: usize = 0xA2000;
+const PC98_MSW_START: usize = 0xA3FE0;
+const PC98_TVRAM_END: usize = 0xA4000;
+const PC98_CGWIN_START: u32 = 0xA4000;
+const PC98_CGWIN_SIZE: u32 = 0x01000;
 const PC98_GRAM_E_START: usize = 0xE0000;
 const PC98_GRAM_E_SIZE: usize = 0x08000;
 const PC98_BIOS_START: usize = 0xE8000;
@@ -34,6 +40,7 @@ pub struct MemoryMap {
     pc98_mode: bool,
     itf_bank: bool,
     analog_16color: bool,
+    msw_accessable: bool,
     bios_rom: Vec<u8>,
     itf_rom: Vec<u8>,
     gram_e: Box<[u8; PC98_GRAM_E_SIZE]>,
@@ -66,6 +73,7 @@ impl MemoryMap {
             pc98_mode: false,
             itf_bank: true,
             analog_16color: false,
+            msw_accessable: false,
             bios_rom: Vec::new(),
             itf_rom: Vec::new(),
             gram_e,
@@ -92,7 +100,13 @@ impl MemoryMap {
         self.register_ram(0x00000, 0xA0000);
         // 0xA0000-0xA3FFF: TVRAM (text 0xA0000-0xA1FFF + attr 0xA2000-0xA3FFF)
         self.register_ram(0xA0000, 0x04000);
-        // 0xA8000-0xBFFFF: G-RAM plain B(0xA8000) / R(0xB0000) / G(0xB8000)
+        const PC98_DEFAULT_MEMSW: [u8; 8] = [0x48, 0x05, 0x04, 0x00, 0x01, 0x00, 0x00, 0x6E];
+        for (i, &val) in PC98_DEFAULT_MEMSW.iter().enumerate() {
+            self.memory[0xA3FE2 + i * 4] = val;
+        }
+        // 0xA4000-0xA4FFF: CG Window 4KB (DataBus -> Pc98Video::cgrom)
+        self.register_vram_range(PC98_CGWIN_START, PC98_CGWIN_SIZE);
+        // 0xA8000-0xBFFFF: G-RAM planes B(0xA8000) / R(0xB0000) / G(0xB8000)
         self.register_ram(0xA8000, 0x18000);
 
         self.bios_rom = bios_rom.to_vec();
@@ -100,6 +114,7 @@ impl MemoryMap {
         self.pc98_mode = true;
         self.itf_bank = true;
         self.analog_16color = false;
+        self.msw_accessable = false;
     }
 
     pub fn set_itf_bank(&mut self, enable: bool) {
@@ -119,6 +134,14 @@ impl MemoryMap {
         self.analog_16color
     }
 
+    pub fn set_msw_accessable(&mut self, enable: bool) {
+        self.msw_accessable = enable;
+    }
+
+    pub fn pc98_tvram(&self) -> &[u8] {
+        &self.memory[PC98_TVRAM_START..PC98_TVRAM_END]
+    }
+
     pub fn write(&mut self, addr32: u32, value: u8) -> Result<bool, MemoryError> {
         let addr = (addr32 & MEMORY_MASK) as usize;
         if self.pc98_mode {
@@ -131,6 +154,14 @@ impl MemoryMap {
                     return Ok(false);
                 }
                 return Err(MemoryError::InvalidAddress);
+            }
+            if (PC98_TVRAM_ATTR_START..PC98_TVRAM_END).contains(&addr) {
+                if (addr & 1) != 0 {
+                    return Ok(false);
+                }
+                if addr >= PC98_MSW_START && (addr & 2) != 0 && !self.msw_accessable {
+                    return Ok(false);
+                }
             }
         }
         let mem_type = self.memory_types[addr];

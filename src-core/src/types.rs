@@ -5,6 +5,7 @@ pub const PC98_VSYNC_HZ: f64 = 56.4;
 pub const PC98_VSYNC_TICK_HZ: f64 = PC98_VSYNC_HZ * 10.0; // 564.0Hz
 pub const PC98_BIOS_ROM_SIZE: usize = 0x18000; // 96KB (0xE8000-0xFFFFF)
 pub const PC98_ITF_ROM_SIZE: usize = 0x08000; // 32KB (0xF8000-0xFFFFF overlay)
+pub const PC98_FONT_ROM_SIZE: usize = 0x46800; // 288,768 bytes
 pub const SAMPLE_RATE: f64 = 48000.0;
 pub const MACHINE_CONFIG_FILE: &str = "config.toml";
 pub const POST_PORT: u16 = 0x0080; // Power-On Self-Test

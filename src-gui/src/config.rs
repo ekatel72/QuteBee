@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 use directories::ProjectDirs;
 use qutebee_core::machine::modules::disk::BiosDisk;
 use qutebee_core::machine::{BootDrive, MachineConfig, MachineKind, SoundBlasterConfig};
-use qutebee_core::types::{PC98_BIOS_ROM_SIZE, PC98_ITF_ROM_SIZE};
+use qutebee_core::types::{PC98_BIOS_ROM_SIZE, PC98_FONT_ROM_SIZE, PC98_ITF_ROM_SIZE};
 use serde::Deserialize;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -205,8 +205,19 @@ impl ConfigLoader {
             PC98_BIOS_ROM_SIZE,
         )?;
         let itf_data = load_exact("itf_rom", machine.pc98.itf_rom.as_ref(), PC98_ITF_ROM_SIZE)?;
+        let font_data = if machine.pc98.font_rom.is_some() {
+            Some(load_exact(
+                "font_rom",
+                machine.pc98.font_rom.as_ref(),
+                PC98_FONT_ROM_SIZE,
+            )?)
+        } else {
+            log::warn!("machine.pc98.font_rom is not set; text glyphs will be blank");
+            None
+        };
         machine.pc98.bios_data = Some(bios_data);
         machine.pc98.itf_data = Some(itf_data);
+        machine.pc98.font_data = font_data;
         Ok(())
     }
 

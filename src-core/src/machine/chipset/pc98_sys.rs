@@ -242,14 +242,9 @@ impl Pc98Artic {
     pub fn write(&mut self, _portnum: u16, _value: u8) {}
 }
 
-/// P3 Temporary Stub Group (To be replaced by actual modules at P4 GDC / P5 FDC / P6 KBD).
-/// This module retains only the minimum state necessary for the ITF POST polling to complete without hanging.
+/// P3/P4 Temporary Stub Group (To be replaced by actual modules at P5 FDC / P6 KBD).
 #[derive(Debug, Clone)]
 pub struct Pc98P3Stubs {
-    pub mode_ff1: u8,
-    pub mode_ff2: u8,
-    vsync_phase: u8,
-    vsync_irq_armed: bool,
     kbd_cmd: u8,
     rs232c_status: u8,
     fdc_ctrl_be: u8,
@@ -262,19 +257,12 @@ impl Default for Pc98P3Stubs {
 }
 
 impl Pc98P3Stubs {
-    pub const GDC_STUB_PORTS: &'static [u16] = &[
-        0x60, 0x62, 0x64, 0x68, 0x6A, 0x6C, 0x6E, 0xA0, 0xA2, 0xA4, 0xA6,
-    ];
     pub const KBD_STUB_PORTS: &'static [u16] = &[0x41, 0x43];
     pub const RS232C_STUB_PORTS: &'static [u16] = &[0x30, 0x32];
     pub const FDC_STUB_PORTS: &'static [u16] = &[0x90, 0x92, 0x94, 0xBE, 0xC8, 0xCA, 0xCC];
 
     pub fn new() -> Self {
         Self {
-            mode_ff1: 0x98,
-            mode_ff2: 0x00,
-            vsync_phase: 0,
-            vsync_irq_armed: false,
             kbd_cmd: 0,
             rs232c_status: 0x05, // TxRDY | TxE
             fdc_ctrl_be: 0xFB,
@@ -285,61 +273,8 @@ impl Pc98P3Stubs {
         *self = Self::new();
     }
 
-    pub fn is_vsync(&self) -> bool {
-        self.vsync_phase == 0
-    }
-
-    pub fn analog_16color(&self) -> bool {
-        (self.mode_ff2 & 0x01) != 0
-    }
-
     pub fn rs232c_stat(&self) -> u8 {
         0xF0
-    }
-
-    pub fn tick_vsync(&mut self) -> bool {
-        self.vsync_phase = (self.vsync_phase + 1) % 10;
-        if self.vsync_phase == 0 && self.vsync_irq_armed {
-            self.vsync_irq_armed = false;
-            return true;
-        }
-        false
-    }
-
-    pub fn read_gdc(&self, portnum: u16) -> u8 {
-        match portnum {
-            0x60 | 0xA0 => 0x84 | if self.is_vsync() { 0x20 } else { 0x00 },
-            0x62 | 0xA2 => 0x00,
-            _ => 0xFF,
-        }
-    }
-
-    pub fn write_gdc(&mut self, portnum: u16, value: u8) -> Option<bool> {
-        match portnum {
-            0x64 => {
-                self.vsync_irq_armed = true;
-                None
-            }
-            0x68 => {
-                let bit = 1u8 << ((value >> 1) & 0x07);
-                if (value & 0x01) != 0 {
-                    self.mode_ff1 |= bit;
-                } else {
-                    self.mode_ff1 &= !bit;
-                }
-                None
-            }
-            0x6A => {
-                let bit = 1u8 << ((value >> 1) & 0x07);
-                if (value & 0x01) != 0 {
-                    self.mode_ff2 |= bit;
-                } else {
-                    self.mode_ff2 &= !bit;
-                }
-                Some(self.analog_16color())
-            }
-            _ => None,
-        }
     }
 
     pub fn read_kbd(&self, portnum: u16) -> u8 {
@@ -450,27 +385,5 @@ mod tests {
         assert_eq!(cpu.read(0xF2), 0xFF);
         assert!(cpu.take_reset_request());
         assert!(!cpu.take_reset_request());
-    }
-
-    #[test]
-    fn pc98_gdc_stub_vsync_and_analog_mode() {
-        let mut stubs = Pc98P3Stubs::new();
-        assert_eq!(stubs.read_gdc(0x60) & 0xA4, 0xA4);
-        assert!(!stubs.tick_vsync()); // phase 1 -> VSYNC=0
-        assert_eq!(stubs.read_gdc(0x60) & 0x20, 0x00);
-
-        stubs.write_gdc(0x64, 0x00);
-        let mut fired = false;
-        for _ in 0..9 {
-            if stubs.tick_vsync() {
-                fired = true;
-            }
-        }
-        assert!(fired, "VSYNC IRQ2 should fire on next rising edge");
-
-        assert_eq!(stubs.write_gdc(0x6A, 0x01), Some(true));
-        assert!(stubs.analog_16color());
-        assert_eq!(stubs.write_gdc(0x6A, 0x00), Some(false));
-        assert!(!stubs.analog_16color());
     }
 }

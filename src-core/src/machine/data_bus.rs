@@ -28,7 +28,7 @@ use crate::{
     sync_state::EmuInputEvent,
     types::{
         Timer, TimerCalleeId, TimerRequest, AUDIO_SAMPLES_PER_VIDEO_FRAME, MOUSE_BAUDRATE,
-        PC98_FB_HEIGHT, PC98_FB_WIDTH, PC98_VSYNC_TICK_HZ, POST_PORT, SAMPLE_RATE,
+        PC98_VSYNC_TICK_HZ, POST_PORT, SAMPLE_RATE,
     },
 };
 use anyhow::Result;
@@ -52,7 +52,10 @@ use super::{
         },
         disk::bios_disk::{BiosDisk, BootDrive, Disk, DiskAccessError, DiskReadRequest},
         input::mouse::Mouse,
-        video::vga::Vga,
+        video::{
+            pc98_cgrom::Pc98CgRom, pc98_crtc::Pc98Crtc, pc98_gdc::Pc98Gdc, pc98_video::Pc98Video,
+            vga::Vga,
+        },
     },
     ports::{Ports, PortsCalleeId},
     rtc_read,
@@ -81,7 +84,7 @@ pub struct DataBus {
     printer_pc98: Pc98Printer8255,
     upd4990: Upd4990,
     pc98_sys: Pc98SystemIo,
-    pc98_fb: Vec<u32>,
+    pc98_video: Pc98Video,
     scancode: u8,
     port_60_has_new_data: bool,
     pending_key_was_read: bool,
@@ -115,7 +118,7 @@ impl DataBus {
             printer_pc98: Pc98Printer8255::new(),
             upd4990: Upd4990::new(),
             pc98_sys: Pc98SystemIo::new(PC98_DEFAULT_DIPSW),
-            pc98_fb: Vec::new(),
+            pc98_video: Pc98Video::new(),
             scancode: 0,
             port_60_has_new_data: false,
             pending_key_was_read: true,
@@ -144,7 +147,7 @@ impl DataBus {
     }
 
     pub fn pc98_vsync_tick(&mut self) {
-        if self.pc98_sys.stubs.tick_vsync() {
+        if self.pc98_video.tick_vsync() {
             self.pic_pc98.doirq(2);
         }
     }
@@ -185,6 +188,7 @@ impl DataBus {
 
     pub fn render_vga(&mut self) {
         if self.is_pc98() {
+            self.pc98_video.render(self.mem_map.pc98_tvram());
             return;
         }
         self.vga.render();
@@ -192,12 +196,7 @@ impl DataBus {
 
     pub fn vga_texture_data(&mut self) -> Option<(&[u32], usize, u32, u32)> {
         if self.is_pc98() {
-            return Some((
-                &self.pc98_fb,
-                (PC98_FB_WIDTH * 4) as usize,
-                PC98_FB_WIDTH,
-                PC98_FB_HEIGHT,
-            ));
+            return Some(self.pc98_video.texture_data());
         }
         self.vga.texture_data()
     }
@@ -446,6 +445,9 @@ impl DataBus {
         match self.mem_map.read(addr32) {
             Ok((value, is_vram)) => {
                 if is_vram {
+                    if self.is_pc98() {
+                        return self.pc98_video.read_cg_window(addr32);
+                    }
                     return self.vga.read_memory(addr32);
                 }
                 value
@@ -459,11 +461,16 @@ impl DataBus {
         let v2 = (self.read8(addr32 + 1) as u16) << 8;
         v1 | v2
     }
+
     pub fn write8(&mut self, addr32: u32, value: u8) {
         match self.mem_map.write(addr32, value) {
             Ok(is_vram) => {
                 if is_vram {
-                    self.vga.write_memory(addr32, value);
+                    if self.is_pc98() {
+                        self.pc98_video.write_cg_window(addr32, value);
+                    } else {
+                        self.vga.write_memory(addr32, value);
+                    }
                 }
             }
             #[allow(unused)]
@@ -572,7 +579,14 @@ impl DataBus {
                         self.timing.freq(),
                     );
                 }
-                PortsCalleeId::Pc98GdcStubRead => return self.pc98_sys.stubs.read_gdc(portnum),
+                PortsCalleeId::Pc98GdcRead => {
+                    return self.pc98_video.read_gdc_port(
+                        portnum,
+                        self.timing.cycles(),
+                        self.timing.freq(),
+                    );
+                }
+                PortsCalleeId::Pc98CgRomRead => return self.pc98_video.read_cgrom_port(portnum),
                 PortsCalleeId::Pc98KbdStubRead => return self.pc98_sys.stubs.read_kbd(portnum),
                 PortsCalleeId::Pc98Rs232cStubRead => {
                     return self.pc98_sys.stubs.read_rs232c(portnum);
@@ -804,10 +818,20 @@ impl DataBus {
                 PortsCalleeId::Pc98ArticWrite => {
                     self.pc98_sys.artic.write(portnum, value);
                 }
-                PortsCalleeId::Pc98GdcStubWrite => {
-                    if let Some(analog_16color) = self.pc98_sys.stubs.write_gdc(portnum, value) {
+                PortsCalleeId::Pc98GdcWrite => {
+                    let eff = self.pc98_video.write_gdc_port(portnum, value);
+                    if let Some(analog_16color) = eff.analog_16color {
                         self.mem_map.set_analog_16color(analog_16color);
                     }
+                    if let Some(msw_accessable) = eff.msw_accessable {
+                        self.mem_map.set_msw_accessable(msw_accessable);
+                    }
+                }
+                PortsCalleeId::Pc98CrtcWrite => {
+                    self.pc98_video.write_crtc_port(portnum, value);
+                }
+                PortsCalleeId::Pc98CgRomWrite => {
+                    self.pc98_video.write_cgrom_port(portnum, value);
                 }
                 PortsCalleeId::Pc98KbdStubWrite => {
                     self.pc98_sys.stubs.write_kbd(portnum, value);
@@ -900,7 +924,10 @@ impl DataBus {
         self.mem_map.init_pc98(bios_data, itf_data);
 
         // 2. Allocation of a provisional 640x400 black frame buffer (Connecting rendering/drawing to TVRAM via P4).
-        self.pc98_fb = vec![0xFF00_0000; (PC98_FB_WIDTH * PC98_FB_HEIGHT) as usize];
+        self.pc98_video.reset(&config.pc98.dipsw);
+        if let Some(font_data) = config.pc98.font_data.as_deref() {
+            self.pc98_video.load_font(font_data);
+        }
 
         self.pic_pc98.init();
         self.pit8253.init_pc98(&mut self.timing);
@@ -977,12 +1004,23 @@ impl DataBus {
             Some(PortsCalleeId::Pc98ArticWrite),
         );
 
-        // --- P3 Temporary Stub Registration (Sequentially replaced by P4, P5, and P6) ---
+        // --- PC-98 Video (P4: GDC + CRTC + CG-ROM + Palette) ---
         self.ports.register_ports(
-            Pc98P3Stubs::GDC_STUB_PORTS,
-            Some(PortsCalleeId::Pc98GdcStubRead),
-            Some(PortsCalleeId::Pc98GdcStubWrite),
+            Pc98Gdc::PC98_PORTS,
+            Some(PortsCalleeId::Pc98GdcRead),
+            Some(PortsCalleeId::Pc98GdcWrite),
         );
+        self.ports.register_ports(
+            Pc98Crtc::PC98_PORTS,
+            None,
+            Some(PortsCalleeId::Pc98CrtcWrite),
+        );
+        self.ports.register_ports(
+            Pc98CgRom::PC98_PORTS,
+            Some(PortsCalleeId::Pc98CgRomRead),
+            Some(PortsCalleeId::Pc98CgRomWrite),
+        );
+        // --- P3/P4 Temporary Stub Registration (Sequentially replaced by P5, and P6) ---
         self.ports.register_ports(
             Pc98P3Stubs::KBD_STUB_PORTS,
             Some(PortsCalleeId::Pc98KbdStubRead),

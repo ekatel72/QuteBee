@@ -139,3 +139,89 @@ fn pc98_real_itf_ux_post_advances() {
         mem_count_b
     );
 }
+
+#[test]
+fn pc98_p4_cg_window_and_msw_protection() {
+    let bios = vec![0x90; PC98_BIOS_ROM_SIZE];
+    let itf = vec![0x90; PC98_ITF_ROM_SIZE];
+    let mut m = make_pc98_machine(bios, itf);
+
+    m.data_bus.write8(0xA2000, 0xE1);
+    m.data_bus.write8(0xA2001, 0x55);
+    assert_eq!(m.data_bus.read8(0xA2000), 0xE1);
+    assert_eq!(m.data_bus.read8(0xA2001), 0x00);
+
+    m.data_bus.write8(0xA3FE2, 0xAB);
+    assert_eq!(m.data_bus.read8(0xA3FE2), 0x48);
+    m.data_bus.write_port_u8(0x68, 0x0D);
+    m.data_bus.write8(0xA3FE2, 0xAB);
+    assert_eq!(m.data_bus.read8(0xA3FE2), 0xAB);
+    m.data_bus.write_port_u8(0x68, 0x0C);
+    m.data_bus.write8(0xA3FE2, 0x11);
+    assert_eq!(m.data_bus.read8(0xA3FE2), 0xAB);
+
+    m.data_bus.write_port_u8(0xA1, 0x21);
+    m.data_bus.write_port_u8(0xA3, 0x56);
+    m.data_bus.write_port_u8(0xA5, 0x20);
+    m.data_bus.write8(0xA4001, 0xC3); // row 0
+    assert_eq!(m.data_bus.read8(0xA4001), 0xC3);
+    assert_eq!(m.data_bus.read_port_u8(0xA9), 0xC3);
+}
+
+#[test]
+fn pc98_p4_real_rom_renders_japanese_bios_text() {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../roms98/mixed");
+    let bios_path = base.join("bios_ux.rom");
+    let itf_path = base.join("itf_ux.rom");
+    let font_path = base.join("font_ux.rom");
+    if !bios_path.exists() || !itf_path.exists() || !font_path.exists() {
+        return;
+    }
+
+    let config = MachineConfig {
+        kind: MachineKind::Pc98,
+        speed: PC98_DEFAULT_SPEED,
+        mem_configs: Vec::new(),
+        attributes: Vec::new(),
+        pc98: Pc98Config {
+            bios_data: Some(std::fs::read(&bios_path).expect("read bios_ux.rom")),
+            itf_data: Some(std::fs::read(&itf_path).expect("read itf_ux.rom")),
+            font_data: Some(std::fs::read(&font_path).expect("read font_ux.rom")),
+            ..Pc98Config::default()
+        },
+        ..MachineConfig::default()
+    };
+    let mut m = Machine::new();
+    m.init(config, BiosDisk::new());
+
+    let mut events = VecDeque::new();
+    let mut max_nonblack_pixels = 0usize;
+    let mut saw_kanji_in_tvram = false;
+
+    for _frame in 0..240 {
+        m.execute_frame(&mut events);
+        m.data_bus.render_vga();
+        if let Some((fb, _stride, w, h)) = m.data_bus.vga_texture_data() {
+            assert_eq!((w, h), (640, 400));
+            let nonblack = fb.iter().filter(|&&px| px != 0xFF00_0000).count();
+            max_nonblack_pixels = max_nonblack_pixels.max(nonblack);
+        }
+        if !saw_kanji_in_tvram {
+            for cell in 0..2000u32 {
+                let hi = m.data_bus.read8(0xA0000 + cell * 2 + 1);
+                if hi != 0 {
+                    saw_kanji_in_tvram = true;
+                    break;
+                }
+            }
+        }
+        if !m.data_bus.is_itf_bank() && max_nonblack_pixels > 500 && saw_kanji_in_tvram {
+            break;
+        }
+    }
+
+    assert!(
+        max_nonblack_pixels > 100,
+        "Expected visible text pixels on 640x400 framebuffer, got max_nonblack={max_nonblack_pixels}"
+    );
+}

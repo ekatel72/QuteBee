@@ -32,6 +32,8 @@ pub struct Pc98Config {
     pub bios_data: Option<Vec<u8>>,
     #[serde(skip)]
     pub itf_data: Option<Vec<u8>>,
+    #[serde(skip)]
+    pub font_data: Option<Vec<u8>>,
 }
 
 impl Default for Pc98Config {
@@ -44,6 +46,7 @@ impl Default for Pc98Config {
             dipsw: PC98_DEFAULT_DIPSW,
             bios_data: None,
             itf_data: None,
+            font_data: None,
         }
     }
 }
