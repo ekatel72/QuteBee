@@ -63,6 +63,8 @@ pub enum PortsCalleeId {
     Pc98ArticWrite,
     Pc98GdcRead,
     Pc98GdcWrite,
+    Pc98GrcgRead,
+    Pc98GrcgWrite,
     Pc98CrtcWrite,
     Pc98CgRomRead,
     Pc98CgRomWrite,

@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// PC-9801 Video subsystem (P4: Text screen renderer + GDC + CRTC + CG-ROM).
-// Rendering behavior referenced from NP2 (`vram/maketext.c`).
+// PC-9801 Video subsystem (P4: Text screen renderer + GDC + CRTC + CG-ROM,
+// Rendering behavior referenced from NP2 (`vram/maketext.c`, `vram/makegrph.c`, `vram/scrndraw.c`).
 
 use super::{
     pc98_cgrom::Pc98CgRom,
     pc98_crtc::Pc98Crtc,
-    pc98_gdc::{GdcWriteEffect, Pc98Gdc, GDC_CSRFORM, PC98_TEXT_COLORS},
+    pc98_gdc::{GdcWriteEffect, Pc98Gdc, GDC_CSRFORM, GDC_PITCH, PC98_TEXT_COLORS},
+    pc98_gdc_draw,
+    pc98_grcg::{Pc98Gram, Pc98Grcg, PC98_GRAM_PAGES, PC98_GRAM_PLANES, PC98_GRAM_PLANE_SIZE},
 };
 use crate::types::{PC98_FB_HEIGHT, PC98_FB_WIDTH};
 
@@ -24,6 +26,8 @@ pub struct Pc98Video {
     pub gdc: Pc98Gdc,
     pub crtc: Pc98Crtc,
     pub cgrom: Pc98CgRom,
+    pub grcg: Pc98Grcg,
+    gram: Box<Pc98Gram>,
     fb: Vec<u32>,
 }
 
@@ -35,10 +39,16 @@ impl Default for Pc98Video {
 
 impl Pc98Video {
     pub fn new() -> Self {
+        let gram = vec![[[0u8; PC98_GRAM_PLANE_SIZE]; PC98_GRAM_PLANES]; PC98_GRAM_PAGES]
+            .into_boxed_slice()
+            .try_into()
+            .unwrap();
         Self {
             gdc: Pc98Gdc::new(),
             crtc: Pc98Crtc::new(),
             cgrom: Pc98CgRom::new(),
+            grcg: Pc98Grcg::new(),
+            gram,
             fb: vec![BG_COLOR; (PC98_FB_WIDTH * PC98_FB_HEIGHT) as usize],
         }
     }
@@ -49,6 +59,12 @@ impl Pc98Video {
         self.crtc.reset(is_15khz);
         self.cgrom.reset_regs();
         self.cgrom.set_ank16_mode(self.gdc.is_ank16_mode());
+        self.grcg.reset();
+        for bank in self.gram.iter_mut() {
+            for plane in bank.iter_mut() {
+                plane.fill(0);
+            }
+        }
         self.fb.fill(BG_COLOR);
     }
 
@@ -60,16 +76,79 @@ impl Pc98Video {
         self.gdc.tick_vsync()
     }
 
+    pub fn flush_slave_fifo(&mut self) {
+        let bank = (self.gdc.access_bank & 1) as usize;
+        let gram = &mut self.gram;
+        let grcg = &self.grcg;
+        self.gdc.slave.process_fifo_with(true, &mut |op| {
+            pc98_gdc_draw::execute_op(gram, bank, grcg, op);
+        });
+    }
+
     pub fn read_gdc_port(&mut self, portnum: u16, cpu_cycles: u64, cpu_freq: u64) -> u8 {
-        self.gdc.read_port(portnum, cpu_cycles, cpu_freq)
+        let bank = (self.gdc.access_bank & 1) as usize;
+        let gram = &mut self.gram;
+        let grcg = &self.grcg;
+        self.gdc
+            .read_port_with(portnum, cpu_cycles, cpu_freq, &mut |op| {
+                pc98_gdc_draw::execute_op(gram, bank, grcg, op);
+            })
     }
 
     pub fn write_gdc_port(&mut self, portnum: u16, value: u8) -> GdcWriteEffect {
-        let eff = self.gdc.write_port(portnum, value);
+        if portnum == 0xA6 {
+            self.flush_slave_fifo();
+        }
+        let bank = (self.gdc.access_bank & 1) as usize;
+        let gram = &mut self.gram;
+        let grcg = &self.grcg;
+        let eff = self.gdc.write_port_with(portnum, value, &mut |op| {
+            pc98_gdc_draw::execute_op(gram, bank, grcg, op);
+        });
         if let Some(ank16) = eff.ank16_mode {
             self.cgrom.set_ank16_mode(ank16);
         }
         eff
+    }
+
+    pub fn read_grcg_port(&self, portnum: u16) -> u8 {
+        self.grcg.read_port(portnum)
+    }
+
+    pub fn write_grcg_port(&mut self, portnum: u16, value: u8) {
+        self.flush_slave_fifo();
+        self.grcg.write_port(portnum, value);
+    }
+
+    #[inline]
+    fn decode_gram_addr(addr32: u32) -> Option<(usize, usize)> {
+        let addr = (addr32 & 0x0F_FFFF) as usize;
+        match addr {
+            0xA8000..=0xAFFFF => Some((0, addr - 0xA8000)), // B plane
+            0xB0000..=0xB7FFF => Some((1, addr - 0xB0000)), // R plane
+            0xB8000..=0xBFFFF => Some((2, addr - 0xB8000)), // G plane
+            0xE0000..=0xE7FFF => Some((3, addr - 0xE0000)), // E plane
+            _ => None,
+        }
+    }
+
+    pub fn read_gram_u8(&mut self, addr32: u32) -> u8 {
+        self.flush_slave_fifo();
+        let Some((plane, offset)) = Self::decode_gram_addr(addr32) else {
+            return 0xFF;
+        };
+        let bank = (self.gdc.access_bank & 1) as usize;
+        self.grcg.read_gram_u8(&self.gram, bank, plane, offset)
+    }
+
+    pub fn write_gram_u8(&mut self, addr32: u32, value: u8) {
+        self.flush_slave_fifo();
+        let Some((plane, offset)) = Self::decode_gram_addr(addr32) else {
+            return;
+        };
+        let bank = (self.gdc.access_bank & 1) as usize;
+        self.grcg
+            .write_gram_u8(&mut self.gram, bank, plane, offset, value);
     }
 
     pub fn write_crtc_port(&mut self, portnum: u16, value: u8) {
@@ -103,6 +182,86 @@ impl Pc98Video {
 
     pub fn render(&mut self, tvram: &[u8]) {
         self.fb.fill(BG_COLOR);
+        self.render_graphics();
+        self.render_text(tvram);
+    }
+
+    fn render_graphics(&mut self) {
+        self.flush_slave_fifo();
+        if !self.gdc.is_grph_display_enabled() {
+            return;
+        }
+
+        let analog = self.gdc.analog_16color();
+        let lut = self.gdc.palette.build_grph_lut(analog);
+        let bank = (self.gdc.disp_bank & 1) as usize;
+        let planes = &self.gram[bank];
+
+        let width = PC98_FB_WIDTH as usize;
+        let double_scan = self.gdc.is_200line_mode();
+        let grph_200_interleave = !double_scan && self.gdc.is_grph_200line_interleave();
+        let active_height: usize = if double_scan { 200 } else { 400 };
+        let lr = ((self.gdc.slave.para[GDC_CSRFORM] & 0x1F) as usize) + 1;
+        let raw_pitch = self.gdc.slave.para[GDC_PITCH] as usize;
+
+        let mut y: usize = 0;
+        for part in 0..4usize {
+            if y >= active_height {
+                break;
+            }
+            let (mut vad, lines, im_bit) = self.gdc.slave.slave_scroll_partition(part);
+            let pitch = (if im_bit { raw_pitch } else { raw_pitch << 1 }) & 0xFE;
+            let mut remain = if lines == 0 { 1024 } else { lines };
+            let mut mul = lr;
+
+            while remain > 0 && y < active_height {
+                if grph_200_interleave && (y & 1) == 1 {
+                    let src_start = (y - 1) * width;
+                    let dst_start = y * width;
+                    self.fb.copy_within(src_start..src_start + width, dst_start);
+                } else {
+                    let row_offset = if double_scan {
+                        (y * 2) * width
+                    } else {
+                        y * width
+                    };
+                    let mut vc = vad;
+                    for col in 0..80usize {
+                        let b = planes[0][vc];
+                        let r = planes[1][vc];
+                        let g = planes[2][vc];
+                        let e = if analog { planes[3][vc] } else { 0 };
+                        let px_base = row_offset + col * 8;
+                        for bit in 0..8usize {
+                            let shift = 7 - bit;
+                            let idx = (((b >> shift) & 1)
+                                | (((r >> shift) & 1) << 1)
+                                | (((g >> shift) & 1) << 2)
+                                | (((e >> shift) & 1) << 3))
+                                as usize;
+                            self.fb[px_base + bit] = lut[idx];
+                        }
+                        vc = (vc + 1) & 0x7FFF;
+                    }
+                    if double_scan {
+                        let src_start = (y * 2) * width;
+                        let dst_start = (y * 2 + 1) * width;
+                        self.fb.copy_within(src_start..src_start + width, dst_start);
+                    }
+                }
+
+                y += 1;
+                remain -= 1;
+                mul -= 1;
+                if mul == 0 {
+                    mul = lr;
+                    vad = (vad + pitch) & 0x7FFF;
+                }
+            }
+        }
+    }
+
+    fn render_text(&mut self, tvram: &[u8]) {
         if !self.gdc.is_display_enabled() || tvram.len() < 0x4000 {
             return;
         }
@@ -331,23 +490,27 @@ impl Pc98Video {
                         let px_base = row_offset + x * 16;
                         for bit_idx in 0..8usize {
                             let set = ((bits << bit_idx) & 0x80) != 0;
-                            let pixel = if set ^ reverse { fg } else { BG_COLOR };
-                            self.fb[px_base + bit_idx * 2] = pixel;
-                            self.fb[px_base + bit_idx * 2 + 1] = pixel;
+                            if set ^ reverse {
+                                self.fb[px_base + bit_idx * 2] = fg;
+                                self.fb[px_base + bit_idx * 2 + 1] = fg;
+                                if double_scan {
+                                    self.fb[px_base + width + bit_idx * 2] = fg;
+                                    self.fb[px_base + width + bit_idx * 2 + 1] = fg;
+                                }
+                            }
                         }
                     } else {
                         let px_base = row_offset + x * 8;
                         for bit_idx in 0..8usize {
                             let set = ((bits << bit_idx) & 0x80) != 0;
-                            self.fb[px_base + bit_idx] = if set ^ reverse { fg } else { BG_COLOR };
+                            if set ^ reverse {
+                                self.fb[px_base + bit_idx] = fg;
+                                if double_scan {
+                                    self.fb[px_base + width + bit_idx] = fg;
+                                }
+                            }
                         }
                     }
-                }
-
-                if double_scan {
-                    let src_start = (y * 2) * width;
-                    let dst_start = (y * 2 + 1) * width;
-                    self.fb.copy_within(src_start..src_start + width, dst_start);
                 }
 
                 y += 1;
@@ -424,5 +587,58 @@ mod tests {
         let (fb2, _, _, _) = video.texture_data();
         assert_eq!(fb2[0], 0xFFFF_FFFF);
         assert_eq!(fb2[640], 0xFFFF_FFFF);
+    }
+
+    #[test]
+    fn renders_16color_graphics_bank_switch_and_text_overlay() {
+        let mut video = Pc98Video::new();
+        video.reset(&[0x3E, 0xE3, 0x7B]);
+        video.load_font(&make_test_font());
+
+        // 400-line graphic mode + analog 16-color + Slave CSRFORM lr=1 + START
+        video.write_gdc_port(0x68, 0x08); // clear bit4 (400-line graphics)
+        video.write_gdc_port(0x6A, 0x01); // analog 16-color
+        video.write_gdc_port(0xA2, 0x4B); // CSRFORM
+        video.write_gdc_port(0xA0, 0x00); // lr = 1
+        video.write_gdc_port(0xA0, 0x00);
+        video.write_gdc_port(0xA0, 0x00);
+        video.write_gdc_port(0xA2, 0x0D); // Slave START
+        video.write_gdc_port(0x62, 0x0D); // Master START
+
+        // Set palette entry 13 (B=1, R=0, G=1, E=1) to custom GRB = (0xA, 0xF, 0x3) -> 0xFFFFAA33
+        video.write_gdc_port(0xA8, 13);
+        video.write_gdc_port(0xAA, 0x0A); // G
+        video.write_gdc_port(0xAC, 0x0F); // R
+        video.write_gdc_port(0xAE, 0x03); // B
+
+        // Write pixel 0..7 on row 0 of bank 0 with color 13 (B=1, G=1, E=1)
+        video.write_gram_u8(0xA8000, 0xFF); // B
+        video.write_gram_u8(0xB0000, 0x00); // R
+        video.write_gram_u8(0xB8000, 0xFF); // G
+        video.write_gram_u8(0xE0000, 0xFF); // E
+
+        // Switch access bank to 1 and write color 1 (Blue) at row 0
+        video.write_gdc_port(0xA6, 1);
+        video.write_gram_u8(0xA8000, 0xFF); // B=1 on bank 1
+
+        // Text 'A' (0x41, solid 0xFF white) at col 1 (x=8..15), col 0 left blank
+        let mut tvram = vec![0u8; 0x4000];
+        tvram[2] = 0x41;
+        tvram[0x2002] = 0xE1; // White, ST=1
+
+        // Display bank 0: x=0..7 should show custom graphic color 13; x=8..15 should show text white
+        video.render(&tvram);
+        let (fb, _, _, _) = video.texture_data();
+        assert_eq!(fb[0], 0xFFFF_AA33);
+        assert_eq!(fb[7], 0xFFFF_AA33);
+        assert_eq!(fb[8], 0xFFFF_FFFF);
+        assert_eq!(fb[15], 0xFFFF_FFFF);
+
+        // Switch display bank to 1: x=0..7 should show default analog palette 1 (0xFF000077)
+        video.write_gdc_port(0xA4, 1);
+        video.render(&tvram);
+        let (fb1, _, _, _) = video.texture_data();
+        assert_eq!(fb1[0], 0xFF00_0077);
+        assert_eq!(fb1[8], 0xFFFF_FFFF);
     }
 }

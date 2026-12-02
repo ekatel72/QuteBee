@@ -59,8 +59,8 @@ use super::{
         },
         input::mouse::Mouse,
         video::{
-            pc98_cgrom::Pc98CgRom, pc98_crtc::Pc98Crtc, pc98_gdc::Pc98Gdc, pc98_video::Pc98Video,
-            vga::Vga,
+            pc98_cgrom::Pc98CgRom, pc98_crtc::Pc98Crtc, pc98_gdc::Pc98Gdc, pc98_grcg::Pc98Grcg,
+            pc98_video::Pc98Video, vga::Vga,
         },
     },
     ports::{Ports, PortsCalleeId},
@@ -479,7 +479,11 @@ impl DataBus {
             Ok((value, is_vram)) => {
                 if is_vram {
                     if self.is_pc98() {
-                        return self.pc98_video.read_cg_window(addr32);
+                        let addr = addr32 & 0x0F_FFFF;
+                        if (0xA4000..0xA5000).contains(&addr) {
+                            return self.pc98_video.read_cg_window(addr32);
+                        }
+                        return self.pc98_video.read_gram_u8(addr32);
                     }
                     return self.vga.read_memory(addr32);
                 }
@@ -500,7 +504,12 @@ impl DataBus {
             Ok(is_vram) => {
                 if is_vram {
                     if self.is_pc98() {
-                        self.pc98_video.write_cg_window(addr32, value);
+                        let addr = addr32 & 0x0F_FFFF;
+                        if (0xA4000..0xA5000).contains(&addr) {
+                            self.pc98_video.write_cg_window(addr32, value);
+                        } else {
+                            self.pc98_video.write_gram_u8(addr32, value);
+                        }
                     } else {
                         self.vga.write_memory(addr32, value);
                     }
@@ -619,6 +628,7 @@ impl DataBus {
                         self.timing.freq(),
                     );
                 }
+                PortsCalleeId::Pc98GrcgRead => return self.pc98_video.read_grcg_port(portnum),
                 PortsCalleeId::Pc98CgRomRead => return self.pc98_video.read_cgrom_port(portnum),
                 PortsCalleeId::Pc98KbdRead => {
                     let (val, clear_irq1) = self.pc98_kbd.read_port(portnum);
@@ -877,6 +887,9 @@ impl DataBus {
                     if let Some(msw_accessable) = eff.msw_accessable {
                         self.mem_map.set_msw_accessable(msw_accessable);
                     }
+                }
+                PortsCalleeId::Pc98GrcgWrite => {
+                    self.pc98_video.write_grcg_port(portnum, value);
                 }
                 PortsCalleeId::Pc98CrtcWrite => {
                     self.pc98_video.write_crtc_port(portnum, value);
@@ -1157,11 +1170,16 @@ impl DataBus {
             Some(PortsCalleeId::Pc98ArticWrite),
         );
 
-        // --- PC-98 Video (P4: GDC + CRTC + CG-ROM + Palette) ---
+        // --- PC-98 Video (P4/P7: GDC + GRCG + CRTC + CG-ROM + Palette) ---
         self.ports.register_ports(
             Pc98Gdc::PC98_PORTS,
             Some(PortsCalleeId::Pc98GdcRead),
             Some(PortsCalleeId::Pc98GdcWrite),
+        );
+        self.ports.register_ports(
+            Pc98Grcg::PC98_PORTS,
+            Some(PortsCalleeId::Pc98GrcgRead),
+            Some(PortsCalleeId::Pc98GrcgWrite),
         );
         self.ports.register_ports(
             Pc98Crtc::PC98_PORTS,

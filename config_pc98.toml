@@ -10,4 +10,5 @@ sound_rom = "./roms98/mixed/sound_ux.rom"
 # DIP SW1 / SW2 / SW3
 dipsw = [0x3E, 0xE3, 0x7B]
 fd0 = "./bin98/msdos33/dos33-1.fdi"
+# fd0 = "./bin98/games/TETRIS.FDI"
 # fd1 = "./bin98/msdos33/dos33-2.fdi"

@@ -495,3 +495,124 @@ fn pc98_p6_msdos33_boots_to_prompt_and_executes_command() {
         "Expected directory listing after typing DIR, got:\n{dir_screen}"
     );
 }
+
+#[test]
+fn pc98_p7_grcg_tdw_rmw_tcr_and_bank_switching() {
+    let bios = vec![0x90; PC98_BIOS_ROM_SIZE];
+    let itf = vec![0x90; PC98_ITF_ROM_SIZE];
+    let mut m = make_pc98_machine(bios, itf);
+
+    // Enable analog 16-color mode so E plane (0xE0000..0xE7FFF) is accessible
+    m.data_bus.write_port_u8(0x6A, 0x01);
+
+    // 1. GRCG TDW (0x80): tile = [B=0xAA, R=0x55, G=0xF0, E=0x0F]
+    m.data_bus.write_port_u8(0x7C, 0x80);
+    assert_eq!(m.data_bus.read_port_u8(0x7C), 0x80);
+    m.data_bus.write_port_u8(0x7E, 0xAA);
+    m.data_bus.write_port_u8(0x7E, 0x55);
+    m.data_bus.write_port_u8(0x7E, 0xF0);
+    m.data_bus.write_port_u8(0x7E, 0x0F);
+
+    // CPU write in TDW ignores CPU data and writes tiles to all 4 unmasked planes
+    m.data_bus.write8(0xA8010, 0x00);
+
+    // TCR read (CG=1, MODE=0): all 4 planes match tiles -> 0xFF
+    assert_eq!(m.data_bus.read8(0xA8010), 0xFF);
+
+    // Disable GRCG and verify each plane directly
+    m.data_bus.write_port_u8(0x7C, 0x00);
+    assert_eq!(m.data_bus.read8(0xA8010), 0xAA);
+    assert_eq!(m.data_bus.read8(0xB0010), 0x55);
+    assert_eq!(m.data_bus.read8(0xB8010), 0xF0);
+    assert_eq!(m.data_bus.read8(0xE0010), 0x0F);
+
+    // 2. GRCG RMW (0xC0 | mask_E=0x08 -> 0xC8): tiles = [0xFF, 0x00, 0xFF, 0xFF]
+    m.data_bus.write_port_u8(0x7C, 0xC8);
+    m.data_bus.write_port_u8(0x7E, 0xFF);
+    m.data_bus.write_port_u8(0x7E, 0x00);
+    m.data_bus.write_port_u8(0x7E, 0xFF);
+    m.data_bus.write_port_u8(0x7E, 0xFF);
+    m.data_bus.write8(0xA8010, 0x0F); // update low nibble only, E plane masked
+
+    m.data_bus.write_port_u8(0x7C, 0x00);
+    assert_eq!(m.data_bus.read8(0xA8010), 0xAF);
+    assert_eq!(m.data_bus.read8(0xB0010), 0x50);
+    assert_eq!(m.data_bus.read8(0xB8010), 0xFF);
+    assert_eq!(m.data_bus.read8(0xE0010), 0x0F); // unchanged (masked)
+
+    // 3. Access bank switching (port 0xA6): bank 1 is independent of bank 0
+    m.data_bus.write_port_u8(0xA6, 1);
+    assert_eq!(m.data_bus.read8(0xA8010), 0x00);
+    m.data_bus.write8(0xA8010, 0x3C);
+    assert_eq!(m.data_bus.read8(0xA8010), 0x3C);
+    m.data_bus.write_port_u8(0xA6, 0);
+    assert_eq!(m.data_bus.read8(0xA8010), 0xAF);
+}
+
+#[test]
+fn pc98_p7_slave_gdc_vecte_and_framebuffer_compositing() {
+    let bios = vec![0x90; PC98_BIOS_ROM_SIZE];
+    let itf = vec![0x90; PC98_ITF_ROM_SIZE];
+    let mut m = make_pc98_machine(bios, itf);
+
+    // 400-line graphics + analog 16-color + custom palette 15 = pure magenta 0xFFFF00FF
+    m.data_bus.write_port_u8(0x68, 0x08); // 400-line graphics
+    m.data_bus.write_port_u8(0x6A, 0x01); // analog 16-color
+    m.data_bus.write_port_u8(0xA8, 15);
+    m.data_bus.write_port_u8(0xAA, 0x00); // G=0
+    m.data_bus.write_port_u8(0xAC, 0x0F); // R=15
+    m.data_bus.write_port_u8(0xAE, 0x0F); // B=15
+
+    // Slave GDC: CSRFORM lr=1, START, TEXTW pattern=0xFFFF, WDAT op=replace
+    m.data_bus.write_port_u8(0xA2, 0x4B);
+    m.data_bus.write_port_u8(0xA0, 0x00);
+    m.data_bus.write_port_u8(0xA0, 0x00);
+    m.data_bus.write_port_u8(0xA0, 0x00);
+    m.data_bus.write_port_u8(0xA2, 0x0D); // Slave START
+
+    // Enable GRCG RMW with all planes tile=0xFF (color 15) so Slave GDC draws in color 15
+    m.data_bus.write_port_u8(0x7C, 0xC0);
+    for _ in 0..4 {
+        m.data_bus.write_port_u8(0x7E, 0xFF);
+    }
+
+    // CSRW = (x=16, y=20) on B plane (csrw = (1<<14) | (20*40 + 1) = 0x4321)
+    let word_addr: u16 = 20 * 40 + 1;
+    let csrw: u32 = (1 << 14) | (word_addr as u32);
+    m.data_bus.write_port_u8(0xA2, 0x49); // CSRW
+    m.data_bus.write_port_u8(0xA0, (csrw & 0xFF) as u8);
+    m.data_bus.write_port_u8(0xA0, ((csrw >> 8) & 0xFF) as u8);
+    m.data_bus.write_port_u8(0xA0, ((csrw >> 16) & 0xFF) as u8);
+
+    // TEXTW = 0xFFFF
+    m.data_bus.write_port_u8(0xA2, 0x78);
+    m.data_bus.write_port_u8(0xA0, 0xFF);
+    m.data_bus.write_port_u8(0xA0, 0xFF);
+
+    // WDAT op=replace (0x20), VECTW horizontal line (ope=0x08 | dir=2, dc=15 -> 16px)
+    m.data_bus.write_port_u8(0xA2, 0x20);
+    m.data_bus.write_port_u8(0xA2, 0x4C); // VECTW
+    m.data_bus.write_port_u8(0xA0, 0x08 | 2); // line, dir=2 (+x)
+    m.data_bus.write_port_u8(0xA0, 15); // dc lo
+    m.data_bus.write_port_u8(0xA0, 0); // dc hi
+    m.data_bus.write_port_u8(0xA0, 0); // d lo
+    m.data_bus.write_port_u8(0xA0, 0); // d hi
+    m.data_bus.write_port_u8(0xA0, 0); // d2 lo
+    m.data_bus.write_port_u8(0xA0, 0); // d2 hi
+    m.data_bus.write_port_u8(0xA0, 0); // d1 lo
+    m.data_bus.write_port_u8(0xA0, 0); // d1 hi
+    m.data_bus.write_port_u8(0xA0, 0); // dm lo
+    m.data_bus.write_port_u8(0xA0, 0); // dm hi
+    m.data_bus.write_port_u8(0xA2, 0x6C); // VECTE
+
+    // Render framebuffer and verify pixels (16..32, 20) are magenta (color 15)
+    m.data_bus.render_vga();
+    let (fb, _stride, w, h) = m.data_bus.vga_texture_data().expect("pc98 framebuffer");
+    assert_eq!((w, h), (640, 400));
+    let row = 20 * 640;
+    assert_eq!(fb[row + 15], 0xFF00_0000);
+    for x in 16..32 {
+        assert_eq!(fb[row + x], 0xFFFF_00FF, "pixel ({x}, 20) mismatch");
+    }
+    assert_eq!(fb[row + 32], 0xFF00_0000);
+}

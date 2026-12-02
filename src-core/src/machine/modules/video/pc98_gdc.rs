@@ -45,6 +45,31 @@ pub const PC98_TEXT_COLORS: [u32; 8] = [
     0xFFFF_FFFF, // 7: White
 ];
 
+#[derive(Debug, Clone, Copy)]
+pub enum SlaveDrawOp {
+    VectE {
+        csrw: u32,
+        vect: [u8; 11],
+        textw: u16,
+        write_cmd: u8,
+        zoom: u8,
+    },
+    TextE {
+        csrw: u32,
+        vect: [u8; 11],
+        pattern: [u8; 8],
+        write_cmd: u8,
+        zoom: u8,
+    },
+    WDat {
+        csrw: u32,
+        cmd: u8,
+        mask: u16,
+        data: u16,
+        dc: u16,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct GdcUnit {
     pub para: [u8; GDC_PARA_LEN],
@@ -53,6 +78,7 @@ pub struct GdcUnit {
     ptr: usize,
     rcv: u8,
     snd: u8,
+    paracb: bool,
     pub display_enabled: bool,
 }
 
@@ -71,8 +97,22 @@ impl GdcUnit {
             ptr: 0,
             rcv: 0,
             snd: 0,
+            paracb: false,
             display_enabled: false,
         }
+    }
+
+    pub fn vect_reset(&mut self) {
+        self.para[GDC_VECTW + 1] = 0x00;
+        self.para[GDC_VECTW + 2] = 0x00;
+        self.para[GDC_VECTW + 3] = 0x08;
+        self.para[GDC_VECTW + 4] = 0x00;
+        self.para[GDC_VECTW + 5] = 0x08;
+        self.para[GDC_VECTW + 6] = 0x00;
+        self.para[GDC_VECTW + 7] = 0xFF;
+        self.para[GDC_VECTW + 8] = 0xFF;
+        self.para[GDC_VECTW + 9] = 0xFF;
+        self.para[GDC_VECTW + 10] = 0xFF;
     }
 
     pub fn reset_master(&mut self, is_15khz: bool) {
@@ -89,6 +129,7 @@ impl GdcUnit {
             self.para[GDC_CSRFORM + 2] = 0x7B;
             self.para[GDC_SYNC..GDC_SYNC + 8].copy_from_slice(&DEFSYNC_M24);
         }
+        self.vect_reset();
     }
 
     pub fn reset_slave(&mut self, is_15khz: bool) {
@@ -100,6 +141,7 @@ impl GdcUnit {
             self.para[GDC_CSRFORM] = 0x01;
             self.para[GDC_SYNC..GDC_SYNC + 8].copy_from_slice(&DEFSYNC_S24);
         }
+        self.vect_reset();
     }
 
     pub fn write_param(&mut self, value: u8) {
@@ -115,7 +157,33 @@ impl GdcUnit {
         self.process_fifo();
     }
 
+    pub fn write_cmd_slave(&mut self, value: u8, on_draw: &mut impl FnMut(SlaveDrawOp)) {
+        if self.fifo.len() < GDC_FIFO_MAX {
+            self.fifo.push_back(0x0100 | value as u16);
+        }
+        self.process_fifo_with(true, on_draw);
+    }
+
     pub fn read_status(&mut self, vsync: bool, hsync: bool) -> u8 {
+        self.read_status_with(vsync, hsync, false, &mut |_| {})
+    }
+
+    pub fn read_status_slave(
+        &mut self,
+        vsync: bool,
+        hsync: bool,
+        on_draw: &mut impl FnMut(SlaveDrawOp),
+    ) -> u8 {
+        self.read_status_with(vsync, hsync, true, on_draw)
+    }
+
+    fn read_status_with(
+        &mut self,
+        vsync: bool,
+        hsync: bool,
+        is_slave: bool,
+        on_draw: &mut impl FnMut(SlaveDrawOp),
+    ) -> u8 {
         let mut status = 0x80u8;
         if hsync {
             status |= 0x40;
@@ -132,7 +200,7 @@ impl GdcUnit {
         if self.fifo.is_empty() {
             status |= 0x04;
         } else {
-            self.process_fifo();
+            self.process_fifo_with(is_slave, on_draw);
         }
         status
     }
@@ -148,15 +216,26 @@ impl GdcUnit {
     }
 
     pub fn process_fifo(&mut self) {
+        self.process_fifo_with(false, &mut |_| {});
+    }
+
+    pub fn process_fifo_with(&mut self, is_slave: bool, on_draw: &mut impl FnMut(SlaveDrawOp)) {
         while let Some(entry) = self.fifo.pop_front() {
             let data = (entry & 0xFF) as u8;
             if (entry & 0x0100) != 0 {
                 self.cmd = data;
+                self.paracb = false;
                 if (data & 0x60) == 0x20 {
                     self.para[GDC_WRITE] = data;
                     self.rcv = match data & 0x18 {
-                        0x00 => 2,
-                        0x10 | 0x18 => 1,
+                        0x00 => {
+                            self.paracb = true;
+                            2
+                        }
+                        0x10 | 0x18 => {
+                            self.paracb = true;
+                            1
+                        }
                         _ => 0,
                     };
                     self.ptr = GDC_CODE;
@@ -180,6 +259,36 @@ impl GdcUnit {
                         // CMD_STOP_ / CMD_STOP / CMD_SYNC_OFF
                         self.display_enabled = false;
                     }
+                    0x6C if is_slave => {
+                        // CMD_VECTE
+                        let mut vect = [0u8; 11];
+                        vect.copy_from_slice(&self.para[GDC_VECTW..GDC_VECTW + 11]);
+                        let textw =
+                            u16::from_le_bytes([self.para[GDC_TEXTW], self.para[GDC_TEXTW + 1]]);
+                        on_draw(SlaveDrawOp::VectE {
+                            csrw: self.csrw_u32(),
+                            vect,
+                            textw,
+                            write_cmd: self.para[GDC_WRITE],
+                            zoom: self.para[GDC_ZOOM],
+                        });
+                        self.vect_reset();
+                    }
+                    0x68 if is_slave => {
+                        // CMD_TEXTE
+                        let mut vect = [0u8; 11];
+                        vect.copy_from_slice(&self.para[GDC_VECTW..GDC_VECTW + 11]);
+                        let mut pattern = [0u8; 8];
+                        pattern.copy_from_slice(&self.para[GDC_TEXTW..GDC_TEXTW + 8]);
+                        on_draw(SlaveDrawOp::TextE {
+                            csrw: self.csrw_u32(),
+                            vect,
+                            pattern,
+                            write_cmd: self.para[GDC_WRITE],
+                            zoom: self.para[GDC_ZOOM],
+                        });
+                        self.vect_reset();
+                    }
                     _ => {}
                 }
 
@@ -201,6 +310,24 @@ impl GdcUnit {
                     self.ptr += 1;
                 }
                 self.rcv -= 1;
+                if self.rcv == 0 && self.paracb && is_slave && (self.cmd & 0xE4) == 0x20 {
+                    let mask = u16::from_le_bytes([self.para[GDC_MASK], self.para[GDC_MASK + 1]]);
+                    let wdata = match self.cmd & 0x18 {
+                        0x00 => u16::from_le_bytes([self.para[GDC_CODE], self.para[GDC_CODE + 1]]),
+                        0x10 | 0x18 => self.para[GDC_CODE] as u16,
+                        _ => 0,
+                    };
+                    let dc =
+                        u16::from_le_bytes([self.para[GDC_VECTW + 1], self.para[GDC_VECTW + 2]]);
+                    on_draw(SlaveDrawOp::WDat {
+                        csrw: self.csrw_u32(),
+                        cmd: self.cmd,
+                        mask,
+                        data: wdata,
+                        dc,
+                    });
+                    self.paracb = false;
+                }
             }
         }
     }
@@ -239,12 +366,33 @@ impl GdcUnit {
     }
 
     #[inline]
+    pub fn csrw_u32(&self) -> u32 {
+        u32::from_le_bytes([
+            self.para[GDC_CSRW],
+            self.para[GDC_CSRW + 1],
+            self.para[GDC_CSRW + 2],
+            0,
+        ])
+    }
+
+    #[inline]
     pub fn scroll_partition(&self, part: usize) -> (usize, usize) {
         let base = GDC_SCROLL + (part & 3) * 4;
         let start = (u16::from_le_bytes([self.para[base], self.para[base + 1]]) & 0x0FFF) as usize;
         let len_word = u16::from_le_bytes([self.para[base + 2], self.para[base + 3]]);
         let lines = ((len_word & 0x3FFF) >> 4) as usize;
         (start, lines)
+    }
+
+    #[inline]
+    pub fn slave_scroll_partition(&self, part: usize) -> (usize, usize, bool) {
+        let base = GDC_SCROLL + (part & 3) * 4;
+        let start_word = u16::from_le_bytes([self.para[base], self.para[base + 1]]) as usize;
+        let start_byte = (start_word << 1) & 0x7FFF;
+        let len_word = u16::from_le_bytes([self.para[base + 2], self.para[base + 3]]);
+        let lines = ((len_word & 0x3FFF) >> 4) as usize;
+        let im_bit = (len_word & 0x4000) != 0;
+        (start_byte, lines, im_bit)
     }
 }
 
@@ -323,13 +471,36 @@ impl Pc98Palette {
         }
     }
 
-    #[allow(unused)]
     pub fn analog_argb32(&self, idx: usize) -> u32 {
         let [g, r, b] = self.anapal_grb[idx & 0x0F];
         let r8 = ((r << 4) | r) as u32;
         let g8 = ((g << 4) | g) as u32;
         let b8 = ((b << 4) | b) as u32;
         0xFF00_0000 | (r8 << 16) | (g8 << 8) | b8
+    }
+
+    pub fn digital_argb32(&self, idx: usize) -> u32 {
+        let entry = self.degpal[idx & 0x03];
+        let color3 = if (idx & 0x04) == 0 {
+            (entry >> 4) & 0x07
+        } else {
+            entry & 0x07
+        };
+        PC98_TEXT_COLORS[color3 as usize]
+    }
+
+    pub fn build_grph_lut(&self, analog_16color: bool) -> [u32; 16] {
+        let mut lut = [0u32; 16];
+        if analog_16color {
+            for (i, slot) in lut.iter_mut().enumerate() {
+                *slot = self.analog_argb32(i);
+            }
+        } else {
+            for (i, slot) in lut.iter_mut().enumerate() {
+                *slot = self.digital_argb32(i & 0x07);
+            }
+        }
+        lut
     }
 }
 
@@ -414,6 +585,11 @@ impl Pc98Gdc {
     }
 
     #[inline]
+    pub fn is_grph_200line_interleave(&self) -> bool {
+        (self.mode_ff1 & 0x10) != 0
+    }
+
+    #[inline]
     pub fn is_40col_mode(&self) -> bool {
         (self.mode_ff1 & 0x04) != 0
     }
@@ -431,6 +607,11 @@ impl Pc98Gdc {
     #[inline]
     pub fn is_display_enabled(&self) -> bool {
         (self.mode_ff1 & 0x80) != 0 && self.master.display_enabled
+    }
+
+    #[inline]
+    pub fn is_grph_display_enabled(&self) -> bool {
+        (self.mode_ff1 & 0x80) != 0 && self.slave.display_enabled
     }
 
     #[inline]
@@ -463,6 +644,16 @@ impl Pc98Gdc {
     }
 
     pub fn read_port(&mut self, portnum: u16, cpu_cycles: u64, cpu_freq: u64) -> u8 {
+        self.read_port_with(portnum, cpu_cycles, cpu_freq, &mut |_| {})
+    }
+
+    pub fn read_port_with(
+        &mut self,
+        portnum: u16,
+        cpu_cycles: u64,
+        cpu_freq: u64,
+        on_draw: &mut impl FnMut(SlaveDrawOp),
+    ) -> u8 {
         let vsync = self.is_vsync();
         let hsync = Self::approx_hsync(cpu_cycles, cpu_freq);
         match portnum {
@@ -470,7 +661,7 @@ impl Pc98Gdc {
             0x62 => self.master.read_data(),
             0x68 => self.mode_ff1,
             0x6A => self.mode_ff2,
-            0xA0 => self.slave.read_status(vsync, hsync),
+            0xA0 => self.slave.read_status_slave(vsync, hsync, on_draw),
             0xA2 => self.slave.read_data(),
             0xA4 => self.disp_bank,
             0xA6 => self.access_bank,
@@ -480,6 +671,15 @@ impl Pc98Gdc {
     }
 
     pub fn write_port(&mut self, portnum: u16, value: u8) -> GdcWriteEffect {
+        self.write_port_with(portnum, value, &mut |_| {})
+    }
+
+    pub fn write_port_with(
+        &mut self,
+        portnum: u16,
+        value: u8,
+        on_draw: &mut impl FnMut(SlaveDrawOp),
+    ) -> GdcWriteEffect {
         let mut eff = GdcWriteEffect::default();
         match portnum {
             0x60 => self.master.write_param(value),
@@ -522,7 +722,7 @@ impl Pc98Gdc {
                 _ => {}
             },
             0xA0 => self.slave.write_param(value),
-            0xA2 => self.slave.write_cmd(value),
+            0xA2 => self.slave.write_cmd_slave(value, on_draw),
             0xA4 => self.disp_bank = value & 0x01,
             0xA6 => self.access_bank = value & 0x01,
             0xA8 | 0xAA | 0xAC | 0xAE => {

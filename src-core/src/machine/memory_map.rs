@@ -43,7 +43,6 @@ pub struct MemoryMap {
     msw_accessable: bool,
     bios_rom: Vec<u8>,
     itf_rom: Vec<u8>,
-    gram_e: Box<[u8; PC98_GRAM_E_SIZE]>,
 }
 
 impl Default for MemoryMap {
@@ -63,10 +62,6 @@ impl MemoryMap {
                 .into_boxed_slice()
                 .try_into()
                 .unwrap();
-        let gram_e: Box<[u8; PC98_GRAM_E_SIZE]> = vec![0u8; PC98_GRAM_E_SIZE]
-            .into_boxed_slice()
-            .try_into()
-            .unwrap();
         MemoryMap {
             memory,
             memory_types,
@@ -76,7 +71,6 @@ impl MemoryMap {
             msw_accessable: false,
             bios_rom: Vec::new(),
             itf_rom: Vec::new(),
-            gram_e,
         }
     }
 
@@ -94,7 +88,6 @@ impl MemoryMap {
 
         self.memory.fill(0);
         self.memory_types.fill(MemoryType::Invalid);
-        self.gram_e.fill(0);
 
         // 0x00000-0x9FFFF: main RAM 640KB
         self.register_ram(0x00000, 0xA0000);
@@ -106,8 +99,8 @@ impl MemoryMap {
         }
         // 0xA4000-0xA4FFF: CG Window 4KB (DataBus -> Pc98Video::cgrom)
         self.register_vram_range(PC98_CGWIN_START, PC98_CGWIN_SIZE);
-        // 0xA8000-0xBFFFF: G-RAM planes B(0xA8000) / R(0xB0000) / G(0xB8000)
-        self.register_ram(0xA8000, 0x18000);
+        // 0xA8000-0xBFFFF: G-RAM planes B(0xA8000) / R(0xB0000) / G(0xB8000) (DataBus -> Pc98Video)
+        self.register_vram_range(0xA8000, 0x18000);
 
         self.bios_rom = bios_rom.to_vec();
         self.itf_rom = itf_rom.to_vec();
@@ -150,8 +143,7 @@ impl MemoryMap {
             }
             if (PC98_GRAM_E_START..PC98_GRAM_E_START + PC98_GRAM_E_SIZE).contains(&addr) {
                 if self.analog_16color {
-                    self.gram_e[addr - PC98_GRAM_E_START] = value;
-                    return Ok(false);
+                    return Ok(true);
                 }
                 return Err(MemoryError::InvalidAddress);
             }
@@ -191,7 +183,7 @@ impl MemoryMap {
             }
             if (PC98_GRAM_E_START..PC98_GRAM_E_START + PC98_GRAM_E_SIZE).contains(&addr) {
                 if self.analog_16color {
-                    return Ok((self.gram_e[addr - PC98_GRAM_E_START], false));
+                    return Ok((0, true));
                 }
                 return Err(MemoryError::InvalidAddress);
             }
