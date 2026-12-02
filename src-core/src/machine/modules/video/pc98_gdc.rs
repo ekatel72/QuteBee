@@ -518,6 +518,7 @@ pub struct Pc98Gdc {
     pub palette: Pc98Palette,
     pub mode_ff1: u8,
     pub mode_ff2: u8,
+    pub egc_enabled: bool,
     pub crt15khz: u8,
     pub disp_bank: u8,
     pub access_bank: u8,
@@ -544,6 +545,7 @@ impl Pc98Gdc {
             palette: Pc98Palette::new(),
             mode_ff1: 0x98,
             mode_ff2: 0x00,
+            egc_enabled: false,
             crt15khz: 0,
             disp_bank: 0,
             access_bank: 0,
@@ -561,6 +563,7 @@ impl Pc98Gdc {
         self.palette.reset();
         self.mode_ff1 = if is_15khz { 0x80 } else { 0x98 };
         self.mode_ff2 = 0x00;
+        self.egc_enabled = false;
         self.crt15khz = if is_15khz { 3 } else { 0 };
         self.disp_bank = 0;
         self.access_bank = 0;
@@ -577,6 +580,11 @@ impl Pc98Gdc {
     #[inline]
     pub fn analog_16color(&self) -> bool {
         (self.mode_ff2 & 0x01) != 0
+    }
+
+    #[inline]
+    pub fn is_egc_enabled(&self) -> bool {
+        self.egc_enabled
     }
 
     #[inline]
@@ -704,14 +712,23 @@ impl Pc98Gdc {
             }
             0x6A => {
                 if (value & 0xF8) == 0 {
-                    let bit = 1u8 << ((value >> 1) & 0x03);
-                    if (value & 0x01) != 0 {
+                    let bit_idx = (value >> 1) & 0x03;
+                    let bit = 1u8 << bit_idx;
+                    let on = (value & 0x01) != 0;
+                    if on {
                         self.mode_ff2 |= bit;
                     } else {
                         self.mode_ff2 &= !bit;
                     }
-                    if bit == 0x01 {
-                        eff.analog_16color = Some(self.analog_16color());
+                    match bit_idx {
+                        0 => eff.analog_16color = Some(self.analog_16color()),
+                        2 => {
+                            // EGC mode (0x04=OFF, 0x05=ON) is writable only while mode2 bit3 (0x08) is set.
+                            if (self.mode_ff2 & 0x08) != 0 {
+                                self.egc_enabled = on;
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -772,5 +789,33 @@ mod tests {
         gdc.write_port(0xAC, 0x0F); // R=0xF
         gdc.write_port(0xAE, 0x03); // B=0x3
         assert_eq!(gdc.palette.analog_argb32(5), 0xFFFF_AA33);
+    }
+
+    #[test]
+    fn gdc_mode2_egc_enable_requires_extension_bit3() {
+        let mut gdc = Pc98Gdc::new();
+        assert!(!gdc.is_egc_enabled());
+
+        // Writing 0x05 without unlocking bit3 (0x07) must NOT enable EGC
+        gdc.write_port(0x6A, 0x05);
+        assert!(!gdc.is_egc_enabled());
+
+        // Standard unlock -> enable -> lock sequence keeps EGC enabled
+        gdc.write_port(0x6A, 0x07);
+        gdc.write_port(0x6A, 0x05);
+        assert!(gdc.is_egc_enabled());
+        gdc.write_port(0x6A, 0x06);
+        assert!(gdc.is_egc_enabled());
+
+        // Disabling while locked (0x04) is ignored
+        gdc.write_port(0x6A, 0x04);
+        assert!(gdc.is_egc_enabled());
+
+        // Unlock -> disable -> lock disables EGC
+        gdc.write_port(0x6A, 0x07);
+        gdc.write_port(0x6A, 0x04);
+        assert!(!gdc.is_egc_enabled());
+        gdc.write_port(0x6A, 0x06);
+        assert!(!gdc.is_egc_enabled());
     }
 }

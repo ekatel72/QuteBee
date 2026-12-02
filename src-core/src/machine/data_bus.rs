@@ -59,8 +59,8 @@ use super::{
         },
         input::mouse::Mouse,
         video::{
-            pc98_cgrom::Pc98CgRom, pc98_crtc::Pc98Crtc, pc98_gdc::Pc98Gdc, pc98_grcg::Pc98Grcg,
-            pc98_video::Pc98Video, vga::Vga,
+            pc98_cgrom::Pc98CgRom, pc98_crtc::Pc98Crtc, pc98_egc::Pc98Egc, pc98_gdc::Pc98Gdc,
+            pc98_grcg::Pc98Grcg, pc98_video::Pc98Video, vga::Vga,
         },
     },
     ports::{Ports, PortsCalleeId},
@@ -494,6 +494,12 @@ impl DataBus {
     }
 
     pub fn read16(&mut self, addr32: u32) -> u16 {
+        if self.is_pc98()
+            && self.mem_map.is_pc98_gram_mapped(addr32)
+            && self.mem_map.is_pc98_gram_mapped(addr32.wrapping_add(1))
+        {
+            return self.pc98_video.read_gram_u16(addr32);
+        }
         let v1 = self.read8(addr32) as u16;
         let v2 = (self.read8(addr32 + 1) as u16) << 8;
         v1 | v2
@@ -521,6 +527,13 @@ impl DataBus {
     }
 
     pub fn write16(&mut self, addr32: u32, value: u16) {
+        if self.is_pc98()
+            && self.mem_map.is_pc98_gram_mapped(addr32)
+            && self.mem_map.is_pc98_gram_mapped(addr32.wrapping_add(1))
+        {
+            self.pc98_video.write_gram_u16(addr32, value);
+            return;
+        }
         self.write8(addr32, value as u8);
         self.write8(addr32 + 1, (value >> 8) as u8);
     }
@@ -891,6 +904,9 @@ impl DataBus {
                 PortsCalleeId::Pc98GrcgWrite => {
                     self.pc98_video.write_grcg_port(portnum, value);
                 }
+                PortsCalleeId::Pc98EgcWrite => {
+                    self.pc98_video.write_egc_port_u8(portnum, value);
+                }
                 PortsCalleeId::Pc98CrtcWrite => {
                     self.pc98_video.write_crtc_port(portnum, value);
                 }
@@ -935,6 +951,10 @@ impl DataBus {
 
     pub fn write_port_u16(&mut self, portnum: u16, value: u16) {
         if self.is_pc98() {
+            if (portnum & 0xFFF1) == 0x04A0 {
+                self.pc98_video.write_egc_port_u16(portnum, value);
+                return;
+            }
             self.write_port_u8(portnum, value as u8);
             self.write_port_u8(portnum.wrapping_add(1), (value >> 8) as u8);
             return;
@@ -1181,6 +1201,8 @@ impl DataBus {
             Some(PortsCalleeId::Pc98GrcgRead),
             Some(PortsCalleeId::Pc98GrcgWrite),
         );
+        self.ports
+            .register_ports(Pc98Egc::PC98_PORTS, None, Some(PortsCalleeId::Pc98EgcWrite));
         self.ports.register_ports(
             Pc98Crtc::PC98_PORTS,
             None,

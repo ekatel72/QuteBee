@@ -616,3 +616,155 @@ fn pc98_p7_slave_gdc_vecte_and_framebuffer_compositing() {
     }
     assert_eq!(fb[row + 32], 0xFF00_0000);
 }
+
+#[test]
+fn pc98_p8_egc_mode2_gating_shifted_blit_and_render() {
+    let bios = vec![0x90; PC98_BIOS_ROM_SIZE];
+    let itf = vec![0x90; PC98_ITF_ROM_SIZE];
+    let mut m = make_pc98_machine(bios, itf);
+
+    // 400-line graphics + analog 16-color + Slave GDC START (lr=1)
+    m.data_bus.write_port_u8(0x68, 0x08);
+    m.data_bus.write_port_u8(0x6A, 0x01);
+    m.data_bus.write_port_u8(0xA2, 0x4B);
+    m.data_bus.write_port_u8(0xA0, 0x00);
+    m.data_bus.write_port_u8(0xA0, 0x00);
+    m.data_bus.write_port_u8(0xA0, 0x00);
+    m.data_bus.write_port_u8(0xA2, 0x0D);
+
+    // Set palette 9 (B=1, E=1) to pure blue 0xFF0000FF, palette 12 (G=1, E=1) to pure green 0xFF00FF00
+    m.data_bus.write_port_u8(0xA8, 9);
+    m.data_bus.write_port_u8(0xAA, 0x00);
+    m.data_bus.write_port_u8(0xAC, 0x00);
+    m.data_bus.write_port_u8(0xAE, 0x0F);
+
+    m.data_bus.write_port_u8(0xA8, 12);
+    m.data_bus.write_port_u8(0xAA, 0x0F);
+    m.data_bus.write_port_u8(0xAC, 0x00);
+    m.data_bus.write_port_u8(0xAE, 0x00);
+
+    // Paint 8 pixels at (x=0..8, y=0) with color 9 (B=0xFF, E=0xFF) via direct VRAM
+    m.data_bus.write8(0xA8000, 0xFF);
+    m.data_bus.write8(0xE0000, 0xFF);
+
+    // Enable EGC mode via standard 0x6A sequence: 0x07 (unlock) -> 0x05 (EGC ON) -> 0x06 (lock)
+    m.data_bus.write_port_u8(0x6A, 0x07);
+    m.data_bus.write_port_u8(0x6A, 0x05);
+    m.data_bus.write_port_u8(0x6A, 0x06);
+
+    // Configure EGC registers (16-bit writes to 0x04A0..0x04AE) while 0x7C CG=0
+    m.data_bus.write_port_u16(0x04A0, 0xFFF0); // enable all 4 planes
+    m.data_bus.write_port_u16(0x04A2, 0x00FF); // patreg/src
+    m.data_bus.write_port_u16(0x04A4, 0x08F0); // ROP=0xF0 (copy src), VRAM->shifter
+    m.data_bus.write_port_u16(0x04A8, 0xFFFF); // mask all bits
+    m.data_bus.write_port_u16(0x04AC, 0x0030); // asc, dstbit=3, srcbit=0 (shift right 3px)
+    m.data_bus.write_port_u16(0x04AE, 7); // 8 bits
+
+    // While 0x7C bit7 (CG) = 0, VRAM access must remain direct (not EGC)
+    m.data_bus.write8(0xA8000 + 80 * 10, 0x5A);
+    assert_eq!(m.data_bus.read8(0xA8000 + 80 * 10), 0x5A);
+    assert_eq!(m.data_bus.read8(0xE0000 + 80 * 10), 0x00);
+
+    // Activate EGC by setting GRCG CG=1 (0x7C <- 0x80)
+    m.data_bus.write_port_u8(0x7C, 0x80);
+
+    // VRAM-to-VRAM 16-bit shifted blit from row 0 (x=0..8) to row 5 (x=3..11)
+    let _ = m.data_bus.read16(0xA8000);
+    m.data_bus.write16(0xA8000 + 80 * 5, 0);
+
+    // Next: EGC CPU-to-VRAM ROP transparent sprite blit at row 6 (x=0..16) in color 12 (green)
+    // Pre-fill row 6 with color 9 via EGC FG fill
+    m.data_bus.write_port_u16(0x04A2, 0x40FF); // FG color source
+    m.data_bus.write_port_u16(0x04A4, 0x1000); // direct FG fill
+    m.data_bus.write_port_u16(0x04A6, 9); // color 9 (blue)
+    m.data_bus.write16(0xA8000 + 80 * 6, 0);
+
+    // Overlay CPU mask 0x0FF0 (byte0=0xF0 -> x=0..4, byte1=0x0F -> x=12..16) in color 12 (green)
+    m.data_bus.write_port_u16(0x04A4, 0x0CAC); // ROP 0xAC ((src & pat) | (!src & dst)), CPU->shifter
+    m.data_bus.write_port_u16(0x04A6, 12); // color 12 (green)
+    m.data_bus.write_port_u16(0x04AC, 0x0000);
+    m.data_bus.write_port_u16(0x04AE, 15);
+    m.data_bus.write16(0xA8000 + 80 * 6, 0x0FF0);
+
+    // Turn off GRCG/EGC CG bit and render framebuffer
+    m.data_bus.write_port_u8(0x7C, 0x00);
+    m.data_bus.render_vga();
+    let (fb, _stride, w, h) = m.data_bus.vga_texture_data().expect("pc98 framebuffer");
+    assert_eq!((w, h), (640, 400));
+
+    // Row 5: shifted 8px blue bar at x=3..11
+    let row5 = 5 * 640;
+    assert_eq!(fb[row5 + 2], 0xFF00_0000);
+    for x in 3..11 {
+        assert_eq!(fb[row5 + x], 0xFF00_00FF, "row5 pixel ({x}, 5) mismatch");
+    }
+    assert_eq!(fb[row5 + 11], 0xFF00_0000);
+
+    // Row 6: x=0..4 green, x=4..12 blue, x=12..16 green
+    let row6 = 6 * 640;
+    for x in 0..4 {
+        assert_eq!(fb[row6 + x], 0xFF00_FF00, "row6 green left ({x})");
+    }
+    for x in 4..12 {
+        assert_eq!(fb[row6 + x], 0xFF00_00FF, "row6 blue middle ({x})");
+    }
+    for x in 12..16 {
+        assert_eq!(fb[row6 + x], 0xFF00_FF00, "row6 green right ({x})");
+    }
+}
+
+#[test]
+fn pc98_p8_egc_slave_gdc_draw_and_odd_word_access() {
+    let bios = vec![0x90; PC98_BIOS_ROM_SIZE];
+    let itf = vec![0x90; PC98_ITF_ROM_SIZE];
+    let mut m = make_pc98_machine(bios, itf);
+
+    // Enable analog 16-color + EGC mode + CG=1
+    m.data_bus.write_port_u8(0x6A, 0x01);
+    m.data_bus.write_port_u8(0x6A, 0x07);
+    m.data_bus.write_port_u8(0x6A, 0x05);
+    m.data_bus.write_port_u8(0x6A, 0x06);
+    m.data_bus.write_port_u8(0x7C, 0x80);
+
+    // Configure EGC for Slave GDC drawing in color 11 (B=1, R=1, G=0, E=1) via ROP 0xAC (CPU/GDC bitmask)
+    m.data_bus.write_port_u16(0x04A0, 0xFFF0);
+    m.data_bus.write_port_u16(0x04A2, 0x40FF); // FG color
+    m.data_bus.write_port_u16(0x04A4, 0x0CAC); // ROP 0xAC, CPU/GDC -> shifter
+    m.data_bus.write_port_u16(0x04A6, 11); // color 11 (B, R, E)
+    m.data_bus.write_port_u16(0x04AC, 0x0000);
+    m.data_bus.write_port_u16(0x04AE, 15);
+
+    // Slave GDC: plot single pixel at (x=0, y=0) via VECTE (dc=0)
+    let csrw: u32 = 1 << 14; // word_addr=0, B plane
+    m.data_bus.write_port_u8(0xA2, 0x49);
+    m.data_bus.write_port_u8(0xA0, (csrw & 0xFF) as u8);
+    m.data_bus.write_port_u8(0xA0, ((csrw >> 8) & 0xFF) as u8);
+    m.data_bus.write_port_u8(0xA0, ((csrw >> 16) & 0xFF) as u8);
+    m.data_bus.write_port_u8(0xA2, 0x78);
+    m.data_bus.write_port_u8(0xA0, 0xFF);
+    m.data_bus.write_port_u8(0xA0, 0xFF);
+    m.data_bus.write_port_u8(0xA2, 0x20);
+    m.data_bus.write_port_u8(0xA2, 0x4C);
+    m.data_bus.write_port_u8(0xA0, 0x08 | 2); // line, dc=0 -> 1 pixel
+    for _ in 0..10 {
+        m.data_bus.write_port_u8(0xA0, 0);
+    }
+    m.data_bus.write_port_u8(0xA2, 0x6C); // VECTE
+
+    // Also test odd-address 16-bit write via EGC FG fill (color 5 = B+G at 0xA8021..0xA8023)
+    m.data_bus.write_port_u16(0x04A4, 0x1000);
+    m.data_bus.write_port_u16(0x04A6, 5);
+    m.data_bus.write16(0xA8021, 0x0000);
+
+    // Disable CG and verify planes directly
+    m.data_bus.write_port_u8(0x7C, 0x00);
+    assert_eq!(m.data_bus.read8(0xA8000), 0x80); // B
+    assert_eq!(m.data_bus.read8(0xB0000), 0x80); // R
+    assert_eq!(m.data_bus.read8(0xB8000), 0x00); // G
+    assert_eq!(m.data_bus.read8(0xE0000), 0x80); // E
+
+    assert_eq!(m.data_bus.read16(0xA8021), 0xFFFF); // B
+    assert_eq!(m.data_bus.read16(0xB0021), 0x0000); // R
+    assert_eq!(m.data_bus.read16(0xB8021), 0xFFFF); // G
+    assert_eq!(m.data_bus.read16(0xE0021), 0x0000); // E
+}

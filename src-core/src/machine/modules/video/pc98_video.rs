@@ -6,6 +6,7 @@
 use super::{
     pc98_cgrom::Pc98CgRom,
     pc98_crtc::Pc98Crtc,
+    pc98_egc::Pc98Egc,
     pc98_gdc::{GdcWriteEffect, Pc98Gdc, GDC_CSRFORM, GDC_PITCH, PC98_TEXT_COLORS},
     pc98_gdc_draw,
     pc98_grcg::{Pc98Gram, Pc98Grcg, PC98_GRAM_PAGES, PC98_GRAM_PLANES, PC98_GRAM_PLANE_SIZE},
@@ -27,6 +28,7 @@ pub struct Pc98Video {
     pub crtc: Pc98Crtc,
     pub cgrom: Pc98CgRom,
     pub grcg: Pc98Grcg,
+    pub egc: Pc98Egc,
     gram: Box<Pc98Gram>,
     fb: Vec<u32>,
 }
@@ -48,6 +50,7 @@ impl Pc98Video {
             crtc: Pc98Crtc::new(),
             cgrom: Pc98CgRom::new(),
             grcg: Pc98Grcg::new(),
+            egc: Pc98Egc::new(),
             gram,
             fb: vec![BG_COLOR; (PC98_FB_WIDTH * PC98_FB_HEIGHT) as usize],
         }
@@ -60,6 +63,7 @@ impl Pc98Video {
         self.cgrom.reset_regs();
         self.cgrom.set_ank16_mode(self.gdc.is_ank16_mode());
         self.grcg.reset();
+        self.egc.reset();
         for bank in self.gram.iter_mut() {
             for plane in bank.iter_mut() {
                 plane.fill(0);
@@ -76,34 +80,48 @@ impl Pc98Video {
         self.gdc.tick_vsync()
     }
 
+    #[inline]
+    pub fn is_egc_active(&self) -> bool {
+        self.gdc.is_egc_enabled() && self.grcg.is_enabled()
+    }
+
     pub fn flush_slave_fifo(&mut self) {
         let bank = (self.gdc.access_bank & 1) as usize;
+        let egc_active = self.gdc.is_egc_enabled() && self.grcg.is_enabled();
         let gram = &mut self.gram;
         let grcg = &self.grcg;
+        let egc = &mut self.egc;
         self.gdc.slave.process_fifo_with(true, &mut |op| {
-            pc98_gdc_draw::execute_op(gram, bank, grcg, op);
+            let egc_opt = if egc_active { Some(&mut *egc) } else { None };
+            pc98_gdc_draw::execute_op(gram, bank, grcg, egc_opt, op);
         });
     }
 
     pub fn read_gdc_port(&mut self, portnum: u16, cpu_cycles: u64, cpu_freq: u64) -> u8 {
         let bank = (self.gdc.access_bank & 1) as usize;
+        let egc_active = self.gdc.is_egc_enabled() && self.grcg.is_enabled();
         let gram = &mut self.gram;
         let grcg = &self.grcg;
+        let egc = &mut self.egc;
         self.gdc
             .read_port_with(portnum, cpu_cycles, cpu_freq, &mut |op| {
-                pc98_gdc_draw::execute_op(gram, bank, grcg, op);
+                let egc_opt = if egc_active { Some(&mut *egc) } else { None };
+                pc98_gdc_draw::execute_op(gram, bank, grcg, egc_opt, op);
             })
     }
 
     pub fn write_gdc_port(&mut self, portnum: u16, value: u8) -> GdcWriteEffect {
-        if portnum == 0xA6 {
+        if portnum == 0xA6 || portnum == 0x6A {
             self.flush_slave_fifo();
         }
         let bank = (self.gdc.access_bank & 1) as usize;
+        let egc_active = self.gdc.is_egc_enabled() && self.grcg.is_enabled();
         let gram = &mut self.gram;
         let grcg = &self.grcg;
+        let egc = &mut self.egc;
         let eff = self.gdc.write_port_with(portnum, value, &mut |op| {
-            pc98_gdc_draw::execute_op(gram, bank, grcg, op);
+            let egc_opt = if egc_active { Some(&mut *egc) } else { None };
+            pc98_gdc_draw::execute_op(gram, bank, grcg, egc_opt, op);
         });
         if let Some(ank16) = eff.ank16_mode {
             self.cgrom.set_ank16_mode(ank16);
@@ -118,6 +136,18 @@ impl Pc98Video {
     pub fn write_grcg_port(&mut self, portnum: u16, value: u8) {
         self.flush_slave_fifo();
         self.grcg.write_port(portnum, value);
+    }
+
+    pub fn write_egc_port_u8(&mut self, portnum: u16, value: u8) {
+        self.flush_slave_fifo();
+        self.egc
+            .write_port_u8(portnum, value, self.gdc.is_egc_enabled());
+    }
+
+    pub fn write_egc_port_u16(&mut self, portnum: u16, value: u16) {
+        self.flush_slave_fifo();
+        self.egc
+            .write_port_u16(portnum, value, self.gdc.is_egc_enabled());
     }
 
     #[inline]
@@ -138,7 +168,11 @@ impl Pc98Video {
             return 0xFF;
         };
         let bank = (self.gdc.access_bank & 1) as usize;
-        self.grcg.read_gram_u8(&self.gram, bank, plane, offset)
+        if self.is_egc_active() {
+            self.egc.read_byte(&self.gram, bank, plane, offset)
+        } else {
+            self.grcg.read_gram_u8(&self.gram, bank, plane, offset)
+        }
     }
 
     pub fn write_gram_u8(&mut self, addr32: u32, value: u8) {
@@ -147,8 +181,41 @@ impl Pc98Video {
             return;
         };
         let bank = (self.gdc.access_bank & 1) as usize;
-        self.grcg
-            .write_gram_u8(&mut self.gram, bank, plane, offset, value);
+        if self.is_egc_active() {
+            self.egc.write_byte(&mut self.gram, bank, offset, value);
+        } else {
+            self.grcg
+                .write_gram_u8(&mut self.gram, bank, plane, offset, value);
+        }
+    }
+
+    pub fn read_gram_u16(&mut self, addr32: u32) -> u16 {
+        self.flush_slave_fifo();
+        if self.is_egc_active() {
+            let Some((plane, offset)) = Self::decode_gram_addr(addr32) else {
+                return 0xFFFF;
+            };
+            let bank = (self.gdc.access_bank & 1) as usize;
+            self.egc.read_u16(&self.gram, bank, plane, offset)
+        } else {
+            let lo = self.read_gram_u8(addr32) as u16;
+            let hi = self.read_gram_u8(addr32.wrapping_add(1)) as u16;
+            lo | (hi << 8)
+        }
+    }
+
+    pub fn write_gram_u16(&mut self, addr32: u32, value: u16) {
+        self.flush_slave_fifo();
+        if self.is_egc_active() {
+            let Some((_plane, offset)) = Self::decode_gram_addr(addr32) else {
+                return;
+            };
+            let bank = (self.gdc.access_bank & 1) as usize;
+            self.egc.write_u16(&mut self.gram, bank, offset, value);
+        } else {
+            self.write_gram_u8(addr32, value as u8);
+            self.write_gram_u8(addr32.wrapping_add(1), (value >> 8) as u8);
+        }
     }
 
     pub fn write_crtc_port(&mut self, portnum: u16, value: u8) {

@@ -4,6 +4,7 @@
 // Behavior referenced from NP2 (`io/gdc_sub.c`, `io/gdc_pset.c`) and MAME (`upd7220.cpp`).
 
 use super::{
+    pc98_egc::Pc98Egc,
     pc98_gdc::SlaveDrawOp,
     pc98_grcg::{Pc98Gram, Pc98Grcg, PC98_GRAM_PLANES},
 };
@@ -123,6 +124,7 @@ const VECT_DIR: [VectDir; 16] = [
 struct GdcPset<'a> {
     gram: &'a mut Pc98Gram,
     grcg: &'a Pc98Grcg,
+    egc: Option<&'a mut Pc98Egc>,
     bank: usize,
     plane: usize,
     op: u8,
@@ -136,6 +138,7 @@ impl<'a> GdcPset<'a> {
         gram: &'a mut Pc98Gram,
         bank: usize,
         grcg: &'a Pc98Grcg,
+        egc: Option<&'a mut Pc98Egc>,
         csrw: u32,
         pattern: u16,
         write_cmd: u8,
@@ -148,6 +151,7 @@ impl<'a> GdcPset<'a> {
         Self {
             gram,
             grcg,
+            egc,
             bank: bank & 1,
             plane,
             op: write_cmd & 3,
@@ -169,6 +173,21 @@ impl<'a> GdcPset<'a> {
         }
         let addr = uy * 80 + (ux >> 3);
         let bit_mask = 0x80u8 >> (ux & 7);
+
+        if let Some(egc) = self.egc.as_deref_mut() {
+            if !dot {
+                return;
+            }
+            let mut data = bit_mask as u16;
+            let aligned = if (addr & 1) != 0 {
+                data <<= 8;
+                addr & !1
+            } else {
+                addr
+            };
+            egc.write_word_aligned(self.gram, self.bank, aligned, data);
+            return;
+        }
 
         if self.grcg.is_enabled() {
             if !dot {
@@ -233,7 +252,13 @@ fn read_le_u16(buf: &[u8], off: usize) -> u16 {
     u16::from_le_bytes([buf[off], buf[off + 1]])
 }
 
-pub fn execute_op(gram: &mut Pc98Gram, bank: usize, grcg: &Pc98Grcg, op: SlaveDrawOp) {
+pub fn execute_op(
+    gram: &mut Pc98Gram,
+    bank: usize,
+    grcg: &Pc98Grcg,
+    mut egc: Option<&mut Pc98Egc>,
+    op: SlaveDrawOp,
+) {
     match op {
         SlaveDrawOp::VectE {
             csrw,
@@ -244,16 +269,53 @@ pub fn execute_op(gram: &mut Pc98Gram, bank: usize, grcg: &Pc98Grcg, op: SlaveDr
         } => {
             let vope = vect[0];
             if (vope & 0x08) != 0 {
-                draw_vectl(gram, bank, grcg, csrw, &vect, textw, write_cmd);
+                draw_vectl(
+                    gram,
+                    bank,
+                    grcg,
+                    egc.as_deref_mut(),
+                    csrw,
+                    &vect,
+                    textw,
+                    write_cmd,
+                );
             }
             if (vope & 0x10) != 0 {
-                draw_vectt(gram, bank, grcg, csrw, &vect, textw, write_cmd, zoom);
+                draw_vectt(
+                    gram,
+                    bank,
+                    grcg,
+                    egc.as_deref_mut(),
+                    csrw,
+                    &vect,
+                    textw,
+                    write_cmd,
+                    zoom,
+                );
             }
             if (vope & 0x20) != 0 {
-                draw_vectc(gram, bank, grcg, csrw, &vect, textw, write_cmd);
+                draw_vectc(
+                    gram,
+                    bank,
+                    grcg,
+                    egc.as_deref_mut(),
+                    csrw,
+                    &vect,
+                    textw,
+                    write_cmd,
+                );
             }
             if (vope & 0x40) != 0 {
-                draw_vectr(gram, bank, grcg, csrw, &vect, textw, write_cmd);
+                draw_vectr(
+                    gram,
+                    bank,
+                    grcg,
+                    egc.as_deref_mut(),
+                    csrw,
+                    &vect,
+                    textw,
+                    write_cmd,
+                );
             }
         }
         SlaveDrawOp::TextE {
@@ -266,16 +328,53 @@ pub fn execute_op(gram: &mut Pc98Gram, bank: usize, grcg: &Pc98Grcg, op: SlaveDr
             let vope = vect[0];
             let pat16 = u16::from_le_bytes([pattern[7], pattern[7]]);
             if (vope & 0x08) != 0 {
-                draw_vectl(gram, bank, grcg, csrw, &vect, pat16, write_cmd);
+                draw_vectl(
+                    gram,
+                    bank,
+                    grcg,
+                    egc.as_deref_mut(),
+                    csrw,
+                    &vect,
+                    pat16,
+                    write_cmd,
+                );
             }
             if (vope & 0x10) != 0 {
-                draw_text(gram, bank, grcg, csrw, &vect, &pattern, write_cmd, zoom);
+                draw_text(
+                    gram,
+                    bank,
+                    grcg,
+                    egc.as_deref_mut(),
+                    csrw,
+                    &vect,
+                    &pattern,
+                    write_cmd,
+                    zoom,
+                );
             }
             if (vope & 0x20) != 0 {
-                draw_vectc(gram, bank, grcg, csrw, &vect, pat16, write_cmd);
+                draw_vectc(
+                    gram,
+                    bank,
+                    grcg,
+                    egc.as_deref_mut(),
+                    csrw,
+                    &vect,
+                    pat16,
+                    write_cmd,
+                );
             }
             if (vope & 0x40) != 0 {
-                draw_vectr(gram, bank, grcg, csrw, &vect, pat16, write_cmd);
+                draw_vectr(
+                    gram,
+                    bank,
+                    grcg,
+                    egc.as_deref_mut(),
+                    csrw,
+                    &vect,
+                    pat16,
+                    write_cmd,
+                );
             }
         }
         SlaveDrawOp::WDat {
@@ -291,16 +390,18 @@ pub fn execute_op(gram: &mut Pc98Gram, bank: usize, grcg: &Pc98Grcg, op: SlaveDr
 }
 
 /// Straight line drawing (NP2 `gdcsub_vectl`).
+#[allow(clippy::too_many_arguments)]
 fn draw_vectl(
     gram: &mut Pc98Gram,
     bank: usize,
     grcg: &Pc98Grcg,
+    egc: Option<&mut Pc98Egc>,
     csrw: u32,
     vect: &[u8; 11],
     pat: u16,
     write_cmd: u8,
 ) {
-    let mut pset = GdcPset::new(gram, bank, grcg, csrw, pat, write_cmd);
+    let mut pset = GdcPset::new(gram, bank, grcg, egc, csrw, pat, write_cmd);
     let dc = (read_le_u16(vect, 1) & 0x3FFF) as usize;
     if dc == 0 {
         let (x, y) = (pset.x, pset.y);
@@ -358,6 +459,7 @@ fn draw_vectt(
     gram: &mut Pc98Gram,
     bank: usize,
     grcg: &Pc98Grcg,
+    egc: Option<&mut Pc98Egc>,
     csrw: u32,
     vect: &[u8; 11],
     mut pat: u16,
@@ -369,7 +471,7 @@ fn draw_vectt(
         let hi = ((pat >> 8) as u8).reverse_bits();
         pat = ((lo as u16) << 8) | (hi as u16);
     }
-    let mut pset = GdcPset::new(gram, bank, grcg, csrw, 0xFFFF, write_cmd);
+    let mut pset = GdcPset::new(gram, bank, grcg, egc, csrw, 0xFFFF, write_cmd);
     let multiple = ((zoom & 0x0F) as usize) + 1;
     let d_raw = read_le_u16(vect, 3);
     let sx = (((d_raw.wrapping_sub(1)) & 0x3FFF) as usize + 1).min(768);
@@ -395,16 +497,18 @@ fn draw_vectt(
 }
 
 /// Circle / arc drawing (NP2 `gdcsub_vectc`).
+#[allow(clippy::too_many_arguments)]
 fn draw_vectc(
     gram: &mut Pc98Gram,
     bank: usize,
     grcg: &Pc98Grcg,
+    egc: Option<&mut Pc98Egc>,
     csrw: u32,
     vect: &[u8; 11],
     pat: u16,
     write_cmd: u8,
 ) {
-    let mut pset = GdcPset::new(gram, bank, grcg, csrw, pat, write_cmd);
+    let mut pset = GdcPset::new(gram, bank, grcg, egc, csrw, pat, write_cmd);
     let r = (read_le_u16(vect, 3) & 0x3FFF) as usize;
     let m = (r * 10000 + 14141) / 14142;
     if m == 0 {
@@ -439,16 +543,18 @@ fn draw_vectc(
 }
 
 /// Rectangle outline drawing (NP2 `gdcsub_vectr`).
+#[allow(clippy::too_many_arguments)]
 fn draw_vectr(
     gram: &mut Pc98Gram,
     bank: usize,
     grcg: &Pc98Grcg,
+    egc: Option<&mut Pc98Egc>,
     csrw: u32,
     vect: &[u8; 11],
     pat: u16,
     write_cmd: u8,
 ) {
-    let mut pset = GdcPset::new(gram, bank, grcg, csrw, pat, write_cmd);
+    let mut pset = GdcPset::new(gram, bank, grcg, egc, csrw, pat, write_cmd);
     let d = (read_le_u16(vect, 3) & 0x3FFF) as usize;
     let d2 = (read_le_u16(vect, 5) & 0x3FFF) as usize;
     let mut x = pset.x;
@@ -483,13 +589,14 @@ fn draw_text(
     gram: &mut Pc98Gram,
     bank: usize,
     grcg: &Pc98Grcg,
+    egc: Option<&mut Pc98Egc>,
     csrw: u32,
     vect: &[u8; 11],
     pat: &[u8; 8],
     write_cmd: u8,
     zoom: u8,
 ) {
-    let mut pset = GdcPset::new(gram, bank, grcg, csrw, 0xFFFF, write_cmd);
+    let mut pset = GdcPset::new(gram, bank, grcg, egc, csrw, 0xFFFF, write_cmd);
     let multiple = ((zoom & 0x0F) as usize) + 1;
     let sy = ((read_le_u16(vect, 1) & 0x3FFF) as usize + 1).min(768);
     let sx = (((read_le_u16(vect, 3).wrapping_sub(1)) & 0x3FFF) as usize + 1).min(768);
@@ -594,6 +701,7 @@ mod tests {
             &mut gram,
             0,
             &grcg,
+            None,
             SlaveDrawOp::VectE {
                 csrw,
                 vect,
@@ -622,6 +730,7 @@ mod tests {
             &mut gram,
             0,
             &grcg,
+            None,
             SlaveDrawOp::VectE {
                 csrw,
                 vect,
@@ -648,6 +757,7 @@ mod tests {
             &mut gram,
             0,
             &grcg,
+            None,
             SlaveDrawOp::TextE {
                 csrw: csrw_g,
                 vect: tvect,
@@ -672,6 +782,7 @@ mod tests {
             &mut gram,
             0,
             &grcg,
+            None,
             SlaveDrawOp::WDat {
                 csrw,
                 cmd: 0x20,
@@ -687,6 +798,7 @@ mod tests {
             &mut gram,
             0,
             &grcg,
+            None,
             SlaveDrawOp::WDat {
                 csrw,
                 cmd: 0x32, // low byte + clear (0x20 | 0x10 | 0x02)

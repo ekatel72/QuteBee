@@ -135,6 +135,17 @@ impl MemoryMap {
         &self.memory[PC98_TVRAM_START..PC98_TVRAM_END]
     }
 
+    #[inline]
+    pub fn is_pc98_gram_mapped(&self, addr32: u32) -> bool {
+        if !self.pc98_mode {
+            return false;
+        }
+        let addr = (addr32 & MEMORY_MASK) as usize;
+        (0xA8000..0xC0000).contains(&addr)
+            || (self.analog_16color
+                && (PC98_GRAM_E_START..PC98_GRAM_E_START + PC98_GRAM_E_SIZE).contains(&addr))
+    }
+
     pub fn write(&mut self, addr32: u32, value: u8) -> Result<bool, MemoryError> {
         let addr = (addr32 & MEMORY_MASK) as usize;
         if self.pc98_mode {
