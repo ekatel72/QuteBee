@@ -21,14 +21,17 @@ use crate::{
                 pcspeaker::PC_SPEAKER_GATE_TIMER2,
                 sb16::{BlasterResponse, DmaDirection},
             },
-            input::mouse::MouseResponse,
+            input::{
+                mouse::MouseResponse,
+                pc98_kbd::{Pc98KbdAction, Pc98Keyboard},
+            },
         },
         rtc_init, PortsPair,
     },
     sync_state::EmuInputEvent,
     types::{
-        Timer, TimerCalleeId, TimerRequest, AUDIO_SAMPLES_PER_VIDEO_FRAME, MOUSE_BAUDRATE,
-        PC98_FDC_INT_DELAY_CYCLES, PC98_VSYNC_TICK_HZ, POST_PORT, SAMPLE_RATE,
+        Timer, TimerCalleeId, TimerRequest, MOUSE_BAUDRATE, PC98_FDC_INT_DELAY_CYCLES,
+        PC98_KBD_XFER_HZ, PC98_VSYNC_TICK_HZ, POST_PORT, SAMPLE_RATE,
     },
 };
 use anyhow::Result;
@@ -90,6 +93,8 @@ pub struct DataBus {
     pc98_video: Pc98Video,
     pc98_fdc: Pc98Fdc,
     pc98_fdc_timer_id: Option<u32>,
+    pc98_kbd: Pc98Keyboard,
+    pc98_kbd_timer_id: Option<u32>,
     scancode: u8,
     port_60_has_new_data: bool,
     pending_key_was_read: bool,
@@ -126,6 +131,8 @@ impl DataBus {
             pc98_video: Pc98Video::new(),
             pc98_fdc: Pc98Fdc::new(),
             pc98_fdc_timer_id: None,
+            pc98_kbd: Pc98Keyboard::new(),
+            pc98_kbd_timer_id: None,
             scancode: 0,
             port_60_has_new_data: false,
             pending_key_was_read: true,
@@ -326,10 +333,8 @@ impl DataBus {
     pub fn pit8253_tick(&mut self) -> Pit8253Response {
         let cpu_cycles = self.timing.cycles();
         let res = self.pit8253.tick(cpu_cycles);
-        if !self.is_pc98() {
-            self.pcspeaker.add_transitions(&res.transitions);
-            self.accumulate_pit_elapsed_samples(cpu_cycles);
-        }
+        self.pcspeaker.add_transitions(&res.transitions);
+        self.accumulate_pit_elapsed_samples(cpu_cycles);
         res
     }
 
@@ -363,8 +368,8 @@ impl DataBus {
 
     pub fn drain_audio_samples(&mut self) -> Vec<f32> {
         if self.is_pc98() {
-            // return silence before P6 (beep) / P9 (OPNA)
-            return vec![0.0f32; AUDIO_SAMPLES_PER_VIDEO_FRAME];
+            self.pcspeaker.flush_samples();
+            return self.pcspeaker.drain_samples();
         }
         self.pcspeaker.flush_samples();
         let pc_samples = self.pcspeaker.drain_samples();
@@ -615,7 +620,13 @@ impl DataBus {
                     );
                 }
                 PortsCalleeId::Pc98CgRomRead => return self.pc98_video.read_cgrom_port(portnum),
-                PortsCalleeId::Pc98KbdStubRead => return self.pc98_sys.stubs.read_kbd(portnum),
+                PortsCalleeId::Pc98KbdRead => {
+                    let (val, clear_irq1) = self.pc98_kbd.read_port(portnum);
+                    if clear_irq1 {
+                        self.pic_pc98.clear_irq(1);
+                    }
+                    return val;
+                }
                 PortsCalleeId::Pc98Rs232cStubRead => {
                     return self.pc98_sys.stubs.read_rs232c(portnum);
                 }
@@ -812,6 +823,8 @@ impl DataBus {
                     if res.clear_irq0 {
                         self.pic_pc98.clear_irq(0);
                     }
+                    self.pcspeaker.add_transitions(&res.transitions);
+                    self.accumulate_pit_elapsed_samples(cpu_cycles);
                 }
                 PortsCalleeId::Pc98DmacWritePort => {
                     self.i8237.write_port_pc98(portnum, value);
@@ -824,7 +837,12 @@ impl DataBus {
                     self.i8237.write_bound_pc98(value);
                 }
                 PortsCalleeId::Pc98SysPortWrite => {
+                    let was_muted = self.sysport_pc98.beep_muted();
                     self.sysport_pc98.write_port(portnum, value);
+                    let is_muted = self.sysport_pc98.beep_muted();
+                    if was_muted != is_muted {
+                        self.sync_pc98_beep_gate(!is_muted);
+                    }
                 }
                 PortsCalleeId::Pc98PrinterWrite => {
                     self.printer_pc98.write_port(portnum, value);
@@ -840,6 +858,8 @@ impl DataBus {
                 }
                 PortsCalleeId::Pc98DipSwWrite => {
                     self.pc98_sys.dipsw.write(portnum, value);
+                    self.pcspeaker
+                        .set_volume(Self::pc98_beep_volume(self.pc98_sys.dipsw.beep_vol));
                 }
                 PortsCalleeId::Pc98NecIoWrite => {
                     if let Some(itf_bank) = self.pc98_sys.necio.write(portnum, value) {
@@ -864,8 +884,9 @@ impl DataBus {
                 PortsCalleeId::Pc98CgRomWrite => {
                     self.pc98_video.write_cgrom_port(portnum, value);
                 }
-                PortsCalleeId::Pc98KbdStubWrite => {
-                    self.pc98_sys.stubs.write_kbd(portnum, value);
+                PortsCalleeId::Pc98KbdWrite => {
+                    let action = self.pc98_kbd.write_port(portnum, value);
+                    self.apply_pc98_kbd_action(action);
                 }
                 PortsCalleeId::Pc98Rs232cStubWrite => {
                     self.pc98_sys.stubs.write_rs232c(portnum, value);
@@ -913,6 +934,23 @@ impl DataBus {
         }
         self.write_port_u8(portnum, value as u8);
         self.write_port_u8(portnum + 1, (value >> 8) as u8);
+    }
+
+    pub fn pc98_kbd_tick(&mut self) {
+        let res = self.pc98_kbd.tick();
+        if res.raise_irq1 {
+            self.pic_pc98.doirq(1);
+        }
+        if !res.keep_timer {
+            if let Some(id) = self.pc98_kbd_timer_id {
+                self.timing.disable_timer(id);
+            }
+        }
+    }
+
+    pub fn pc98_key_event(&mut self, scan_code: u8, pressed: bool) {
+        let action = self.pc98_kbd.key_event(scan_code, pressed);
+        self.apply_pc98_kbd_action(action);
     }
 
     fn sync_pc98_fdc_dreq_and_irq(&mut self) {
@@ -1013,6 +1051,13 @@ impl DataBus {
         self.printer_pc98.reset();
         self.upd4990.reset();
         self.pc98_sys.reset(config.pc98.dipsw);
+        self.pc98_kbd.reset();
+        self.pcspeaker = PcSpeaker::new();
+        self.pcspeaker
+            .set_volume(Self::pc98_beep_volume(self.pc98_sys.dipsw.beep_vol));
+        self.pcspeaker.select_gate(PC_SPEAKER_USE_TIMER2);
+        self.pcspeaker.set_gate_state(PC_SPEAKER_GATE_TIMER2, 1);
+        self.pcspeaker.record_direct_event(0, 0, false);
         if let Some(ref img) = config.pc98.fd0_data {
             self.pc98_fdc
                 .insert_disk(0, img.data.clone(), img.path.clone())
@@ -1044,6 +1089,17 @@ impl DataBus {
         self.timing
             .update_interval(fdc_timer_id, PC98_FDC_INT_DELAY_CYCLES);
         self.pc98_fdc_timer_id = Some(fdc_timer_id);
+        let kbd_timer = Timer {
+            interval: 1920,
+            previous: 0,
+            callee_id: TimerCalleeId::Pc98Kbd,
+            enabled: false,
+            hz: 0,
+        };
+        let kbd_timer_id = self.timing.add_timer(kbd_timer);
+        self.timing
+            .update_interval_freq(kbd_timer_id, PC98_KBD_XFER_HZ);
+        self.pc98_kbd_timer_id = Some(kbd_timer_id);
 
         self.ports.register_ports(
             DualPic8259::PC98_PORTS,
@@ -1117,12 +1173,13 @@ impl DataBus {
             Some(PortsCalleeId::Pc98CgRomRead),
             Some(PortsCalleeId::Pc98CgRomWrite),
         );
-        // --- P3/P4 Temporary Stub Registration (Sequentially replaced by P5, and P6) ---
+        // --- PC-98 Keyboard (P6: 8251A at 0x41/0x43, IRQ1) ---
         self.ports.register_ports(
-            Pc98P3Stubs::KBD_STUB_PORTS,
-            Some(PortsCalleeId::Pc98KbdStubRead),
-            Some(PortsCalleeId::Pc98KbdStubWrite),
+            Pc98Keyboard::PC98_PORTS,
+            Some(PortsCalleeId::Pc98KbdRead),
+            Some(PortsCalleeId::Pc98KbdWrite),
         );
+        // --- RS-232C Minimal Stub (out of scope) ---
         self.ports.register_ports(
             Pc98P3Stubs::RS232C_STUB_PORTS,
             Some(PortsCalleeId::Pc98Rs232cStubRead),
@@ -1357,6 +1414,39 @@ impl DataBus {
         self.i8237
             .set_dreq(active_dmachan, dack_res.dma_dreq_active);
         self.apply_blaster_timer_and_irq(&dack_res);
+    }
+
+    fn apply_pc98_kbd_action(&mut self, action: Pc98KbdAction) {
+        if let Some(id) = self.pc98_kbd_timer_id {
+            if action.enable_timer {
+                self.timing.enable_timer(id);
+            } else if action.disable_timer {
+                self.timing.disable_timer(id);
+            }
+        }
+    }
+
+    #[inline]
+    fn pc98_beep_volume(vol: u8) -> f32 {
+        match vol & 0x03 {
+            0 => 0.0,
+            1 => 0.33,
+            2 => 0.67,
+            _ => 1.0,
+        }
+    }
+
+    fn sync_pc98_beep_gate(&mut self, enabled: bool) {
+        let cycles = self.timing.cycles();
+        let pre_transitions = self.pit8253.sync_pit2_to(cycles);
+        self.pcspeaker.add_transitions(&pre_transitions);
+        self.accumulate_pit_elapsed_samples(cycles);
+
+        self.pcspeaker.select_gate(PC_SPEAKER_USE_TIMER2);
+        self.pcspeaker.set_gate_state(PC_SPEAKER_GATE_TIMER2, 1);
+        let gate_val = if enabled { 1 } else { 0 };
+        self.pcspeaker
+            .record_direct_event(cycles, gate_val, enabled);
     }
 }
 

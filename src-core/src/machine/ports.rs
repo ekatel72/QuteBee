@@ -68,9 +68,9 @@ pub enum PortsCalleeId {
     Pc98CgRomWrite,
     Pc98FdcRead,
     Pc98FdcWrite,
-    // --- PC-98 P5/P6 stub ---
-    Pc98KbdStubRead,
-    Pc98KbdStubWrite,
+    Pc98KbdRead,
+    Pc98KbdWrite,
+    // --- PC-98 RS-232C stub (out of scope) ---
     Pc98Rs232cStubRead,
     Pc98Rs232cStubWrite,
 }

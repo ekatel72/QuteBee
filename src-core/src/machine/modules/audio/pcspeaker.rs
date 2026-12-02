@@ -49,6 +49,7 @@ pub struct PcSpeaker {
     pending_output_samples: usize,
     timer2_output_state: bool,
     pit_tick_samples_accumulated: f64,
+    volume: f32,
 }
 
 impl Default for PcSpeaker {
@@ -76,6 +77,7 @@ impl PcSpeaker {
             pending_output_samples: 0,
             timer2_output_state: true,
             pit_tick_samples_accumulated: 0.0,
+            volume: 1.0,
         }
     }
 
@@ -148,21 +150,25 @@ impl PcSpeaker {
         self.pit_tick_samples_accumulated += samples;
     }
 
+    pub fn set_volume(&mut self, volume: f32) {
+        self.volume = volume.clamp(0.0, 1.0);
+    }
+
     fn output_amplitude(&self, output_state: bool) -> f32 {
         if !self.speaker_enabled {
-            return NEGATIVE_AMPLITUDE;
+            return NEGATIVE_AMPLITUDE * self.volume;
         }
         if output_state {
-            POSITIVE_AMPLITUDE
+            POSITIVE_AMPLITUDE * self.volume
         } else {
-            NEGATIVE_AMPLITUDE
+            NEGATIVE_AMPLITUDE * self.volume
         }
     }
 
     fn compute_target_amplitude(&self) -> f32 {
         let speaker_data_en = self.gate[PC_SPEAKER_GATE_DIRECT as usize] != 0;
         if !speaker_data_en {
-            return NEGATIVE_AMPLITUDE;
+            return NEGATIVE_AMPLITUDE * self.volume;
         }
         let timer2_gate_active = self.gate[PC_SPEAKER_GATE_TIMER2 as usize] != 0;
         if self.gate_select == PC_SPEAKER_USE_TIMER2 {

@@ -12,7 +12,7 @@ use eframe::egui;
 const APP_NAME: &str = "QuteBee";
 const EXIT_FAILURE: i32 = 1;
 const EXIT_USAGE: i32 = 2;
-const INITIAL_WINDOW_SIZE: [f32; 2] = [640.0, 400.0];
+const INITIAL_WINDOW_SIZE: [f32; 2] = [660.0, 450.0];
 const MIN_WINDOW_SIZE: [f32; 2] = [320.0, 200.0];
 
 struct QuteBeeApp {
@@ -24,6 +24,7 @@ impl QuteBeeApp {
     fn new(runner: EmulatorRunner) -> Self {
         let mut console = EguiConsole::new();
         console.set_mouse_sensitivity(runner.mouse_sensitivity());
+        console.set_pc98_mode(runner.is_pc98());
         Self { console, runner }
     }
 }

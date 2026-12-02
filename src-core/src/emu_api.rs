@@ -54,6 +54,10 @@ impl EmuCore {
         self.inner.spd_ctrl.max_cycles_per_sec()
     }
 
+    pub fn is_pc98(&self) -> bool {
+        self.inner.data_bus.is_pc98()
+    }
+
     pub fn flush_to_disk(&self) -> Result<(), String> {
         self.inner
             .flush_to_disk()

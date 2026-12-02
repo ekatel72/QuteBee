@@ -410,7 +410,7 @@ impl Pc98Gdc {
 
     #[inline]
     pub fn is_200line_mode(&self) -> bool {
-        (self.mode_ff1 & 0x10) != 0 || (self.crt15khz & 0x01) != 0
+        (self.crt15khz & 0x01) != 0
     }
 
     #[inline]

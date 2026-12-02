@@ -49,9 +49,7 @@ impl Machine {
             let callees = self.data_bus.take_callees();
             self.tick_machine(callees);
         }
-        if !self.data_bus.is_pc98() {
-            self.data_bus.pcspeaker_tick();
-        }
+        self.data_bus.pcspeaker_tick();
     }
 
     pub fn do_irq_i8259(&mut self, val: u8) {
@@ -93,8 +91,20 @@ impl Machine {
             }
             if loop_count % 2 == 0 {
                 if self.data_bus.is_pc98() {
-                    // Only poll the input queue until connecting to the 8251 keyboard via Port 6 (P6)
-                    input_events.clear();
+                    while let Some(evt) = input_events.front() {
+                        match evt.kind {
+                            EmuInputKind::Key => {
+                                if self.cpu.cycles() < evt.fire_cycle {
+                                    break;
+                                }
+                                let evt = input_events.pop_front().unwrap();
+                                self.data_bus.pc98_key_event(evt.scan_code, evt.pressed);
+                            }
+                            _ => {
+                                input_events.pop_front();
+                            }
+                        }
+                    }
                 } else {
                     while let Some(evt) = input_events.front() {
                         match evt.kind {
@@ -468,6 +478,10 @@ impl Machine {
                 }
                 TimerCalleeId::Pc98FdcInt => {
                     self.data_bus.pc98_fdc_int_tick();
+                    None
+                }
+                TimerCalleeId::Pc98Kbd => {
+                    self.data_bus.pc98_kbd_tick();
                     None
                 }
             };

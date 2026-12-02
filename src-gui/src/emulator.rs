@@ -34,6 +34,7 @@ pub struct EmulatorRunner {
     audio: Option<CpalAudio>,
     input_processor: InputProcessor,
     mouse_sensitivity: f32,
+    is_pc98: bool,
 }
 
 impl EmulatorRunner {
@@ -46,7 +47,9 @@ impl EmulatorRunner {
             .init_machine_sdl(machine_config, bios_disk)
             .map_err(|e| anyhow!("machine init failed: {e}"))?;
 
+        let is_pc98 = machine.is_pc98();
         let mut input_processor = InputProcessor::new();
+        input_processor.set_pc98_mode(is_pc98);
         input_processor.set_max_cycles_per_sec(machine.max_cycles_per_sec());
 
         let mut audio = CpalAudio::new();
@@ -92,6 +95,7 @@ impl EmulatorRunner {
             audio: Some(audio),
             input_processor,
             mouse_sensitivity,
+            is_pc98,
         })
     }
 
@@ -166,6 +170,10 @@ impl EmulatorRunner {
 
     pub fn mouse_sensitivity(&self) -> f32 {
         self.mouse_sensitivity
+    }
+
+    pub fn is_pc98(&self) -> bool {
+        self.is_pc98
     }
 
     fn emulator_thread(

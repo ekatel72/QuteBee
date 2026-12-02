@@ -7,6 +7,7 @@ pub const PC98_BIOS_ROM_SIZE: usize = 0x18000; // 96KB (0xE8000-0xFFFFF)
 pub const PC98_ITF_ROM_SIZE: usize = 0x08000; // 32KB (0xF8000-0xFFFFF overlay)
 pub const PC98_FONT_ROM_SIZE: usize = 0x46800; // 288,768 bytes
 pub const PC98_FDC_INT_DELAY_CYCLES: u64 = 512;
+pub const PC98_KBD_XFER_HZ: f64 = 1920.0; // 19,200 bps / 10 bits = 1,920 bytes/sec
 pub const SAMPLE_RATE: f64 = 48000.0;
 pub const MACHINE_CONFIG_FILE: &str = "config.toml";
 pub const POST_PORT: u16 = 0x0080; // Power-On Self-Test
@@ -43,6 +44,7 @@ pub enum TimerCalleeId {
     VgaDraw,
     Pc98Vsync,
     Pc98FdcInt,
+    Pc98Kbd,
 }
 
 pub struct Timer {

@@ -17,6 +17,7 @@ const MINIMUM_COUNTER_F: f32 = 50.0;
 const NUM_PORTS: usize = 4;
 const PIT_BASE_FREQUENCY: f64 = 1_193_182.0;
 pub const PIT_PC98_FREQUENCY_10MHZ: f64 = 2_457_600.0;
+#[cfg(test)]
 const MS_PER_PIT_TICK: f32 = 1000.0 / 1_193_182.0;
 
 pub struct Pit8253WriteResult {
@@ -72,10 +73,17 @@ struct PitCounter {
     mode3_retain_phase: bool,
     reload_count: i32,
     new_reload_count: i32,
+    ms_per_tick: f32,
 }
 
 impl Default for PitCounter {
     fn default() -> Self {
+        Self::new(PIT_BASE_FREQUENCY)
+    }
+}
+
+impl PitCounter {
+    pub fn new(base_freq: f64) -> Self {
         Self {
             mode: PitMode::RateGenerator,
             output_state: true,
@@ -93,11 +101,14 @@ impl Default for PitCounter {
             mode3_retain_phase: false,
             reload_count: 0x10000,
             new_reload_count: 0x10000,
+            ms_per_tick: (1000.0 / base_freq) as f32,
         }
     }
-}
 
-impl PitCounter {
+    pub fn set_base_freq(&mut self, base_freq: f64) {
+        self.ms_per_tick = (1000.0 / base_freq) as f32;
+    }
+
     pub fn current_count(&self) -> u16 {
         self.current_count_with_offset(0.0)
     }
@@ -114,7 +125,7 @@ impl PitCounter {
                 } else {
                     self.phase_ms
                 };
-                let elapsed_ticks = (phase.max(0.0) / MS_PER_PIT_TICK) as u64;
+                let elapsed_ticks = (phase.max(0.0) / self.ms_per_tick) as u64;
                 let even_count = (self.reload_count & !1) as u64;
                 if even_count == 0 {
                     0
@@ -131,7 +142,7 @@ impl PitCounter {
                 } else {
                     self.phase_ms
                 };
-                let elapsed_ticks = (phase.max(0.0) / MS_PER_PIT_TICK) as u64;
+                let elapsed_ticks = (phase.max(0.0) / self.ms_per_tick) as u64;
                 let period = (self.reload_count as u64).max(1);
                 period - (elapsed_ticks % period)
             }
@@ -153,7 +164,7 @@ impl PitCounter {
                 if phase >= self.period_ms {
                     0
                 } else {
-                    let elapsed_ticks = (phase.max(0.0) / MS_PER_PIT_TICK) as i32;
+                    let elapsed_ticks = (phase.max(0.0) / self.ms_per_tick) as i32;
                     (self.reload_count - elapsed_ticks).max(0) as u64
                 }
             }
@@ -169,7 +180,7 @@ impl PitCounter {
                 if phase >= self.period_ms {
                     0
                 } else {
-                    let elapsed_ticks = (phase.max(0.0) / MS_PER_PIT_TICK) as i32;
+                    let elapsed_ticks = (phase.max(0.0) / self.ms_per_tick) as i32;
                     (self.reload_count - elapsed_ticks).max(0) as u64
                 }
             }
@@ -228,7 +239,7 @@ impl PitCounter {
         if self.phase_ms + duration_ms >= self.period_ms {
             let delay = (self.period_ms - self.phase_ms).max(0.0);
             self.emit(false, delay, out);
-            self.emit(true, delay + MS_PER_PIT_TICK, out);
+            self.emit(true, delay + self.ms_per_tick, out);
             self.counting = false;
             self.phase_ms = self.period_ms;
         } else {
@@ -270,7 +281,7 @@ impl PitCounter {
                     self.half_ms = if square {
                         self.new_half_ms
                     } else {
-                        (self.period_ms - MS_PER_PIT_TICK).max(0.0)
+                        (self.period_ms - self.ms_per_tick).max(0.0)
                     };
                     self.emit(true, time_base, out);
                 } else {
@@ -334,7 +345,7 @@ impl PitCounter {
     pub fn write_count(&mut self, count: i32) -> Vec<Transition> {
         let mut out = Vec::new();
         let effective_count = if count == 0 { 0x10000 } else { count };
-        let duration_ms = MS_PER_PIT_TICK * effective_count as f32;
+        let duration_ms = self.ms_per_tick * effective_count as f32;
 
         match self.mode {
             PitMode::InterruptOnTerminalCount => {
@@ -368,7 +379,7 @@ impl PitCounter {
                 if !self.counting {
                     self.period_ms = self.new_period_ms;
                     self.reload_count = self.new_reload_count;
-                    self.half_ms = (self.period_ms - MS_PER_PIT_TICK).max(0.0);
+                    self.half_ms = (self.period_ms - self.ms_per_tick).max(0.0);
                     if self.gate {
                         self.phase_ms = 0.0;
                         self.counting = true;
@@ -385,7 +396,7 @@ impl PitCounter {
                     return out;
                 }
                 self.new_period_ms = duration_ms;
-                self.new_half_ms = MS_PER_PIT_TICK * effective_count_u.div_ceil(2) as f32;
+                self.new_half_ms = self.ms_per_tick * effective_count_u.div_ceil(2) as f32;
                 self.new_reload_count = effective_count;
                 if !self.mode3_active {
                     self.period_ms = self.new_period_ms;
@@ -457,7 +468,7 @@ impl PitCounter {
                     self.phase_ms = 0.0;
                     self.period_ms = self.new_period_ms;
                     self.reload_count = self.new_reload_count;
-                    self.half_ms = (self.period_ms - MS_PER_PIT_TICK).max(0.0);
+                    self.half_ms = (self.period_ms - self.ms_per_tick).max(0.0);
                     self.counting = true;
                     self.emit(true, 0.0, &mut out);
                 }
@@ -532,7 +543,7 @@ impl Pit8253 {
         let mut transitions = Vec::new();
         if channel < 3 {
             self.gate[channel] = high;
-            if channel == 2 && !self.pc98_mode {
+            if channel == self.speaker_channel() {
                 transitions.extend(self.sync_pit2(cpu_cycles, |pit| pit.enable_gate(high)));
             }
         }
@@ -557,6 +568,7 @@ impl Pit8253 {
         self.pending_irq0 = false;
         self.cpu_freq = timing.freq();
         self.last_cpu_cycles = 0;
+        self.pit_counter.set_base_freq(PIT_BASE_FREQUENCY);
         let timer = Timer {
             interval: 48000,
             previous: 0,
@@ -590,6 +602,10 @@ impl Pit8253 {
         self.counter[1] = 1229;
         self.active[1] = 1;
         self.out[1] = 1;
+        self.pit_counter = PitCounter::new(PIT_PC98_FREQUENCY_10MHZ);
+        let _ = self.pit_counter.write_control(PitMode::SquareWave);
+        let _ = self.pit_counter.write_count(1229);
+        let _ = self.pit_counter.enable_gate(true);
         // ch2: RS-232C  (mode 3)
         self.mode[2] = 3;
         self.rlmode[2] = 3;
@@ -740,11 +756,9 @@ impl Pit8253 {
             },
             transitions: Vec::new(),
         };
-        if !self.pc98_mode {
-            response
-                .transitions
-                .extend(self.advance_pit2_if_needed(cpu_cycles));
-        }
+        response
+            .transitions
+            .extend(self.advance_pit2_if_needed(cpu_cycles));
         response
     }
 
@@ -806,8 +820,8 @@ impl Pit8253 {
                         self.pending_irq0 = false;
                         clear_irq0 = true;
                     }
-                    if reg == 2 && !self.pc98_mode {
-                        let reload = self.reload[2];
+                    if reg == self.speaker_channel() {
+                        let reload = self.reload[reg];
                         transitions
                             .extend(self.sync_pit2(cpu_cycles, |pit| pit.write_count(reload)));
                     } else {
@@ -845,9 +859,9 @@ impl Pit8253 {
                 let rl: u8 = (value >> 4) & 3u8;
                 if rl == 0 {
                     if !self.latched[sel] {
-                        if sel == 2 && !self.pc98_mode {
+                        if sel == self.speaker_channel() {
                             transitions.extend(self.advance_pit2_if_needed(cpu_cycles));
-                            self.latch[2] = self.pit_counter.current_count();
+                            self.latch[sel] = self.pit_counter.current_count();
                         } else {
                             self.latch[sel] = self.counter[sel] as u16;
                         }
@@ -870,7 +884,7 @@ impl Pit8253 {
                         self.pending_irq0 = false;
                         clear_irq0 = true;
                     }
-                    if sel == 2 && !self.pc98_mode {
+                    if sel == self.speaker_channel() {
                         let mode = PitMode::from_u8(self.mode[sel]);
                         transitions
                             .extend(self.sync_pit2(cpu_cycles, |pit| pit.write_control(mode)));
@@ -904,7 +918,7 @@ impl Pit8253 {
 
         let value = if self.latched[reg] {
             self.latch[reg]
-        } else if reg == 2 && !self.pc98_mode {
+        } else if reg == self.speaker_channel() {
             self.current_pit2_count(cpu_cycles)
         } else {
             self.counter[reg] as u16
@@ -984,6 +998,15 @@ impl Pit8253 {
         }
         transitions.extend(action_trans);
         transitions
+    }
+
+    #[inline]
+    fn speaker_channel(&self) -> usize {
+        if self.pc98_mode {
+            1
+        } else {
+            2
+        }
     }
 }
 
@@ -1267,5 +1290,35 @@ mod tests {
         // 1.1ms (= 11000 CPU cycles)
         let resp2 = pit.tick(11_000);
         assert_eq!(resp2.i8259_irq, Some(0));
+    }
+
+    #[test]
+    fn pc98_pit_ch1_beep_24576khz_transitions() {
+        let mut timing = Timing::new();
+        timing.set_freq(10_000_000); // V30 10MHz
+        let mut pit = Pit8253::new();
+        pit.init_pc98(&mut timing);
+
+        // ch1 default is Mode 3, reload = 1229 (~2000Hz at 2.4576MHz).
+        // Advance 10ms (= 100,000 CPU cycles) -> ~20 periods -> ~40 transitions.
+        let resp = pit.tick(100_000);
+        assert!(
+            resp.transitions.len() >= 36 && resp.transitions.len() <= 44,
+            "expected ~40 transitions at ~2000Hz in 10ms, got {}",
+            resp.transitions.len()
+        );
+
+        // Reprogram ch1 to Mode 3, reload = 2458 (~1000Hz at 2.4576MHz).
+        let _ = pit.write_pc98(0x77, 0x76, 100_000); // sel=1, rl=3, mode=3
+        let _ = pit.write_pc98(0x73, (2458 & 0xFF) as u8, 100_000);
+        let _ = pit.write_pc98(0x73, (2458 >> 8) as u8, 100_000);
+
+        // Advance another 10ms -> ~10 periods -> ~20 transitions.
+        let resp2 = pit.tick(200_000);
+        assert!(
+            resp2.transitions.len() >= 18 && resp2.transitions.len() <= 22,
+            "expected ~20 transitions at ~1000Hz in 10ms, got {}",
+            resp2.transitions.len()
+        );
     }
 }

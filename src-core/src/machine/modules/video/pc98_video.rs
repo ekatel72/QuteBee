@@ -419,7 +419,7 @@ mod tests {
         assert_eq!(fb[16], BG_COLOR);
         assert_eq!(fb[17], 0xFF00_FF00);
 
-        video.write_gdc_port(0x68, 0x09);
+        video.write_gdc_port(0x6E, 0x01);
         video.render(&tvram);
         let (fb2, _, _, _) = video.texture_data();
         assert_eq!(fb2[0], 0xFFFF_FFFF);

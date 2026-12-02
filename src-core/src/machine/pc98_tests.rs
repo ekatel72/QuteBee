@@ -291,3 +291,207 @@ fn pc98_p5_bios_boots_msdos33_from_fdi() {
 fn pc98_p5_bios_boots_msdos33_from_d88() {
     verify_pc98_bios_reads_ipl_from_image("bin98/msdos33/dos33-1.D88");
 }
+
+fn push_pc98_key_tap(events: &mut VecDeque<crate::sync_state::EmuInputEvent>, make_code: u8) {
+    use crate::sync_state::{EmuInputEvent, EmuInputKind};
+    events.push_back(EmuInputEvent {
+        kind: EmuInputKind::Key,
+        timestamp_ms: 0,
+        fire_cycle: 0,
+        scan_code: make_code,
+        pressed: true,
+        x_rel: 0,
+        y_rel: 0,
+    });
+    events.push_back(EmuInputEvent {
+        kind: EmuInputKind::Key,
+        timestamp_ms: 0,
+        fire_cycle: 0,
+        scan_code: make_code | 0x80,
+        pressed: false,
+        x_rel: 0,
+        y_rel: 0,
+    });
+}
+
+fn read_pc98_tvram_ascii(m: &mut Machine) -> String {
+    let mut out = String::new();
+    for row in 0..25u32 {
+        let mut line = String::new();
+        for col in 0..80u32 {
+            let addr = 0xA0000 + (row * 80 + col) * 2;
+            let lo = m.data_bus.read8(addr);
+            let hi = m.data_bus.read8(addr + 1);
+            if hi == 0 && (0x20..=0x7E).contains(&lo) {
+                line.push(lo as char);
+            } else {
+                line.push(' ');
+            }
+        }
+        let trimmed = line.trim_end();
+        if !trimmed.is_empty() {
+            out.push_str(trimmed);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+#[test]
+fn pc98_p6_beep_produces_audible_waveform_during_bios_boot() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let rom_dir = root.join("roms98/mixed");
+    let bios_path = rom_dir.join("bios_ux.rom");
+    let itf_path = rom_dir.join("itf_ux.rom");
+    if !bios_path.exists() || !itf_path.exists() {
+        return;
+    }
+
+    let mut m = make_pc98_machine(
+        std::fs::read(&bios_path).expect("read bios_ux.rom"),
+        std::fs::read(&itf_path).expect("read itf_ux.rom"),
+    );
+
+    let mut events = VecDeque::new();
+    let mut peak_beep = 0.0f32;
+    let mut audible_frames = 0usize;
+    let mut silent_frames_after_beep = 0usize;
+
+    for _frame in 0..240 {
+        m.execute_frame(&mut events);
+        let samples = m.drain_audio_samples();
+        assert!(
+            !samples.is_empty(),
+            "PC-98 audio stream should produce samples"
+        );
+        let frame_peak = samples.iter().fold(0.0f32, |acc, &v| acc.max(v.abs()));
+        if frame_peak > 0.05 {
+            audible_frames += 1;
+            peak_beep = peak_beep.max(frame_peak);
+        } else if audible_frames > 0 && frame_peak < 0.01 {
+            silent_frames_after_beep += 1;
+        }
+    }
+
+    assert!(
+        peak_beep > 0.05 && audible_frames >= 2,
+        "Expected audible BIOS startup Pi-Po beep, got peak={peak_beep}, audible_frames={audible_frames}"
+    );
+    assert!(
+        silent_frames_after_beep >= 5,
+        "Expected beep to mute back to silence after BIOS startup, got silent_after={silent_frames_after_beep}"
+    );
+}
+
+#[test]
+fn pc98_p6_msdos33_boots_to_prompt_and_executes_command() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let rom_dir = root.join("roms98/mixed");
+    let bios_path = rom_dir.join("bios_ux.rom");
+    let itf_path = rom_dir.join("itf_ux.rom");
+    let font_path = rom_dir.join("font_ux.rom");
+    let fdd_path = root.join("bin98/msdos33/dos33-1.fdi");
+    if !bios_path.exists() || !itf_path.exists() || !font_path.exists() || !fdd_path.exists() {
+        return;
+    }
+
+    let config = MachineConfig {
+        kind: MachineKind::Pc98,
+        speed: PC98_DEFAULT_SPEED,
+        mem_configs: Vec::new(),
+        attributes: Vec::new(),
+        pc98: Pc98Config {
+            bios_data: Some(std::fs::read(&bios_path).expect("read bios_ux.rom")),
+            itf_data: Some(std::fs::read(&itf_path).expect("read itf_ux.rom")),
+            font_data: Some(std::fs::read(&font_path).expect("read font_ux.rom")),
+            fd0_data: Some(Pc98FddImage {
+                data: std::fs::read(&fdd_path).expect("read dos33-1.fdi"),
+                path: None,
+            }),
+            ..Pc98Config::default()
+        },
+        ..MachineConfig::default()
+    };
+
+    let mut m = Machine::new();
+    m.init(config, BiosDisk::new());
+
+    let mut events = VecDeque::new();
+    // 1. Boot through ITF -> BIOS -> MS-DOS 3.3 -> INSTDOS
+    for _ in 0..360 {
+        m.execute_frame(&mut events);
+    }
+
+    // 2. Press ESC (0x00) -> Enter (0x1C) to abort INSTDOS, which starts MENU v2.41
+    push_pc98_key_tap(&mut events, 0x00);
+    for _ in 0..30 {
+        m.execute_frame(&mut events);
+    }
+    push_pc98_key_tap(&mut events, 0x1C);
+    for _ in 0..60 {
+        m.execute_frame(&mut events);
+    }
+
+    // 3. Exit MENU v2.41 via CTRL+C (CTRL=0x74, C=0x2B) to reach raw COMMAND.COM A> prompt
+    use crate::sync_state::{EmuInputEvent, EmuInputKind};
+    let push_key = |q: &mut VecDeque<EmuInputEvent>, code: u8, pressed: bool| {
+        q.push_back(EmuInputEvent {
+            kind: EmuInputKind::Key,
+            timestamp_ms: 0,
+            fire_cycle: 0,
+            scan_code: if pressed { code } else { code | 0x80 },
+            pressed,
+            x_rel: 0,
+            y_rel: 0,
+        });
+    };
+    push_key(&mut events, 0x74, true); // CTRL down
+    for _ in 0..3 {
+        m.execute_frame(&mut events);
+    }
+    push_pc98_key_tap(&mut events, 0x2B); // C tap
+    for _ in 0..5 {
+        m.execute_frame(&mut events);
+    }
+    push_key(&mut events, 0x74, false); // CTRL up
+    for _ in 0..60 {
+        m.execute_frame(&mut events);
+    }
+    let prompt_screen = read_pc98_tvram_ascii(&mut m);
+    assert!(
+        prompt_screen.contains("A>"),
+        "Expected A> prompt after exiting MENU via CTRL+C, got:\n{prompt_screen}"
+    );
+
+    // 4. Type "VER" + Enter (V=0x2C, E=0x12, R=0x13, Enter=0x1C)
+    for &code in &[0x2Cu8, 0x12, 0x13, 0x1C] {
+        push_pc98_key_tap(&mut events, code);
+        for _ in 0..5 {
+            m.execute_frame(&mut events);
+        }
+    }
+    for _ in 0..60 {
+        m.execute_frame(&mut events);
+    }
+    let ver_screen = read_pc98_tvram_ascii(&mut m);
+    assert!(
+        ver_screen.contains("MS-DOS") && ver_screen.contains("3.30"),
+        "Expected MS-DOS 3.30 version output after typing VER, got:\n{ver_screen}"
+    );
+
+    // 5. Type "DIR" + Enter (D=0x1F, I=0x17, R=0x13, Enter=0x1C)
+    for &code in &[0x1Fu8, 0x17, 0x13, 0x1C] {
+        push_pc98_key_tap(&mut events, code);
+        for _ in 0..5 {
+            m.execute_frame(&mut events);
+        }
+    }
+    for _ in 0..180 {
+        m.execute_frame(&mut events);
+    }
+    let dir_screen = read_pc98_tvram_ascii(&mut m);
+    assert!(
+        dir_screen.contains("AUTOEXEC") && dir_screen.contains("README"),
+        "Expected directory listing after typing DIR, got:\n{dir_screen}"
+    );
+}

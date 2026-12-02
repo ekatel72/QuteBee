@@ -245,7 +245,6 @@ impl Pc98Artic {
 /// P3/P4 Temporary Stub Group (To be replaced by actual modules at P5 FDC / P6 KBD).
 #[derive(Debug, Clone)]
 pub struct Pc98P3Stubs {
-    kbd_cmd: u8,
     rs232c_status: u8,
 }
 
@@ -256,12 +255,10 @@ impl Default for Pc98P3Stubs {
 }
 
 impl Pc98P3Stubs {
-    pub const KBD_STUB_PORTS: &'static [u16] = &[0x41, 0x43];
     pub const RS232C_STUB_PORTS: &'static [u16] = &[0x30, 0x32];
 
     pub fn new() -> Self {
         Self {
-            kbd_cmd: 0,
             rs232c_status: 0x05, // TxRDY | TxE
         }
     }
@@ -272,20 +269,6 @@ impl Pc98P3Stubs {
 
     pub fn rs232c_stat(&self) -> u8 {
         0xF0
-    }
-
-    pub fn read_kbd(&self, portnum: u16) -> u8 {
-        match portnum {
-            0x41 => 0xFF,
-            0x43 => 0x85,
-            _ => 0xFF,
-        }
-    }
-
-    pub fn write_kbd(&mut self, portnum: u16, value: u8) {
-        if portnum == 0x43 {
-            self.kbd_cmd = value;
-        }
     }
 
     pub fn read_rs232c(&self, portnum: u16) -> u8 {
