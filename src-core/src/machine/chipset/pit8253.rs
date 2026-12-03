@@ -774,7 +774,16 @@ impl Pit8253 {
     }
 
     fn write_reg(&mut self, reg: usize, value: u8, cpu_cycles: u64) -> Pit8253WriteResult {
-        let mut transitions = Vec::new();
+        // Always advance speaker PIT channel to `cpu_cycles` so `last_pit2_event_cpu_cycles`
+        // stays strictly synchronized with `DataBus::last_pit_cpu_cycles` even when writing
+        // non-speaker channels (e.g. ch0/ch2) or the first byte of a 2-byte reload.
+        let window_start = self.last_pit2_event_cpu_cycles;
+        let mut transitions = self.advance_pit2_if_needed(cpu_cycles);
+        let write_offset_ms = if self.cpu_freq != 0 {
+            (cpu_cycles.saturating_sub(window_start) as f64 / self.cpu_freq as f64 * 1000.0) as f32
+        } else {
+            0.0
+        };
         let mut clear_irq0 = false;
         match reg {
             0..=2 => {
@@ -822,8 +831,11 @@ impl Pit8253 {
                     }
                     if reg == self.speaker_channel() {
                         let reload = self.reload[reg];
-                        transitions
-                            .extend(self.sync_pit2(cpu_cycles, |pit| pit.write_count(reload)));
+                        let mut action_trans = self.pit_counter.write_count(reload);
+                        for t in &mut action_trans {
+                            t.offset_ms += write_offset_ms;
+                        }
+                        transitions.extend(action_trans);
                     } else {
                         match self.mode[reg] {
                             0 => {
@@ -860,7 +872,6 @@ impl Pit8253 {
                 if rl == 0 {
                     if !self.latched[sel] {
                         if sel == self.speaker_channel() {
-                            transitions.extend(self.advance_pit2_if_needed(cpu_cycles));
                             self.latch[sel] = self.pit_counter.current_count();
                         } else {
                             self.latch[sel] = self.counter[sel] as u16;
@@ -886,8 +897,11 @@ impl Pit8253 {
                     }
                     if sel == self.speaker_channel() {
                         let mode = PitMode::from_u8(self.mode[sel]);
-                        transitions
-                            .extend(self.sync_pit2(cpu_cycles, |pit| pit.write_control(mode)));
+                        let mut action_trans = self.pit_counter.write_control(mode);
+                        for t in &mut action_trans {
+                            t.offset_ms += write_offset_ms;
+                        }
+                        transitions.extend(action_trans);
                     }
                     self.dataflipflop[sel] = 0;
                 }
@@ -1320,5 +1334,31 @@ mod tests {
             "expected ~20 transitions at ~1000Hz in 10ms, got {}",
             resp2.transitions.len()
         );
+    }
+
+    #[test]
+    fn test_pc98_ch0_write_does_not_desync_ch1_beep_transitions() {
+        let mut timing = Timing::new();
+        timing.set_freq(10_000_000);
+        let mut pit = Pit8253::new();
+        pit.init_pc98(&mut timing);
+
+        // Configure ch1 (BEEP) to Mode 0, LSB-only (0x50 -> port 0x77)
+        let _ = pit.write_pc98(0x77, 0x50, 0);
+        // Write 100 PIT clocks (~40.69 us = ~407 CPU cycles @ 10MHz) to ch1
+        let r1 = pit.write_pc98(0x73, 100, 1000);
+        assert!(r1.transitions.is_empty() || !r1.transitions.last().unwrap().state);
+
+        // Write to ch0 (port 0x71) at cycle 1600 (after ch1 expired at ~1407)
+        // Must flush ch1's rising edge at offset ~40.7 us relative to cycle 1000!
+        let r2 = pit.write_pc98(0x71, 0xFF, 1600);
+        assert_eq!(r2.transitions.len(), 1);
+        assert!(r2.transitions[0].state);
+        assert!(
+            (r2.transitions[0].offset_ms - (100.0 / 2457.6)).abs() < 0.002,
+            "unexpected transition offset: {:?}",
+            r2.transitions[0]
+        );
+        assert_eq!(pit.last_pit2_event_cpu_cycles, 1600);
     }
 }

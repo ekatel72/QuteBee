@@ -334,6 +334,9 @@ impl DataBus {
     pub fn pcspeaker_tick(&mut self) {
         let cpu_cycles = self.timing.cycles();
         let cpu_freq = self.timing.freq();
+        let trailing = self.pit8253.sync_pit2_to(cpu_cycles);
+        self.pcspeaker.add_transitions(&trailing);
+        self.accumulate_pit_elapsed_samples(cpu_cycles);
         self.pcspeaker.tick(cpu_cycles, cpu_freq);
     }
 
@@ -1181,6 +1184,7 @@ impl DataBus {
         self.pcspeaker.select_gate(PC_SPEAKER_USE_TIMER2);
         self.pcspeaker.set_gate_state(PC_SPEAKER_GATE_TIMER2, 1);
         self.pcspeaker.reset_muted();
+        self.pcspeaker.set_output_filter_enabled(true);
         if let Some(ref img) = config.pc98.fd0_data {
             self.pc98_fdc
                 .insert_disk(0, img.data.clone(), img.path.clone())

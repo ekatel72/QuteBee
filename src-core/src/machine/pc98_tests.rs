@@ -978,3 +978,81 @@ fn pc98_p9_real_sound_ux_rom_and_rhythm_wavs_load_and_play() {
         "Expected audible real 2608_bd.wav rhythm output, got peak={peak}"
     );
 }
+
+#[test]
+fn pc98_beep_pwm_pcm_demodulates_cleanly_without_dc_drift() {
+    let bios = vec![0x90; PC98_BIOS_ROM_SIZE];
+    let itf = vec![0x90; PC98_ITF_ROM_SIZE];
+    let mut m = make_pc98_machine(bios, itf);
+
+    // Configure PIT ch1 (BEEP) in Mode 0, LSB-only (0x50) and unmute BEEP (0x37 <- 0x06)
+    m.data_bus.write_port_u8(0x77, 0x50);
+    m.data_bus.write_port_u8(0x37, 0x06);
+
+    // Feed 3 frames (50 ms) of 10 kHz PWM modulated by a 500 Hz sine wave,
+    // interleaved with ch0 writes (0x71) to verify zero timestamp desync.
+    let mut cpu_cycles = 0u64;
+    let mut frame_samples: Vec<Vec<f32>> = Vec::new();
+    for _frame in 0..3u64 {
+        m.data_bus.reset_cycles(cpu_cycles);
+        let frame_start = cpu_cycles;
+        for pulse in 0..167u64 {
+            let t_cyc = frame_start + pulse * 1000;
+            let t_sec = t_cyc as f64 / 10_000_000.0;
+            let duty = 0.5 + 0.35 * (2.0 * std::f64::consts::PI * 500.0 * t_sec).sin();
+            let width = (duty * 245.0).round().clamp(5.0, 240.0) as u8;
+
+            m.data_bus.update_timing(t_cyc);
+            m.data_bus.write_port_u8(0x73, width);
+
+            // Mid-pulse PIT tick + ch0 write to stress ch0/ch1 synchronization
+            let mid_cyc = t_cyc + 500;
+            m.data_bus.update_timing(mid_cyc);
+            let _ = m.data_bus.pit8253_tick();
+            if pulse % 4 == 0 {
+                m.data_bus.write_port_u8(0x71, 0xFF);
+            }
+        }
+        cpu_cycles = frame_start + 166_667;
+        m.data_bus.update_timing(cpu_cycles);
+        m.data_bus.pcspeaker_tick();
+        frame_samples.push(m.data_bus.drain_audio_samples());
+    }
+
+    // Measure frames 1..3 (1600 stereo frames after startup transient)
+    let mut mono: Vec<f32> = Vec::new();
+    for f in &frame_samples[1..] {
+        for ch in f.chunks_exact(2) {
+            mono.push(ch[0]);
+        }
+    }
+    let peak = mono.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+    assert!(
+        peak > 0.03 && peak < 0.35,
+        "Expected bounded demodulated BEEP PWM amplitude (0.03..0.35), got peak={peak}"
+    );
+
+    let dft_mag = |freq_hz: f64| -> f64 {
+        let n = mono.len() as f64;
+        let w = 2.0 * std::f64::consts::PI * freq_hz / crate::types::SAMPLE_RATE;
+        let mut re = 0.0f64;
+        let mut im = 0.0f64;
+        for (i, &x) in mono.iter().enumerate() {
+            let a = w * i as f64;
+            re += x as f64 * a.cos();
+            im -= x as f64 * a.sin();
+        }
+        2.0 * (re * re + im * im).sqrt() / n
+    };
+
+    let voice_500 = dft_mag(500.0);
+    let carrier_10k = dft_mag(10_000.0);
+    assert!(
+        voice_500 > 0.03,
+        "Expected strong 500Hz demodulated voice tone, got {voice_500}"
+    );
+    assert!(
+        carrier_10k < voice_500 * 0.25,
+        "Expected 10kHz PWM carrier suppressed relative to 500Hz voice: voice={voice_500:.4}, carrier={carrier_10k:.4}"
+    );
+}
