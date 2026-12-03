@@ -1029,3 +1029,29 @@ fn pc98_beep_pwm_pcm_demodulates_cleanly_without_dc_drift() {
         "Expected 10kHz PWM carrier suppressed relative to 500Hz voice: voice={voice_500:.4}, carrier={carrier_10k:.4}"
     );
 }
+
+#[test]
+fn pc98_p14_bus_mouse_ports_nibbles_and_irq15h() {
+    let bios = vec![0x90; PC98_BIOS_ROM_SIZE];
+    let itf = vec![0x90; PC98_ITF_ROM_SIZE];
+    let mut m = make_pc98_machine(bios, itf);
+
+    // Default: all buttons released (active low upper nibble).
+    assert_eq!(m.data_bus.read_port_u8(0x7FD9) & 0xF0, 0xF0);
+
+    // Advance the clock, move +0x23 in X, and latch via HC (Port C bit7)
+    // rising edge after calc_mousexy() has delivered the movement.
+    m.data_bus.update_timing(1_000_000);
+    m.data_bus.pc98_mouse_move_event(0x23, 0x00);
+    m.data_bus.write_port_u8(0x7FDD, 0x00); // HC=0
+    m.data_bus.update_timing(11_000_000); // +1 second: full movement delivered
+    m.data_bus.write_port_u8(0x7FDD, 0x80); // HC=1 -> latch
+    assert_eq!(m.data_bus.read_port_u8(0x7FD9) & 0x0F, 0x03); // lower nibble
+    m.data_bus.write_port_u8(0x7FDD, 0xA0); // HC=1 + upper nibble select
+    assert_eq!(m.data_bus.read_port_u8(0x7FD9) & 0x0F, 0x02); // upper nibble
+
+    // IRQ 13 fires while unmasked; slave ICW2=0x10 -> INT 10h+5 = 15h.
+    m.data_bus.write_port_u8(0x0A, 0x51); // slave IMR: unmask IRQ13 (0x71 & !0x20)
+    m.data_bus.pc98_mouse_tick();
+    assert_eq!(m.data_bus.pic8259_nextintr(), Some(0x15));
+}

@@ -37,6 +37,7 @@ pub enum TimerCalleeId {
     Pc98OpnaTimerA,
     Pc98OpnaTimerB,
     Pc98Pcm86Irq,
+    Pc98Mouse,
 }
 
 pub struct Timer {

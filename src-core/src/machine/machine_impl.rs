@@ -74,6 +74,17 @@ impl Machine {
                             let evt = input_events.pop_front().unwrap();
                             self.data_bus.pc98_key_event(evt.scan_code, evt.pressed);
                         }
+                        EmuInputKind::MouseMove => {
+                            let evt = input_events.pop_front().unwrap();
+                            self.data_bus.pc98_mouse_move_event(evt.x_rel, evt.y_rel);
+                        }
+                        EmuInputKind::MouseLeft | EmuInputKind::MouseRight => {
+                            let evt = input_events.pop_front().unwrap();
+                            self.data_bus.pc98_mouse_button_event(
+                                evt.kind == EmuInputKind::MouseLeft,
+                                evt.pressed,
+                            );
+                        }
                         _ => {
                             input_events.pop_front();
                         }
@@ -386,6 +397,9 @@ impl Machine {
                 }
                 TimerCalleeId::Pc98Kbd => {
                     self.data_bus.pc98_kbd_tick();
+                }
+                TimerCalleeId::Pc98Mouse => {
+                    self.data_bus.pc98_mouse_tick();
                 }
                 TimerCalleeId::Pc98OpnaTimerA => {
                     self.data_bus.pc98_opna_timer_a_tick();

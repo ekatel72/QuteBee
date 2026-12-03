@@ -310,10 +310,12 @@ impl EguiConsole {
             "--x--".to_string()
         };
         let fps = self.fps_text().unwrap_or_else(|| "--".to_string());
-        format!(
-            "{size} | {fps} | grab: {}",
-            if self.grabbed { "on" } else { "off" }
-        )
+        let mouse = if self.grabbed {
+            "mouse: captured (Ctrl+Alt / middle-click releases)"
+        } else {
+            "mouse: free (click screen to capture)"
+        };
+        format!("{size} | {fps} | {mouse}")
     }
 
     pub fn update_title(&mut self, ctx: &egui::Context) {

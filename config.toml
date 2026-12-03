@@ -21,11 +21,13 @@ sound86_adpcm = false
 # Floppy disk images (FDI / D88)
 # fd0 = "./bin98/msdos33/dos33-1.fdi"
 # fd1 = "./bin98/msdos33/dos33-2.fdi"
-fd0 = "./bin98/games/prince_of_persia_a.fdi"
-fd1 = "./bin98/games/prince_of_persia_b.fdi"
+# fd0 = "./bin98/games/prince_of_persia_a.fdi"
+# fd1 = "./bin98/games/prince_of_persia_b.fdi"
 # fd0 = "./bin98/games/ぷよぷよ_A.FDI"
 # fd1 = "./bin98/games/ぷよぷよ_B.FDI"
+fd0 = "./bin98/games/daisenryaku_ex1.fdi"
+fd1 = "./bin98/games/daisenryaku_ex2.fdi"
 
 [ui]
 # Relative mouse movement multiplier (used by bus mouse).
-mouse_sensitivity = 0.55
+mouse_sensitivity = 0.75

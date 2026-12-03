@@ -45,6 +45,8 @@ pub enum PortsCalleeId {
     Pc98KbdWrite,
     Pc98Sound86Read,
     Pc98Sound86Write,
+    Pc98MouseRead,
+    Pc98MouseWrite,
     // --- PC-98 RS-232C stub (out of scope) ---
     Pc98Rs232cStubRead,
     Pc98Rs232cStubWrite,

@@ -25,6 +25,7 @@ use crate::{
             },
             disk::fdc::Pc98Fdc,
             input::pc98_kbd::{Pc98KbdAction, Pc98Keyboard},
+            input::pc98_mouse::Pc98Mouse,
             video::{
                 pc98_cgrom::Pc98CgRom, pc98_crtc::Pc98Crtc, pc98_egc::Pc98Egc, pc98_gdc::Pc98Gdc,
                 pc98_grcg::Pc98Grcg, pc98_video::Pc98Video,
@@ -58,6 +59,8 @@ pub struct DataBus {
     pc98_fdc_timer_id: Option<u32>,
     pc98_kbd: Pc98Keyboard,
     pc98_kbd_timer_id: Option<u32>,
+    pc98_mouse: Pc98Mouse,
+    pc98_mouse_timer_id: Option<u32>,
     pc98_sound86: Pc98Sound86,
     pc98_sound86_enabled: bool,
     pc98_opna_timer_a_id: Option<u32>,
@@ -85,6 +88,8 @@ impl DataBus {
             pc98_fdc_timer_id: None,
             pc98_kbd: Pc98Keyboard::new(),
             pc98_kbd_timer_id: None,
+            pc98_mouse: Pc98Mouse::new(),
+            pc98_mouse_timer_id: None,
             pc98_sound86: Pc98Sound86::new(),
             pc98_sound86_enabled: false,
             pc98_opna_timer_a_id: None,
@@ -158,6 +163,7 @@ impl DataBus {
         self.upd4990.reset();
         self.pc98_sys.reset(config.pc98.dipsw);
         self.pc98_kbd.reset();
+        self.pc98_mouse.reset();
         self.pcspeaker = PcSpeaker::new();
         self.pcspeaker
             .set_volume(Self::pc98_beep_volume(self.pc98_sys.dipsw.beep_vol));
@@ -211,6 +217,15 @@ impl DataBus {
         self.timing
             .update_interval_freq(kbd_timer_id, PC98_KBD_XFER_HZ);
         self.pc98_kbd_timer_id = Some(kbd_timer_id);
+
+        let mouse_timer_id = self.timing.add_timer(Timer {
+            interval: 120, // interpreted as Hz by add_timer
+            previous: 0,
+            callee_id: TimerCalleeId::Pc98Mouse,
+            enabled: true,
+            hz: 0,
+        });
+        self.pc98_mouse_timer_id = Some(mouse_timer_id);
 
         self.ports.register_ports(
             DualPic8259::PC98_PORTS,
@@ -296,6 +311,23 @@ impl DataBus {
             Pc98Keyboard::PC98_PORTS,
             Some(PortsCalleeId::Pc98KbdRead),
             Some(PortsCalleeId::Pc98KbdWrite),
+        );
+
+        // --- PC-9801 Bus Mouse (8255 at 0x7FD9-0x7FDF, IRQ rate 0xBFDB) ---
+        self.ports.register_ports(
+            Pc98Mouse::PC98_PORTS,
+            Some(PortsCalleeId::Pc98MouseRead),
+            Some(PortsCalleeId::Pc98MouseWrite),
+        );
+        self.ports.register_port(
+            Pc98Mouse::PC98_CTRL_PORT,
+            None,
+            Some(PortsCalleeId::Pc98MouseWrite),
+        );
+        self.ports.register_port(
+            Pc98Mouse::PC98_IRQRATE_PORT,
+            None,
+            Some(PortsCalleeId::Pc98MouseWrite),
         );
 
         // --- RS-232C Minimal Stub ---
@@ -564,6 +596,14 @@ impl DataBus {
                     }
                     return val;
                 }
+                PortsCalleeId::Pc98MouseRead => {
+                    return self.pc98_mouse.read_port(
+                        portnum,
+                        self.timing.cycles(),
+                        self.timing.freq(),
+                        &self.pc98_sys.dipsw.sw,
+                    );
+                }
                 PortsCalleeId::Pc98Rs232cStubRead => {
                     return self.pc98_sys.stubs.read_rs232c(portnum);
                 }
@@ -671,6 +711,22 @@ impl DataBus {
                     let action = self.pc98_kbd.write_port(portnum, value);
                     self.apply_pc98_kbd_action(action);
                 }
+                PortsCalleeId::Pc98MouseWrite => {
+                    let action = self.pc98_mouse.write_port(
+                        portnum,
+                        value,
+                        self.timing.cycles(),
+                        self.timing.freq(),
+                    );
+                    if action.raise_irq13 {
+                        self.pic_pc98.doirq(Pc98Mouse::IRQ_NUMBER);
+                    }
+                    if let Some(hz) = action.set_irq_hz {
+                        if let Some(id) = self.pc98_mouse_timer_id {
+                            self.timing.update_interval_freq(id, hz as f64);
+                        }
+                    }
+                }
                 PortsCalleeId::Pc98Rs232cStubWrite => {
                     self.pc98_sys.stubs.write_rs232c(portnum, value);
                 }
@@ -710,6 +766,21 @@ impl DataBus {
             if let Some(id) = self.pc98_kbd_timer_id {
                 self.timing.disable_timer(id);
             }
+        }
+    }
+
+    pub fn pc98_mouse_move_event(&mut self, x_rel: i32, y_rel: i32) {
+        let cycles = self.timing.cycles();
+        self.pc98_mouse.sync_event(x_rel, y_rel, cycles);
+    }
+
+    pub fn pc98_mouse_button_event(&mut self, left: bool, pressed: bool) {
+        self.pc98_mouse.button_event(left, pressed);
+    }
+
+    pub fn pc98_mouse_tick(&mut self) {
+        if self.pc98_mouse.tick() {
+            self.pic_pc98.doirq(Pc98Mouse::IRQ_NUMBER);
         }
     }
 
