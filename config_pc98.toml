@@ -9,7 +9,9 @@ font_rom = "./roms98/mixed/font_ux.rom"
 sound_rom = "./roms98/mixed/sound_ux.rom"
 # DIP SW1 / SW2 / SW3
 dipsw = [0x3E, 0xE3, 0x7B]
-fd0 = "./bin98/msdos33/dos33-1.fdi"
+# fd0 = "./bin98/msdos33/dos33-1.fdi"
 # fd1 = "./bin98/msdos33/dos33-2.fdi"
 # fd0 = "./bin98/games/prince_of_persia_a.fdi"
 # fd1 = "./bin98/games/prince_of_persia_b.fdi"
+ fd0 = "./bin98/games/ぷよぷよ_A.FDI"
+ fd1 = "./bin98/games/ぷよぷよ_B.FDI"

@@ -484,6 +484,18 @@ impl Machine {
                     self.data_bus.pc98_kbd_tick();
                     None
                 }
+                TimerCalleeId::Pc98OpnaTimerA => {
+                    self.data_bus.pc98_opna_timer_a_tick();
+                    None
+                }
+                TimerCalleeId::Pc98OpnaTimerB => {
+                    self.data_bus.pc98_opna_timer_b_tick();
+                    None
+                }
+                TimerCalleeId::Pc98Pcm86Irq => {
+                    self.data_bus.pc98_pcm86_irq_tick();
+                    None
+                }
             };
             if let Some(req) = req {
                 if req.enabled {

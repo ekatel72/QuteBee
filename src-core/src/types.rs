@@ -6,6 +6,7 @@ pub const PC98_VSYNC_TICK_HZ: f64 = PC98_VSYNC_HZ * 10.0; // 564.0Hz
 pub const PC98_BIOS_ROM_SIZE: usize = 0x18000; // 96KB (0xE8000-0xFFFFF)
 pub const PC98_ITF_ROM_SIZE: usize = 0x08000; // 32KB (0xF8000-0xFFFFF overlay)
 pub const PC98_FONT_ROM_SIZE: usize = 0x46800; // 288,768 bytes
+pub const PC98_SOUND_ROM_SIZE: usize = 0x04000; // 16KB (0xCC000-0xCFFFF)
 pub const PC98_FDC_INT_DELAY_CYCLES: u64 = 512;
 pub const PC98_KBD_XFER_HZ: f64 = 1920.0; // 19,200 bps / 10 bits = 1,920 bytes/sec
 pub const SAMPLE_RATE: f64 = 48000.0;
@@ -45,6 +46,9 @@ pub enum TimerCalleeId {
     Pc98Vsync,
     Pc98FdcInt,
     Pc98Kbd,
+    Pc98OpnaTimerA,
+    Pc98OpnaTimerB,
+    Pc98Pcm86Irq,
 }
 
 pub struct Timer {

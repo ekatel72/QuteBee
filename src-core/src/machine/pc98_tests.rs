@@ -768,3 +768,213 @@ fn pc98_p8_egc_slave_gdc_draw_and_odd_word_access() {
     assert_eq!(m.data_bus.read16(0xB8021), 0xFFFF); // G
     assert_eq!(m.data_bus.read16(0xE0021), 0x0000); // E
 }
+
+#[test]
+fn pc98_p9_sound86_id_rom_opna_fm_ssg_and_timer_irq12() {
+    let bios = vec![0x90; PC98_BIOS_ROM_SIZE];
+    let itf = vec![0x90; PC98_ITF_ROM_SIZE];
+    let mut sound_rom = vec![0x00; crate::types::PC98_SOUND_ROM_SIZE];
+    sound_rom[0x2E00..0x2E09]
+        .copy_from_slice(&[0x01, 0x00, 0x00, 0x00, 0xD2, 0x00, 0x08, 0x00, 0xCB]);
+
+    let config = MachineConfig {
+        kind: MachineKind::Pc98,
+        speed: PC98_DEFAULT_SPEED,
+        mem_configs: Vec::new(),
+        attributes: Vec::new(),
+        pc98: Pc98Config {
+            bios_data: Some(bios),
+            itf_data: Some(itf),
+            sound_data: Some(sound_rom),
+            ..Pc98Config::default()
+        },
+        ..MachineConfig::default()
+    };
+    let mut m = Machine::new();
+    m.init(config, BiosDisk::new());
+
+    // 1. Sound BIOS ROM at 0xCC000..=0xCFFFF is readable and write-protected
+    assert_eq!(m.data_bus.read8(0xCEE00), 0x01);
+    assert_eq!(m.data_bus.read8(0xCEE04), 0xD2);
+    m.data_bus.write8(0xCEE00, 0x99);
+    assert_eq!(m.data_bus.read8(0xCEE00), 0x01);
+
+    // 2. Board ID (0xA460), OPNA ID (reg 0xFF = 0x01), and IRQ12 ID (SSG reg 0x0E = 0xFF)
+    assert_eq!(m.data_bus.read_port_u8(0xA460), 0x40);
+    assert_eq!(m.data_bus.read_port_u8(0x018C), 0xFF); // extended disabled until 0xA460 bit0=1
+    m.data_bus.write_port_u8(0xA460, 0x01);
+    assert_eq!(m.data_bus.read_port_u8(0xA460), 0x41);
+    assert_ne!(m.data_bus.read_port_u8(0x018C), 0xFF);
+
+    m.data_bus.write_port_u8(0x0188, 0xFF);
+    assert_eq!(m.data_bus.read_port_u8(0x018A), 0x01);
+    m.data_bus.write_port_u8(0x0188, 0x0E);
+    assert_eq!(m.data_bus.read_port_u8(0x018A), 0xFF);
+
+    // 3. Play FM Ch0 (Left only) + SSG ChA (Centered) and verify stereo audio output
+    let write_opna_lo = |bus: &mut super::data_bus::DataBus, reg: u8, val: u8| {
+        bus.write_port_u8(0x0188, reg);
+        bus.write_port_u8(0x018A, val);
+    };
+    write_opna_lo(&mut m.data_bus, 0x3C, 0x01); // Ch0 OP4 MUL=1
+    write_opna_lo(&mut m.data_bus, 0x4C, 0x00); // TL=0
+    write_opna_lo(&mut m.data_bus, 0x5C, 0x1F); // AR=31
+    write_opna_lo(&mut m.data_bus, 0x6C, 0x00); // D1R=0
+    write_opna_lo(&mut m.data_bus, 0x7C, 0x00); // D2R=0
+    write_opna_lo(&mut m.data_bus, 0x8C, 0x0F); // SL=0, RR=15
+    write_opna_lo(&mut m.data_bus, 0xB0, 0x07); // Alg 7
+    write_opna_lo(&mut m.data_bus, 0xB4, 0x80); // L only
+    write_opna_lo(&mut m.data_bus, 0xA4, 0x22);
+    write_opna_lo(&mut m.data_bus, 0xA0, 0x9A);
+    write_opna_lo(&mut m.data_bus, 0x28, 0x80); // Key-ON Ch0 OP4
+
+    // 4. Enable OPNA Timer A (fast period) and unmask ONLY IRQ12 (Master IR7 + Slave IR4)
+    m.data_bus.write_port_u8(0x02, 0x7F);
+    m.data_bus.write_port_u8(0x0A, 0xEF);
+    write_opna_lo(&mut m.data_bus, 0x24, 0xFC); // Timer A ~0.29 ms
+    write_opna_lo(&mut m.data_bus, 0x25, 0x00);
+    write_opna_lo(&mut m.data_bus, 0x27, 0x05); // Load + Enable Timer A
+
+    let mut events = VecDeque::new();
+    m.execute_frame(&mut events);
+    let samples = m.drain_audio_samples();
+    assert!(!samples.is_empty());
+
+    let mut peak_l = 0.0f32;
+    let mut peak_r = 0.0f32;
+    for chunk in samples.chunks_exact(2) {
+        peak_l = peak_l.max(chunk[0].abs());
+        peak_r = peak_r.max(chunk[1].abs());
+    }
+    assert!(
+        peak_l > 0.05,
+        "Expected audible FM left channel, got {peak_l}"
+    );
+    assert!(
+        peak_r < 0.001,
+        "Expected silent FM right channel when panned L, got {peak_r}"
+    );
+
+    // Timer A should have overflowed and raised IRQ12 -> INT 14h
+    assert_eq!(m.data_bus.read_port_u8(0x0188) & 0x01, 0x01);
+    assert_eq!(m.data_bus.pic8259_nextintr(), Some(0x14));
+}
+
+#[test]
+fn pc98_p9_pcm86_fifo_stereo_playback_and_irq12() {
+    let bios = vec![0x90; PC98_BIOS_ROM_SIZE];
+    let itf = vec![0x90; PC98_ITF_ROM_SIZE];
+    let mut m = make_pc98_machine(bios, itf);
+
+    // Unmask only IRQ12 (Master IR7 + Slave IR4)
+    m.data_bus.write_port_u8(0x02, 0x7F);
+    m.data_bus.write_port_u8(0x0A, 0xEF);
+
+    // Configure 86PCM: 0dB vol, 22.05kHz (rate idx 2), 16-bit stereo, IRQ threshold 128 bytes
+    m.data_bus.write_port_u8(0xA466, 0xA0);
+    m.data_bus.write_port_u8(0xA468, 0x0A); // FIFO reset + rate 2
+    m.data_bus.write_port_u8(0xA468, 0x02); // release reset
+    m.data_bus.write_port_u8(0xA46A, 0x30); // 16-bit stereo
+    m.data_bus.write_port_u8(0xA468, 0x22); // bit5=1 -> next 0xA46A sets FIFO threshold
+    m.data_bus.write_port_u8(0xA46A, 0x00); // threshold = 128 bytes
+
+    assert_eq!(m.data_bus.read_port_u8(0xA466) & 0x40, 0x40); // empty before writes
+
+    // Push 256 stereo 16-bit BE frames (1024 bytes): L = +20000 (0x4E20), R = -20000 (0xB1E0)
+    for _ in 0..256 {
+        m.data_bus.write_port_u8(0xA46C, 0x4E);
+        m.data_bus.write_port_u8(0xA46C, 0x20);
+        m.data_bus.write_port_u8(0xA46C, 0xB1);
+        m.data_bus.write_port_u8(0xA46C, 0xE0);
+    }
+    assert_eq!(m.data_bus.read_port_u8(0xA466) & 0xC0, 0x00);
+
+    // Start playback with FIFO IRQ enabled (0x80 | 0x20 | 0x02 = 0xA2)
+    m.data_bus.write_port_u8(0xA468, 0xA2);
+
+    let mut events = VecDeque::new();
+    m.execute_frame(&mut events);
+    let samples = m.drain_audio_samples();
+
+    let mut max_l = 0.0f32;
+    let mut min_r = 0.0f32;
+    for chunk in samples.chunks_exact(2) {
+        max_l = max_l.max(chunk[0]);
+        min_r = min_r.min(chunk[1]);
+    }
+    assert!(
+        max_l > 0.25,
+        "Expected positive L 86PCM output, got {max_l}"
+    );
+    assert!(
+        min_r < -0.25,
+        "Expected negative R 86PCM output, got {min_r}"
+    );
+
+    // Within 1 frame (16.7ms @ 22.05kHz = 368 frames consumed > 256), FIFO dropped below threshold -> IRQ12
+    assert_eq!(m.data_bus.read_port_u8(0xA468) & 0x10, 0x10);
+    assert_eq!(m.data_bus.pic8259_nextintr(), Some(0x14));
+
+    // Clear FIFO IRQ via falling edge of bit 4
+    m.data_bus.write_port_u8(0xA468, 0xB2);
+    m.data_bus.write_port_u8(0xA468, 0xA2);
+    assert_eq!(m.data_bus.read_port_u8(0xA468) & 0x10, 0x00);
+}
+
+#[test]
+fn pc98_p9_real_sound_ux_rom_and_rhythm_wavs_load_and_play() {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../roms98/mixed");
+    let bios_path = base.join("bios_ux.rom");
+    let itf_path = base.join("itf_ux.rom");
+    let sound_path = base.join("sound_ux.rom");
+    let bd_path = base.join("2608_bd.wav");
+    if !bios_path.exists() || !itf_path.exists() || !sound_path.exists() || !bd_path.exists() {
+        return;
+    }
+
+    let config = MachineConfig {
+        kind: MachineKind::Pc98,
+        speed: PC98_DEFAULT_SPEED,
+        mem_configs: Vec::new(),
+        attributes: Vec::new(),
+        pc98: Pc98Config {
+            bios_data: Some(std::fs::read(&bios_path).expect("read bios_ux.rom")),
+            itf_data: Some(std::fs::read(&itf_path).expect("read itf_ux.rom")),
+            sound_data: Some(std::fs::read(&sound_path).expect("read sound_ux.rom")),
+            rhythm_wavs: [
+                Some(std::fs::read(&bd_path).expect("read 2608_bd.wav")),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ],
+            ..Pc98Config::default()
+        },
+        ..MachineConfig::default()
+    };
+    let mut m = Machine::new();
+    m.init(config, BiosDisk::new());
+
+    // Verify real sound_ux.rom NEC Sound BIOS signature at 0xCC000 + 0x2E00
+    assert_eq!(m.data_bus.read8(0xCEE00), 0x01);
+    assert_eq!(m.data_bus.read8(0xCEE04), 0xD2);
+
+    // Enable OPNA extended mode and trigger BD rhythm sample
+    m.data_bus.write_port_u8(0xA460, 0x01);
+    m.data_bus.write_port_u8(0x0188, 0x11);
+    m.data_bus.write_port_u8(0x018A, 0x3F); // total level max
+    m.data_bus.write_port_u8(0x0188, 0x18);
+    m.data_bus.write_port_u8(0x018A, 0xDF); // BD L+R max
+    m.data_bus.write_port_u8(0x0188, 0x10);
+    m.data_bus.write_port_u8(0x018A, 0x01); // Key-ON BD
+
+    let mut events = VecDeque::new();
+    m.execute_frame(&mut events);
+    let samples = m.drain_audio_samples();
+    let peak = samples.iter().fold(0.0f32, |acc, &v| acc.max(v.abs()));
+    assert!(
+        peak > 0.05,
+        "Expected audible real 2608_bd.wav rhythm output, got peak={peak}"
+    );
+}

@@ -50,6 +50,7 @@ use super::{
     modules::{
         audio::{
             nukedopl::Opl3,
+            pc98_sound86::{Pc98Sound86, Sound86Action, TimerUpdate},
             pcspeaker::{PcSpeaker, PC_SPEAKER_USE_DIRECT, PC_SPEAKER_USE_TIMER2},
             sb16::SbDevice,
         },
@@ -95,6 +96,11 @@ pub struct DataBus {
     pc98_fdc_timer_id: Option<u32>,
     pc98_kbd: Pc98Keyboard,
     pc98_kbd_timer_id: Option<u32>,
+    pc98_sound86: Pc98Sound86,
+    pc98_sound86_enabled: bool,
+    pc98_opna_timer_a_id: Option<u32>,
+    pc98_opna_timer_b_id: Option<u32>,
+    pc98_pcm86_timer_id: Option<u32>,
     scancode: u8,
     port_60_has_new_data: bool,
     pending_key_was_read: bool,
@@ -133,6 +139,11 @@ impl DataBus {
             pc98_fdc_timer_id: None,
             pc98_kbd: Pc98Keyboard::new(),
             pc98_kbd_timer_id: None,
+            pc98_sound86: Pc98Sound86::new(),
+            pc98_sound86_enabled: false,
+            pc98_opna_timer_a_id: None,
+            pc98_opna_timer_b_id: None,
+            pc98_pcm86_timer_id: None,
             scancode: 0,
             port_60_has_new_data: false,
             pending_key_was_read: true,
@@ -369,7 +380,15 @@ impl DataBus {
     pub fn drain_audio_samples(&mut self) -> Vec<f32> {
         if self.is_pc98() {
             self.pcspeaker.flush_samples();
-            return self.pcspeaker.drain_samples();
+            let beep_samples = self.pcspeaker.drain_samples();
+            if self.pc98_sound86_enabled {
+                let cpu_cycles = self.timing.cycles();
+                let cpu_freq = self.timing.freq();
+                return self
+                    .pc98_sound86
+                    .drain_mixed_samples(cpu_cycles, cpu_freq, beep_samples);
+            }
+            return beep_samples;
         }
         self.pcspeaker.flush_samples();
         let pc_samples = self.pcspeaker.drain_samples();
@@ -417,6 +436,9 @@ impl DataBus {
         self.timing.reset_cycles(cpu_cycles);
         self.pit8253.reset_cpu_cycles(cpu_cycles);
         self.pcspeaker.reset_cpu_cycles(cpu_cycles);
+        if self.is_pc98() && self.pc98_sound86_enabled {
+            self.pc98_sound86.on_reset_cycles(cpu_cycles);
+        }
         self.last_pit_cpu_cycles = cpu_cycles;
     }
 
@@ -655,6 +677,13 @@ impl DataBus {
                 }
                 PortsCalleeId::Pc98FdcRead => {
                     return self.pc98_fdc.read_port(portnum, self.pc98_sys.dipsw.sw[0]);
+                }
+                PortsCalleeId::Pc98Sound86Read => {
+                    return self.pc98_sound86.read_port(
+                        portnum,
+                        self.timing.cycles(),
+                        self.timing.freq(),
+                    );
                 }
                 _ => {}
             };
@@ -924,6 +953,15 @@ impl DataBus {
                     self.pc98_fdc.write_port(portnum, value);
                     self.pump_pc98_fdc_dma();
                 }
+                PortsCalleeId::Pc98Sound86Write => {
+                    let action = self.pc98_sound86.write_port(
+                        portnum,
+                        value,
+                        self.timing.cycles(),
+                        self.timing.freq(),
+                    );
+                    self.apply_pc98_sound86_action(action);
+                }
                 _ => {}
             };
         }
@@ -981,9 +1019,61 @@ impl DataBus {
         }
     }
 
+    pub fn pc98_opna_timer_a_tick(&mut self) {
+        let action = self
+            .pc98_sound86
+            .on_timer_a(self.timing.cycles(), self.timing.freq());
+        self.apply_pc98_sound86_action(action);
+    }
+
+    pub fn pc98_opna_timer_b_tick(&mut self) {
+        let action = self
+            .pc98_sound86
+            .on_timer_b(self.timing.cycles(), self.timing.freq());
+        self.apply_pc98_sound86_action(action);
+    }
+
+    pub fn pc98_pcm86_irq_tick(&mut self) {
+        let action = self
+            .pc98_sound86
+            .on_pcm86_irq_timer(self.timing.cycles(), self.timing.freq());
+        self.apply_pc98_sound86_action(action);
+    }
+
     pub fn pc98_key_event(&mut self, scan_code: u8, pressed: bool) {
         let action = self.pc98_kbd.key_event(scan_code, pressed);
         self.apply_pc98_kbd_action(action);
+    }
+
+    fn apply_pc98_sound86_timer(&mut self, timer_id: Option<u32>, upd: TimerUpdate) {
+        let Some(id) = timer_id else {
+            return;
+        };
+        match upd {
+            TimerUpdate::None => {}
+            TimerUpdate::Start(cycles) => {
+                self.timing.update_interval(id, cycles.max(1));
+                self.timing.enable_timer(id);
+            }
+            TimerUpdate::SetInterval(cycles) => {
+                self.timing.update_interval(id, cycles.max(1));
+            }
+            TimerUpdate::Stop => {
+                self.timing.disable_timer(id);
+            }
+        }
+    }
+
+    fn apply_pc98_sound86_action(&mut self, action: Sound86Action) {
+        self.apply_pc98_sound86_timer(self.pc98_opna_timer_a_id, action.timer_a);
+        self.apply_pc98_sound86_timer(self.pc98_opna_timer_b_id, action.timer_b);
+        self.apply_pc98_sound86_timer(self.pc98_pcm86_timer_id, action.pcm86_timer);
+        if let Some(irq) = action.clear_irq {
+            self.pic_pc98.clear_irq(irq);
+        }
+        if let Some(irq) = action.raise_irq {
+            self.pic_pc98.doirq(irq);
+        }
     }
 
     fn sync_pc98_fdc_dreq_and_irq(&mut self) {
@@ -1090,7 +1180,7 @@ impl DataBus {
             .set_volume(Self::pc98_beep_volume(self.pc98_sys.dipsw.beep_vol));
         self.pcspeaker.select_gate(PC_SPEAKER_USE_TIMER2);
         self.pcspeaker.set_gate_state(PC_SPEAKER_GATE_TIMER2, 1);
-        self.pcspeaker.record_direct_event(0, 0, false);
+        self.pcspeaker.reset_muted();
         if let Some(ref img) = config.pc98.fd0_data {
             self.pc98_fdc
                 .insert_disk(0, img.data.clone(), img.path.clone())
@@ -1230,6 +1320,60 @@ impl DataBus {
             Some(PortsCalleeId::Pc98FdcRead),
             Some(PortsCalleeId::Pc98FdcWrite),
         );
+        // --- PC-9801-86 Sound Board (P9: YM2608 OPNA + 86PCM + Sound ROM) ---
+        self.pc98_sound86_enabled = config.pc98.enable_sound86;
+        if self.pc98_sound86_enabled {
+            if let Some(sound_rom) = config.pc98.sound_data.as_deref() {
+                self.mem_map.set_pc98_sound_rom(sound_rom);
+            } else {
+                self.mem_map.set_pc98_default_sound_rom();
+            }
+            self.pc98_sound86.reset(
+                config.pc98.sound86_adpcm,
+                config.pc98.sound86_irq,
+                &config.pc98.rhythm_wavs,
+                self.timing.freq(),
+            );
+            let opna_ta_id = self.timing.add_timer(Timer {
+                interval: 1000,
+                previous: 0,
+                callee_id: TimerCalleeId::Pc98OpnaTimerA,
+                enabled: false,
+                hz: 0,
+            });
+            let opna_tb_id = self.timing.add_timer(Timer {
+                interval: 1000,
+                previous: 0,
+                callee_id: TimerCalleeId::Pc98OpnaTimerB,
+                enabled: false,
+                hz: 0,
+            });
+            let pcm86_id = self.timing.add_timer(Timer {
+                interval: 1000,
+                previous: 0,
+                callee_id: TimerCalleeId::Pc98Pcm86Irq,
+                enabled: false,
+                hz: 0,
+            });
+            self.pc98_opna_timer_a_id = Some(opna_ta_id);
+            self.pc98_opna_timer_b_id = Some(opna_tb_id);
+            self.pc98_pcm86_timer_id = Some(pcm86_id);
+
+            self.ports.register_ports(
+                Pc98Sound86::OPNA_PORTS,
+                Some(PortsCalleeId::Pc98Sound86Read),
+                Some(PortsCalleeId::Pc98Sound86Write),
+            );
+            self.ports.register_ports(
+                Pc98Sound86::PCM86_PORTS,
+                Some(PortsCalleeId::Pc98Sound86Read),
+                Some(PortsCalleeId::Pc98Sound86Write),
+            );
+        } else {
+            self.pc98_opna_timer_a_id = None;
+            self.pc98_opna_timer_b_id = None;
+            self.pc98_pcm86_timer_id = None;
+        }
     }
 
     fn init_generic_xt(&mut self, config: &MachineConfig) {

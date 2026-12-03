@@ -36,12 +36,19 @@ pub struct Pc98Config {
     pub fd0: Option<String>,
     pub fd1: Option<String>,
     pub dipsw: [u8; 3],
+    pub enable_sound86: bool,
+    pub sound86_irq: u8,
+    pub sound86_adpcm: bool,
     #[serde(skip)]
     pub bios_data: Option<Vec<u8>>,
     #[serde(skip)]
     pub itf_data: Option<Vec<u8>>,
     #[serde(skip)]
     pub font_data: Option<Vec<u8>>,
+    #[serde(skip)]
+    pub sound_data: Option<Vec<u8>>,
+    #[serde(skip)]
+    pub rhythm_wavs: [Option<Vec<u8>>; 6],
     #[serde(skip)]
     pub fd0_data: Option<Pc98FddImage>,
     #[serde(skip)]
@@ -58,9 +65,14 @@ impl Default for Pc98Config {
             fd0: None,
             fd1: None,
             dipsw: PC98_DEFAULT_DIPSW,
+            enable_sound86: true,
+            sound86_irq: 12,
+            sound86_adpcm: false,
             bios_data: None,
             itf_data: None,
             font_data: None,
+            sound_data: None,
+            rhythm_wavs: [None, None, None, None, None, None],
             fd0_data: None,
             fd1_data: None,
         }

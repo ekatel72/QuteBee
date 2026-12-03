@@ -3,7 +3,7 @@
 // Ported to Rust and modified from XTulator (`XTulator/memory.c`).
 // Original work: Copyright (C) 2020 Mike Chambers (GPL-2.0-or-later).
 
-use crate::types::{PC98_BIOS_ROM_SIZE, PC98_ITF_ROM_SIZE};
+use crate::types::{PC98_BIOS_ROM_SIZE, PC98_ITF_ROM_SIZE, PC98_SOUND_ROM_SIZE};
 use std::cmp::min;
 
 pub const MEMORY_RANGE: usize = 0x100000;
@@ -15,6 +15,7 @@ const PC98_MSW_START: usize = 0xA3FE0;
 const PC98_TVRAM_END: usize = 0xA4000;
 const PC98_CGWIN_START: u32 = 0xA4000;
 const PC98_CGWIN_SIZE: u32 = 0x01000;
+const PC98_SOUND_ROM_START: usize = 0xCC000;
 const PC98_GRAM_E_START: usize = 0xE0000;
 const PC98_GRAM_E_SIZE: usize = 0x08000;
 const PC98_BIOS_START: usize = 0xE8000;
@@ -43,6 +44,7 @@ pub struct MemoryMap {
     msw_accessable: bool,
     bios_rom: Vec<u8>,
     itf_rom: Vec<u8>,
+    sound_rom: Option<Vec<u8>>,
 }
 
 impl Default for MemoryMap {
@@ -71,6 +73,7 @@ impl MemoryMap {
             msw_accessable: false,
             bios_rom: Vec::new(),
             itf_rom: Vec::new(),
+            sound_rom: None,
         }
     }
 
@@ -108,6 +111,7 @@ impl MemoryMap {
         self.itf_bank = true;
         self.analog_16color = false;
         self.msw_accessable = false;
+        self.sound_rom = None;
     }
 
     pub fn set_itf_bank(&mut self, enable: bool) {
@@ -152,6 +156,12 @@ impl MemoryMap {
             if addr >= PC98_BIOS_START {
                 return Err(MemoryError::InvalidAddress);
             }
+            if self.sound_rom.is_some()
+                && (PC98_SOUND_ROM_START..PC98_SOUND_ROM_START + PC98_SOUND_ROM_SIZE)
+                    .contains(&addr)
+            {
+                return Err(MemoryError::InvalidAddress);
+            }
             if (PC98_GRAM_E_START..PC98_GRAM_E_START + PC98_GRAM_E_SIZE).contains(&addr) {
                 if self.analog_16color {
                     return Ok(true);
@@ -191,6 +201,11 @@ impl MemoryMap {
             }
             if addr >= PC98_BIOS_START {
                 return Ok((self.bios_rom[addr - PC98_BIOS_START], false));
+            }
+            if (PC98_SOUND_ROM_START..PC98_SOUND_ROM_START + PC98_SOUND_ROM_SIZE).contains(&addr) {
+                if let Some(ref rom) = self.sound_rom {
+                    return Ok((rom[addr - PC98_SOUND_ROM_START], false));
+                }
             }
             if (PC98_GRAM_E_START..PC98_GRAM_E_START + PC98_GRAM_E_SIZE).contains(&addr) {
                 if self.analog_16color {
@@ -236,6 +251,23 @@ impl MemoryMap {
         for item in self.memory_types.iter_mut().take(end).skip(start) {
             *item = MemoryType::Vram;
         }
+    }
+
+    pub fn set_pc98_sound_rom(&mut self, sound_rom: &[u8]) {
+        assert_eq!(
+            sound_rom.len(),
+            PC98_SOUND_ROM_SIZE,
+            "sound.rom must be 16KB (0x4000 bytes)"
+        );
+        self.sound_rom = Some(sound_rom.to_vec());
+    }
+
+    /// Installs NP2's minimal Sound BIOS stub at 0xCC000 + 0x2E00 when no `sound.rom` is provided.
+    pub fn set_pc98_default_sound_rom(&mut self) {
+        const DEF_SOUND_ROM: [u8; 9] = [0x01, 0x00, 0x00, 0x00, 0xD2, 0x00, 0x08, 0x00, 0xCB];
+        let mut rom = vec![0u8; PC98_SOUND_ROM_SIZE];
+        rom[0x2E00..0x2E00 + DEF_SOUND_ROM.len()].copy_from_slice(&DEF_SOUND_ROM);
+        self.sound_rom = Some(rom);
     }
 
     #[cfg(debug_assertions)]

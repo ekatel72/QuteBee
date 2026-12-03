@@ -1,10 +1,13 @@
 use anyhow::{bail, Context, Result};
 use directories::ProjectDirs;
+use qutebee_core::machine::modules::audio::pc98_opna::RhythmGen;
 use qutebee_core::machine::modules::disk::BiosDisk;
 use qutebee_core::machine::{
     BootDrive, MachineConfig, MachineKind, Pc98FddImage, SoundBlasterConfig,
 };
-use qutebee_core::types::{PC98_BIOS_ROM_SIZE, PC98_FONT_ROM_SIZE, PC98_ITF_ROM_SIZE};
+use qutebee_core::types::{
+    PC98_BIOS_ROM_SIZE, PC98_FONT_ROM_SIZE, PC98_ITF_ROM_SIZE, PC98_SOUND_ROM_SIZE,
+};
 use serde::Deserialize;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -217,9 +220,55 @@ impl ConfigLoader {
             log::warn!("machine.pc98.font_rom is not set; text glyphs will be blank");
             None
         };
+        let sound_data = if machine.pc98.sound_rom.is_some() {
+            Some(load_exact(
+                "sound_rom",
+                machine.pc98.sound_rom.as_ref(),
+                PC98_SOUND_ROM_SIZE,
+            )?)
+        } else {
+            None
+        };
+
+        // Auto-discover OPNA rhythm WAV files (`2608_*.wav`) next to sound_rom (or bios_rom)
+        let rhythm_search_dir = machine
+            .pc98
+            .sound_rom
+            .as_ref()
+            .or(machine.pc98.bios_rom.as_ref())
+            .map(|rel| base_dir.join(rel))
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+
+        let mut rhythm_wavs: [Option<Vec<u8>>; 6] = [None, None, None, None, None, None];
+        if let Some(dir) = rhythm_search_dir {
+            let mut loaded = 0usize;
+            for (slot, fname) in RhythmGen::WAV_FILENAMES.iter().enumerate() {
+                let wav_path = dir.join(fname);
+                if wav_path.is_file() {
+                    match fs::read(&wav_path) {
+                        Ok(bytes) => {
+                            rhythm_wavs[slot] = Some(bytes);
+                            loaded += 1;
+                        }
+                        Err(err) => {
+                            log::warn!("Failed to read rhythm WAV {}: {err}", wav_path.display());
+                        }
+                    }
+                }
+            }
+            if loaded > 0 {
+                log::info!(
+                    "Loaded {loaded}/6 OPNA rhythm WAV samples from {}",
+                    dir.display()
+                );
+            }
+        }
+
         machine.pc98.bios_data = Some(bios_data);
         machine.pc98.itf_data = Some(itf_data);
         machine.pc98.font_data = font_data;
+        machine.pc98.sound_data = sound_data;
+        machine.pc98.rhythm_wavs = rhythm_wavs;
         Ok(())
     }
 

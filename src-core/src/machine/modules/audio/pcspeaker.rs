@@ -154,6 +154,13 @@ impl PcSpeaker {
         self.volume = volume.clamp(0.0, 1.0);
     }
 
+    pub fn reset_muted(&mut self) {
+        self.speaker_enabled = false;
+        self.gate[PC_SPEAKER_GATE_DIRECT as usize] = 0;
+        self.prev_gate_direct = 0;
+        self.prev_amplitude = NEGATIVE_AMPLITUDE * self.volume;
+    }
+
     fn output_amplitude(&self, output_state: bool) -> f32 {
         if !self.speaker_enabled {
             return NEGATIVE_AMPLITUDE * self.volume;
