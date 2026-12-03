@@ -30,7 +30,6 @@ pub enum MemoryError {
 enum MemoryType {
     #[default]
     Invalid,
-    Rom,
     Ram,
     Vram,
 }
@@ -38,7 +37,6 @@ enum MemoryType {
 pub struct MemoryMap {
     memory: Box<[u8; MEMORY_RANGE]>,
     memory_types: Box<[MemoryType; MEMORY_RANGE]>,
-    pc98_mode: bool,
     itf_bank: bool,
     analog_16color: bool,
     msw_accessable: bool,
@@ -67,7 +65,6 @@ impl MemoryMap {
         MemoryMap {
             memory,
             memory_types,
-            pc98_mode: false,
             itf_bank: true,
             analog_16color: false,
             msw_accessable: false,
@@ -77,7 +74,7 @@ impl MemoryMap {
         }
     }
 
-    pub fn init_pc98(&mut self, bios_rom: &[u8], itf_rom: &[u8]) {
+    pub fn init(&mut self, bios_rom: &[u8], itf_rom: &[u8]) {
         assert_eq!(
             bios_rom.len(),
             PC98_BIOS_ROM_SIZE,
@@ -107,7 +104,6 @@ impl MemoryMap {
 
         self.bios_rom = bios_rom.to_vec();
         self.itf_rom = itf_rom.to_vec();
-        self.pc98_mode = true;
         self.itf_bank = true;
         self.analog_16color = false;
         self.msw_accessable = false;
@@ -140,10 +136,7 @@ impl MemoryMap {
     }
 
     #[inline]
-    pub fn is_pc98_gram_mapped(&self, addr32: u32) -> bool {
-        if !self.pc98_mode {
-            return false;
-        }
+    pub fn is_gram_mapped(&self, addr32: u32) -> bool {
         let addr = (addr32 & MEMORY_MASK) as usize;
         (0xA8000..0xC0000).contains(&addr)
             || (self.analog_16color
@@ -152,100 +145,89 @@ impl MemoryMap {
 
     pub fn write(&mut self, addr32: u32, value: u8) -> Result<bool, MemoryError> {
         let addr = (addr32 & MEMORY_MASK) as usize;
-        if self.pc98_mode {
-            if addr >= PC98_BIOS_START {
-                return Err(MemoryError::InvalidAddress);
+        if addr >= PC98_BIOS_START {
+            return Err(MemoryError::InvalidAddress);
+        }
+        if self.sound_rom.is_some()
+            && (PC98_SOUND_ROM_START..PC98_SOUND_ROM_START + PC98_SOUND_ROM_SIZE).contains(&addr)
+        {
+            return Err(MemoryError::InvalidAddress);
+        }
+        if (PC98_GRAM_E_START..PC98_GRAM_E_START + PC98_GRAM_E_SIZE).contains(&addr) {
+            if self.analog_16color {
+                return Ok(true);
             }
-            if self.sound_rom.is_some()
-                && (PC98_SOUND_ROM_START..PC98_SOUND_ROM_START + PC98_SOUND_ROM_SIZE)
-                    .contains(&addr)
-            {
-                return Err(MemoryError::InvalidAddress);
+            return Err(MemoryError::InvalidAddress);
+        }
+        if (PC98_TVRAM_ATTR_START..PC98_TVRAM_END).contains(&addr) {
+            if (addr & 1) != 0 {
+                return Ok(false);
             }
-            if (PC98_GRAM_E_START..PC98_GRAM_E_START + PC98_GRAM_E_SIZE).contains(&addr) {
-                if self.analog_16color {
-                    return Ok(true);
-                }
-                return Err(MemoryError::InvalidAddress);
-            }
-            if (PC98_TVRAM_ATTR_START..PC98_TVRAM_END).contains(&addr) {
-                if (addr & 1) != 0 {
-                    return Ok(false);
-                }
-                if addr >= PC98_MSW_START && (addr & 2) != 0 && !self.msw_accessable {
-                    return Ok(false);
-                }
+            if addr >= PC98_MSW_START && (addr & 2) != 0 && !self.msw_accessable {
+                return Ok(false);
             }
         }
-        let mem_type = self.memory_types[addr];
-        match mem_type {
+        match self.memory_types[addr] {
             MemoryType::Ram => {
                 self.memory[addr] = value;
                 Ok(false)
             }
             MemoryType::Vram => Ok(true),
-            MemoryType::Rom | MemoryType::Invalid => Err(MemoryError::InvalidAddress),
+            MemoryType::Invalid => Err(MemoryError::InvalidAddress),
         }
     }
 
     pub fn read(&self, addr32: u32) -> Result<(u8, bool), MemoryError> {
         let addr = (addr32 & MEMORY_MASK) as usize;
-        if self.pc98_mode {
-            if addr >= PC98_ITF_START {
-                let val = if self.itf_bank {
-                    self.itf_rom[addr - PC98_ITF_START]
-                } else {
-                    self.bios_rom[addr - PC98_BIOS_START]
-                };
-                return Ok((val, false));
-            }
-            if addr >= PC98_BIOS_START {
-                return Ok((self.bios_rom[addr - PC98_BIOS_START], false));
-            }
-            if (PC98_SOUND_ROM_START..PC98_SOUND_ROM_START + PC98_SOUND_ROM_SIZE).contains(&addr) {
-                if let Some(ref rom) = self.sound_rom {
-                    return Ok((rom[addr - PC98_SOUND_ROM_START], false));
-                }
-            }
-            if (PC98_GRAM_E_START..PC98_GRAM_E_START + PC98_GRAM_E_SIZE).contains(&addr) {
-                if self.analog_16color {
-                    return Ok((0, true));
-                }
-                return Err(MemoryError::InvalidAddress);
+        if addr >= PC98_ITF_START {
+            let val = if self.itf_bank {
+                self.itf_rom
+                    .get(addr - PC98_ITF_START)
+                    .copied()
+                    .unwrap_or(0xFF)
+            } else {
+                self.bios_rom
+                    .get(addr - PC98_BIOS_START)
+                    .copied()
+                    .unwrap_or(0xFF)
+            };
+            return Ok((val, false));
+        }
+        if addr >= PC98_BIOS_START {
+            return Ok((
+                self.bios_rom
+                    .get(addr - PC98_BIOS_START)
+                    .copied()
+                    .unwrap_or(0xFF),
+                false,
+            ));
+        }
+        if (PC98_SOUND_ROM_START..PC98_SOUND_ROM_START + PC98_SOUND_ROM_SIZE).contains(&addr) {
+            if let Some(ref rom) = self.sound_rom {
+                return Ok((rom[addr - PC98_SOUND_ROM_START], false));
             }
         }
-        let mem_type = self.memory_types[addr];
-        match mem_type {
-            MemoryType::Rom | MemoryType::Ram => {
-                let val = self.memory[addr];
-                Ok((val, false))
+        if (PC98_GRAM_E_START..PC98_GRAM_E_START + PC98_GRAM_E_SIZE).contains(&addr) {
+            if self.analog_16color {
+                return Ok((0, true));
             }
+            return Err(MemoryError::InvalidAddress);
+        }
+        match self.memory_types[addr] {
+            MemoryType::Ram => Ok((self.memory[addr], false)),
             MemoryType::Vram => Ok((0, true)),
             MemoryType::Invalid => Err(MemoryError::InvalidAddress),
         }
     }
 
-    pub fn register_ram(&mut self, start: u32, size: u32) {
+    fn register_ram(&mut self, start: u32, size: u32) {
         let start = start as usize;
         let end = min(start + size as usize, MEMORY_RANGE);
         self.memory[start..end].fill(0);
         self.memory_types[start..end].fill(MemoryType::Ram);
     }
 
-    pub fn register_memory(&mut self, memory: &[u8], start: u32, is_rom: bool) {
-        let start = start as usize;
-        let end = min(start + memory.len(), MEMORY_RANGE);
-        let len = end - start;
-        self.memory[start..end].copy_from_slice(&memory[..len]);
-        let mem_type = if is_rom {
-            MemoryType::Rom
-        } else {
-            MemoryType::Ram
-        };
-        self.memory_types[start..end].fill(mem_type);
-    }
-
-    pub fn register_vram_range(&mut self, start: u32, len: u32) {
+    fn register_vram_range(&mut self, start: u32, len: u32) {
         let start = start as usize;
         let end = min(start + len as usize, MEMORY_RANGE);
         for item in self.memory_types.iter_mut().take(end).skip(start) {

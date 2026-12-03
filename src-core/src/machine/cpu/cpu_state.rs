@@ -384,11 +384,6 @@ impl Cpu {
     }
 
     #[inline]
-    pub(super) fn reg16(&self, reg: usize) -> u16 {
-        self.regs[reg]
-    }
-
-    #[inline]
     pub(super) fn reg8(&self, reg: usize) -> u8 {
         let word = self.regs[reg >> 1];
         if (reg & 1) == 0 {
@@ -410,25 +405,6 @@ impl Cpu {
 
     pub(super) fn segbase(x: u16) -> u32 {
         (x as u32) << 4
-    }
-
-    #[inline]
-    pub(crate) fn register_8(&self, reg: usize) -> u8 {
-        self.reg8(reg)
-    }
-
-    #[inline]
-    pub(crate) fn set_register_8(&mut self, reg: usize, value: u8) {
-        self.set_reg8(reg, value);
-    }
-
-    #[inline]
-    pub(crate) fn register_16(&self, reg: usize) -> u16 {
-        self.reg16(reg)
-    }
-
-    pub(crate) fn cf(&self) -> u8 {
-        self.cf
     }
 
     pub fn ip(&self) -> u16 {
@@ -457,10 +433,6 @@ impl Cpu {
 
     pub(crate) fn set_seg_regs(&mut self, reg: usize, value: u16) {
         self.seg_regs[reg] = value;
-    }
-
-    pub(crate) fn set_cf(&mut self, value: u8) {
-        self.cf = value;
     }
 
     pub fn set_hlt_state(&mut self, value: bool) {

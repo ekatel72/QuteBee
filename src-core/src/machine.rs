@@ -8,14 +8,8 @@ pub mod modules;
 #[cfg(test)]
 mod pc98_tests;
 mod ports;
-mod rtc;
 mod timing;
 
-pub use machine_definition::{
-    Machine, MachineAttribute, MachineConfig, MachineKind, MemoryConfig, MemoryType, Pc98Config,
-    Pc98FddImage, SoundBlasterConfig,
-};
-pub use modules::disk::bios_disk::BootDrive;
-pub use ports::{PortsCalleeId, PortsPair};
-pub use rtc::*;
+pub use machine_definition::{Machine, MachineConfig, Pc98Config, Pc98FddImage};
+pub use ports::PortsCalleeId;
 pub use timing::Timing;

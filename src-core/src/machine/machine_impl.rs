@@ -5,7 +5,7 @@
 
 use super::{
     cpu::{REG_CS, REG_DS},
-    BootDrive, Machine,
+    Machine,
 };
 use crate::{
     machine::cpu::BYTE_REG_TABLE,
@@ -22,8 +22,6 @@ use crate::types::LOGGING_ENABLED;
 #[allow(unused)]
 use std::sync::atomic::Ordering;
 
-const MIN_KEY_SPACING_MS: f64 = 2.0;
-
 impl Machine {
     pub fn insert_disk(
         &mut self,
@@ -31,14 +29,7 @@ impl Machine {
         data: Vec<u8>,
         path: Option<PathBuf>,
     ) -> Result<()> {
-        if self.data_bus.is_pc98() {
-            return self.data_bus.pc98_fdc_insert(drive_num, data, path);
-        }
-        let res = self.data_bus.bios_disk_insert(drive_num, data, path)?;
-        if let Some((addr, cnt)) = res {
-            self.data_bus.write8(addr, cnt);
-        }
-        Ok(())
+        self.data_bus.pc98_fdc_insert(drive_num, data, path)
     }
 
     pub fn execute_frame(&mut self, input_events: &mut VecDeque<EmuInputEvent>) {
@@ -52,23 +43,8 @@ impl Machine {
         self.data_bus.pcspeaker_tick();
     }
 
-    pub fn do_irq_i8259(&mut self, val: u8) {
-        self.data_bus.pic8259_doirq(val);
-    }
-
-    pub fn set_baudrate(&mut self, rate: u32) {
-        self.data_bus.set_baudrate(rate);
-    }
-
-    pub fn set_boot_drive(&mut self, drive: BootDrive) {
-        self.data_bus.set_bios_disk_boot_drive(drive);
-    }
-
     pub fn flush_to_disk(&self) -> Result<()> {
-        if self.data_bus.is_pc98() {
-            return self.data_bus.flush_pc98_fdc_to_disk();
-        }
-        self.data_bus.flush_bios_disk_to_disk()
+        self.data_bus.flush_pc98_fdc_to_disk()
     }
 
     pub fn drain_audio_samples(&mut self) -> Vec<f32> {
@@ -77,7 +53,6 @@ impl Machine {
 
     fn execute_cpu(&mut self, input_events: &mut VecDeque<EmuInputEvent>) {
         let mut loop_count: u32 = 0;
-        let mut key_injected_this_frame = false;
         while self.data_bus.can_continue_exec() {
             if self.data_bus.take_cpu_reset_request() {
                 self.cpu.reset();
@@ -90,54 +65,17 @@ impl Machine {
                 self.data_bus.update_timing(self.cpu.cycles());
             }
             if loop_count % 2 == 0 {
-                if self.data_bus.is_pc98() {
-                    while let Some(evt) = input_events.front() {
-                        match evt.kind {
-                            EmuInputKind::Key => {
-                                if self.cpu.cycles() < evt.fire_cycle {
-                                    break;
-                                }
-                                let evt = input_events.pop_front().unwrap();
-                                self.data_bus.pc98_key_event(evt.scan_code, evt.pressed);
+                while let Some(evt) = input_events.front() {
+                    match evt.kind {
+                        EmuInputKind::Key => {
+                            if self.cpu.cycles() < evt.fire_cycle {
+                                break;
                             }
-                            _ => {
-                                input_events.pop_front();
-                            }
+                            let evt = input_events.pop_front().unwrap();
+                            self.data_bus.pc98_key_event(evt.scan_code, evt.pressed);
                         }
-                    }
-                } else {
-                    while let Some(evt) = input_events.front() {
-                        match evt.kind {
-                            EmuInputKind::MouseMove
-                            | EmuInputKind::MouseLeft
-                            | EmuInputKind::MouseRight => {
-                                let evt = input_events.pop_front().unwrap();
-                                self.data_bus.handle_mouse_event(&evt);
-                            }
-                            EmuInputKind::Key => {
-                                if key_injected_this_frame
-                                    || !self.data_bus.pending_key_was_read()
-                                    || self.data_bus.is_irq1_pending()
-                                    || self.data_bus.is_irq1_in_service()
-                                    || self
-                                        .cpu
-                                        .cycles()
-                                        .saturating_sub(self.data_bus.last_key_read_cycle())
-                                        < Self::min_cycles_between_keys(self.data_bus.timing_freq())
-                                    || self.cpu.cycles() < evt.fire_cycle
-                                {
-                                    // Cannot inject this key yet; stop draining.
-                                    break;
-                                }
-                                let evt = input_events.pop_front().unwrap();
-                                if self.data_bus.set_scancode(evt.scan_code) {
-                                    self.do_irq_i8259(1);
-                                    key_injected_this_frame = true;
-                                }
-                            }
-                            _ => {
-                                input_events.pop_front();
-                            }
+                        _ => {
+                            input_events.pop_front();
                         }
                     }
                 }
@@ -433,75 +371,30 @@ impl Machine {
             return;
         }
         for callee in callees {
-            let req = match callee {
-                TimerCalleeId::Blaster => {
-                    self.data_bus.tick_blaster();
-                    None
-                }
+            match callee {
                 TimerCalleeId::I8253 => {
                     let res = self.data_bus.pit8253_tick();
                     if let Some(irq) = res.i8259_irq {
                         self.data_bus.pic8259_doirq(irq);
                     }
-                    None
                 }
-                TimerCalleeId::I8255 => {
-                    self.data_bus.i8255_tick();
-                    None
-                }
-                TimerCalleeId::Mouse => {
-                    let res = self.data_bus.mouse_tick();
-                    let cycles = self.data_bus.timing_cycles();
-                    if let Some(uidx) = res.rxdata_uart_index {
-                        self.data_bus.uart_rxfifo_push(uidx, res.rxdata_value);
-                    }
-                    for i in 0..2 {
-                        if let Some(irq) = self.data_bus.uart_receive_tick(i, cycles) {
-                            self.data_bus.pic8259_doirq(irq);
-                        }
-                    }
-                    None
-                }
-                TimerCalleeId::VgaBlink => {
-                    self.data_bus.vga_blink_callback();
-                    None
-                }
-                TimerCalleeId::VgaDraw => {
-                    self.data_bus.vga_draw_callback();
-                    None
-                }
-                TimerCalleeId::VgaHBlank => self.data_bus.vga_hblank_callback(),
-                TimerCalleeId::VgaHBlankEnd => self.data_bus.vga_hblank_end_callback(),
                 TimerCalleeId::Pc98Vsync => {
                     self.data_bus.pc98_vsync_tick();
-                    None
                 }
                 TimerCalleeId::Pc98FdcInt => {
                     self.data_bus.pc98_fdc_int_tick();
-                    None
                 }
                 TimerCalleeId::Pc98Kbd => {
                     self.data_bus.pc98_kbd_tick();
-                    None
                 }
                 TimerCalleeId::Pc98OpnaTimerA => {
                     self.data_bus.pc98_opna_timer_a_tick();
-                    None
                 }
                 TimerCalleeId::Pc98OpnaTimerB => {
                     self.data_bus.pc98_opna_timer_b_tick();
-                    None
                 }
                 TimerCalleeId::Pc98Pcm86Irq => {
                     self.data_bus.pc98_pcm86_irq_tick();
-                    None
-                }
-            };
-            if let Some(req) = req {
-                if req.enabled {
-                    self.data_bus.timing_timer_enable(req.id);
-                } else {
-                    self.data_bus.timing_timer_disable(req.id);
                 }
             }
         }
@@ -517,9 +410,5 @@ impl Machine {
             }
         }
         false
-    }
-
-    fn min_cycles_between_keys(freq: u64) -> u64 {
-        (MIN_KEY_SPACING_MS / 1000.0 * freq as f64) as u64
     }
 }

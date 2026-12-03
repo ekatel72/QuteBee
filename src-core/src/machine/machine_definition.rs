@@ -4,21 +4,9 @@
 // Original work: Copyright (C) 2020 Mike Chambers (GPL-2.0-or-later).
 
 use super::{chipset::pc98_sys::PC98_DEFAULT_DIPSW, cpu::Cpu, data_bus::DataBus};
-use crate::{
-    machine::modules::disk::BiosDisk,
-    speed_control::SpeedControl,
-    types::{DEFAULT_SPEED, MOUSE_BAUDRATE},
-};
+use crate::{speed_control::SpeedControl, types::PC98_DEFAULT_SPEED};
 use serde::{Deserialize, Serialize};
-use std::{path::PathBuf, str::FromStr};
-
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum MachineKind {
-    #[default]
-    Xt,
-    Pc98,
-}
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pc98FddImage {
@@ -80,68 +68,19 @@ impl Default for Pc98Config {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-#[serde(rename_all = "snake_case")]
-pub enum MachineAttribute {
-    HasOpl,
-    HasBlaster,
-    HasMouseUart0,
-    HasMouseUart1,
-    HasRtc,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-#[serde(rename_all = "snake_case")]
-pub enum MemoryType {
-    Ram,
-    Rom,
-    VideoRam,
-    VideoRom,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct MemoryConfig {
-    pub memtype: MemoryType,
-    pub start: u32,
-    pub size: u32,
-    pub filename: Option<String>,
-    #[serde(skip)]
-    pub data: Option<Vec<u8>>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-#[serde(default)]
-pub struct SoundBlasterConfig {
-    pub base_port: u16,
-    pub mpu_base_port: u16,
-    pub irq: u8,
-    pub dma: u8,
-    pub dma16: u8,
-}
-
-impl Default for SoundBlasterConfig {
-    fn default() -> Self {
-        SoundBlasterConfig {
-            base_port: 0x220,
-            mpu_base_port: 0x330,
-            irq: 5,
-            dma: 1,
-            dma16: 5,
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct MachineConfig {
-    pub kind: MachineKind,
     pub speed: f64,
-    pub baudrate: u32,
-    pub attributes: Vec<MachineAttribute>,
-    #[serde(rename = "memory")]
-    pub mem_configs: Vec<MemoryConfig>,
-    #[serde(rename = "sound_blaster")]
-    pub sound_blaster: SoundBlasterConfig,
     pub pc98: Pc98Config,
+}
+
+impl Default for MachineConfig {
+    fn default() -> Self {
+        MachineConfig {
+            speed: PC98_DEFAULT_SPEED,
+            pc98: Pc98Config::default(),
+        }
+    }
 }
 
 pub struct Machine {
@@ -165,68 +104,10 @@ impl Machine {
         }
     }
 
-    pub fn init(&mut self, config: MachineConfig, bios_disk: BiosDisk) {
+    pub fn init(&mut self, config: MachineConfig) {
         self.spd_ctrl
             .set_speed(config.speed, self.data_bus.timing_mut());
-        if (300..=115200).contains(&config.baudrate) {
-            self.set_baudrate(config.baudrate);
-        }
         self.cpu.reset();
-        self.data_bus.init(&config, bios_disk);
-    }
-}
-
-impl Default for MachineConfig {
-    fn default() -> Self {
-        let mem_configs = vec![
-            MemoryConfig {
-                memtype: MemoryType::Ram,
-                start: 0x00000,
-                size: 0xA0000,
-                filename: None,
-                data: None,
-            },
-            MemoryConfig {
-                memtype: MemoryType::VideoRam,
-                start: 0xA0000,
-                size: 0x20000,
-                filename: None,
-                data: None,
-            },
-            MemoryConfig {
-                memtype: MemoryType::VideoRom,
-                start: 0xC0000,
-                size: 0x08000,
-                filename: Some(String::from_str("roms/video/et4000.bin").unwrap()),
-                data: None,
-            },
-            MemoryConfig {
-                memtype: MemoryType::Rom,
-                start: 0xD0000,
-                size: 0x02000,
-                filename: Some(String::from_str("roms/disk/ide_xt.bin").unwrap()),
-                data: None,
-            },
-            MemoryConfig {
-                memtype: MemoryType::Rom,
-                start: 0xFE000,
-                size: 0x02000,
-                filename: Some(String::from_str("roms/machine/generic_xt/pcxtbios.bin").unwrap()),
-                data: None,
-            },
-        ];
-        MachineConfig {
-            kind: MachineKind::Xt,
-            speed: DEFAULT_SPEED,
-            baudrate: MOUSE_BAUDRATE,
-            mem_configs,
-            attributes: vec![
-                MachineAttribute::HasBlaster,
-                MachineAttribute::HasMouseUart1,
-                MachineAttribute::HasRtc,
-            ],
-            sound_blaster: SoundBlasterConfig::default(),
-            pc98: Pc98Config::default(),
-        }
+        self.data_bus.init(&config);
     }
 }

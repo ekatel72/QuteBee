@@ -4,31 +4,25 @@ use super::cpu_state::{
     Cpu, TimingType, CYCLES_V30, REG_AH, REG_AL, REG_AX, REG_BX, REG_CL, REG_CS, REG_CX, REG_DI,
     REG_DS, REG_ES, REG_SI, REG_SP, REG_SS, REP_C, REP_NC,
 };
-use crate::machine::{
-    data_bus::DataBus,
-    machine_definition::{MachineConfig, MemoryConfig, MemoryType},
-    modules::disk::BiosDisk,
-    MachineKind, Pc98Config,
+use crate::{
+    machine::{
+        data_bus::DataBus,
+        machine_definition::{MachineConfig, Pc98Config},
+    },
+    types::{PC98_BIOS_ROM_SIZE, PC98_DEFAULT_SPEED, PC98_ITF_ROM_SIZE},
 };
 
 fn setup_test_env() -> (Cpu, DataBus) {
     let config = MachineConfig {
-        kind: MachineKind::Xt,
-        speed: 10.0,
-        baudrate: 1200,
-        attributes: vec![],
-        mem_configs: vec![MemoryConfig {
-            memtype: MemoryType::Ram,
-            start: 0x00000,
-            size: 0x100000,
-            filename: None,
-            data: None,
-        }],
-        sound_blaster: Default::default(),
-        pc98: Pc98Config::default(),
+        speed: PC98_DEFAULT_SPEED,
+        pc98: Pc98Config {
+            bios_data: Some(vec![0x90; PC98_BIOS_ROM_SIZE]),
+            itf_data: Some(vec![0x90; PC98_ITF_ROM_SIZE]),
+            ..Pc98Config::default()
+        },
     };
     let mut bus = DataBus::new();
-    bus.init(&config, BiosDisk::new());
+    bus.init(&config);
 
     let mut cpu = Cpu::new();
     cpu.reset();

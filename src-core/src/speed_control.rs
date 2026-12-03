@@ -1,5 +1,5 @@
 use crate::machine::Timing;
-use crate::types::DEFAULT_SPEED;
+use crate::types::PC98_DEFAULT_SPEED;
 
 pub struct SpeedControl {
     max_cycles_per_sec: u64,
@@ -19,9 +19,9 @@ impl SpeedControl {
     }
 
     pub fn set_speed(&mut self, speed: f64, timing: &mut Timing) {
-        let speed = if speed < 4.0 || speed > 100.0 {
+        let speed = if !(4.0..=100.0).contains(&speed) {
             log::warn!("Invalid speed: {}", speed);
-            DEFAULT_SPEED
+            PC98_DEFAULT_SPEED
         } else {
             speed
         };

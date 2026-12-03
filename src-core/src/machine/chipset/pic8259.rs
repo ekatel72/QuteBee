@@ -4,18 +4,8 @@
 // Original work: Copyright (C) 2020 Mike Chambers (GPL-2.0-or-later).
 // PC-98 dual 8259A cascade wiring referenced from NP2 (`io/pic.c`).
 
-use crate::machine::{PortsCalleeId, PortsPair};
-#[allow(unused)]
-#[cfg(debug_assertions)]
-use crate::types::LOGGING_ENABLED;
-#[allow(unused)]
-#[cfg(debug_assertions)]
-use std::sync::atomic::Ordering;
-
-const NUM_PORTS: usize = 2;
-
 #[derive(Debug, Default)]
-pub struct Pic8259A {
+struct Pic8259A {
     imr: u8,
     irr: u8,
     isr: u8,
@@ -29,19 +19,7 @@ pub struct Pic8259A {
 }
 
 impl Pic8259A {
-    pub fn new() -> Pic8259A {
-        Pic8259A::default()
-    }
-
-    pub fn port_ranges() -> (PortsPair, PortsPair) {
-        let start: u16 = 0x20;
-        let range = start..(start + NUM_PORTS as u16);
-        let read8_pair: PortsPair = (range.clone(), PortsCalleeId::Pic8259Read);
-        let write8_pair: PortsPair = (range, PortsCalleeId::Pic8259Write);
-        (read8_pair, write8_pair)
-    }
-
-    pub fn init(&mut self) {
+    fn reset_common(&mut self) {
         self.imr = 0;
         self.irr = 0;
         self.isr = 0;
@@ -54,16 +32,16 @@ impl Pic8259A {
         self.poll_mode = false;
     }
 
-    pub(crate) fn init_pc98_master(&mut self) {
-        self.init();
+    fn init_pc98_master(&mut self) {
+        self.reset_common();
         // NP2 def_master: ICW1=0x11, ICW2=0x08, ICW3=0x80 (slave on IR7), ICW4=0x1D
         self.icw = [0, 0x11, 0x08, 0x80, 0x1D];
         self.int_offset = 0x08;
         self.imr = 0x7D;
     }
 
-    pub(crate) fn init_pc98_slave(&mut self) {
-        self.init();
+    fn init_pc98_slave(&mut self) {
+        self.reset_common();
         // NP2 def_slave: ICW1=0x11, ICW2=0x10, ICW3=0x07 (cascade ID=7), ICW4=0x09
         self.icw = [0, 0x11, 0x10, 0x07, 0x09];
         self.int_offset = 0x10;
@@ -105,49 +83,12 @@ impl Pic8259A {
         None
     }
 
-    pub fn nextintr(&mut self) -> Option<u8> {
-        let irq = self.highest_pending_irq()?;
-        let bit = 1u8 << irq;
-        self.irr &= !bit;
-        if (self.icw[4] & 0x02) == 0 {
-            self.isr |= bit;
-        }
-        let vec = self.int_offset.wrapping_add(irq);
-        Some(vec)
-    }
-
-    pub fn doirq(&mut self, irqnum: u8) {
-        if irqnum >= 8 {
-            log::warn!("PIC8259: IRQ {} ignored (>= 8, no slave PIC)", irqnum);
-            return;
-        }
-        self.irr |= 1 << irqnum;
-    }
-
-    pub fn clear_irq(&mut self, irqnum: u8) {
-        if irqnum >= 8 {
-            return;
-        }
-        self.irr &= !(1 << irqnum);
-    }
-
-    pub fn is_pending(&self, irqnum: u8) -> bool {
-        irqnum < 8 && (self.irr >> irqnum) & 1 != 0
-    }
-
-    pub fn is_in_service(&self, irqnum: u8) -> bool {
+    #[cfg(test)]
+    fn is_in_service(&self, irqnum: u8) -> bool {
         irqnum < 8 && (self.isr >> irqnum) & 1 != 0
     }
 
-    pub fn write(&mut self, portnum: u16, value: u8) {
-        self.write_reg((portnum & 1) != 0, value);
-    }
-
-    pub fn read(&mut self, portnum: u16) -> u8 {
-        self.read_reg((portnum & 1) != 0)
-    }
-
-    pub(crate) fn write_reg(&mut self, is_data: bool, value: u8) {
+    fn write_reg(&mut self, is_data: bool, value: u8) {
         if !is_data {
             if (value & 0x10) != 0 {
                 // ICW1
@@ -227,7 +168,7 @@ impl Pic8259A {
         }
     }
 
-    pub(crate) fn read_reg(&mut self, is_data: bool) -> u8 {
+    fn read_reg(&mut self, is_data: bool) -> u8 {
         if !is_data {
             if self.poll_mode {
                 self.poll_mode = false;
@@ -288,16 +229,7 @@ impl DualPic8259 {
         }
     }
 
-    pub fn is_pending(&self, irqnum: u8) -> bool {
-        if irqnum < 8 {
-            self.master.is_pending(irqnum)
-        } else if irqnum < 16 {
-            self.slave.is_pending(irqnum - 8)
-        } else {
-            false
-        }
-    }
-
+    #[cfg(test)]
     pub fn is_in_service(&self, irqnum: u8) -> bool {
         if irqnum < 8 {
             self.master.is_in_service(irqnum)

@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-use super::{
-    cpu::REG_CS, modules::disk::BiosDisk, Machine, MachineConfig, MachineKind, Pc98Config,
-};
+use super::{cpu::REG_CS, Machine, MachineConfig, Pc98Config};
 use crate::{
     machine::Pc98FddImage,
     types::{PC98_BIOS_ROM_SIZE, PC98_DEFAULT_SPEED, PC98_ITF_ROM_SIZE},
@@ -12,19 +10,15 @@ use std::path::Path;
 
 fn make_pc98_machine(bios: Vec<u8>, itf: Vec<u8>) -> Machine {
     let config = MachineConfig {
-        kind: MachineKind::Pc98,
         speed: PC98_DEFAULT_SPEED,
-        mem_configs: Vec::new(),
-        attributes: Vec::new(),
         pc98: Pc98Config {
             bios_data: Some(bios),
             itf_data: Some(itf),
             ..Pc98Config::default()
         },
-        ..MachineConfig::default()
     };
     let mut m = Machine::new();
-    m.init(config, BiosDisk::new());
+    m.init(config);
     m
 }
 
@@ -182,20 +176,16 @@ fn pc98_p4_real_rom_renders_japanese_bios_text() {
     }
 
     let config = MachineConfig {
-        kind: MachineKind::Pc98,
         speed: PC98_DEFAULT_SPEED,
-        mem_configs: Vec::new(),
-        attributes: Vec::new(),
         pc98: Pc98Config {
             bios_data: Some(std::fs::read(&bios_path).expect("read bios_ux.rom")),
             itf_data: Some(std::fs::read(&itf_path).expect("read itf_ux.rom")),
             font_data: Some(std::fs::read(&font_path).expect("read font_ux.rom")),
             ..Pc98Config::default()
         },
-        ..MachineConfig::default()
     };
     let mut m = Machine::new();
-    m.init(config, BiosDisk::new());
+    m.init(config);
 
     let mut events = VecDeque::new();
     let mut max_nonblack_pixels = 0usize;
@@ -203,12 +193,11 @@ fn pc98_p4_real_rom_renders_japanese_bios_text() {
 
     for _frame in 0..240 {
         m.execute_frame(&mut events);
-        m.data_bus.render_vga();
-        if let Some((fb, _stride, w, h)) = m.data_bus.vga_texture_data() {
-            assert_eq!((w, h), (640, 400));
-            let nonblack = fb.iter().filter(|&&px| px != 0xFF00_0000).count();
-            max_nonblack_pixels = max_nonblack_pixels.max(nonblack);
-        }
+        m.data_bus.render_screen();
+        let (fb, _stride, w, h) = m.data_bus.texture_data();
+        assert_eq!((w, h), (640, 400));
+        let nonblack = fb.iter().filter(|&&px| px != 0xFF00_0000).count();
+        max_nonblack_pixels = max_nonblack_pixels.max(nonblack);
         if !saw_kanji_in_tvram {
             for cell in 0..2000u32 {
                 let hi = m.data_bus.read8(0xA0000 + cell * 2 + 1);
@@ -241,10 +230,7 @@ fn verify_pc98_bios_reads_ipl_from_image(image_rel: &str) {
     }
 
     let config = MachineConfig {
-        kind: MachineKind::Pc98,
         speed: PC98_DEFAULT_SPEED,
-        mem_configs: Vec::new(),
-        attributes: Vec::new(),
         pc98: Pc98Config {
             bios_data: Some(std::fs::read(&bios_path).expect("read bios_ux.rom")),
             itf_data: Some(std::fs::read(&itf_path).expect("read itf_ux.rom")),
@@ -255,11 +241,10 @@ fn verify_pc98_bios_reads_ipl_from_image(image_rel: &str) {
             }),
             ..Pc98Config::default()
         },
-        ..MachineConfig::default()
     };
 
     let mut m = Machine::new();
-    m.init(config, BiosDisk::new());
+    m.init(config);
 
     let mut events = VecDeque::new();
     let mut ipl_loaded = false;
@@ -396,10 +381,7 @@ fn pc98_p6_msdos33_boots_to_prompt_and_executes_command() {
     }
 
     let config = MachineConfig {
-        kind: MachineKind::Pc98,
         speed: PC98_DEFAULT_SPEED,
-        mem_configs: Vec::new(),
-        attributes: Vec::new(),
         pc98: Pc98Config {
             bios_data: Some(std::fs::read(&bios_path).expect("read bios_ux.rom")),
             itf_data: Some(std::fs::read(&itf_path).expect("read itf_ux.rom")),
@@ -410,11 +392,10 @@ fn pc98_p6_msdos33_boots_to_prompt_and_executes_command() {
             }),
             ..Pc98Config::default()
         },
-        ..MachineConfig::default()
     };
 
     let mut m = Machine::new();
-    m.init(config, BiosDisk::new());
+    m.init(config);
 
     let mut events = VecDeque::new();
     // 1. Boot through ITF -> BIOS -> MS-DOS 3.3 -> INSTDOS
@@ -606,8 +587,8 @@ fn pc98_p7_slave_gdc_vecte_and_framebuffer_compositing() {
     m.data_bus.write_port_u8(0xA2, 0x6C); // VECTE
 
     // Render framebuffer and verify pixels (16..32, 20) are magenta (color 15)
-    m.data_bus.render_vga();
-    let (fb, _stride, w, h) = m.data_bus.vga_texture_data().expect("pc98 framebuffer");
+    m.data_bus.render_screen();
+    let (fb, _stride, w, h) = m.data_bus.texture_data();
     assert_eq!((w, h), (640, 400));
     let row = 20 * 640;
     assert_eq!(fb[row + 15], 0xFF00_0000);
@@ -688,8 +669,8 @@ fn pc98_p8_egc_mode2_gating_shifted_blit_and_render() {
 
     // Turn off GRCG/EGC CG bit and render framebuffer
     m.data_bus.write_port_u8(0x7C, 0x00);
-    m.data_bus.render_vga();
-    let (fb, _stride, w, h) = m.data_bus.vga_texture_data().expect("pc98 framebuffer");
+    m.data_bus.render_screen();
+    let (fb, _stride, w, h) = m.data_bus.texture_data();
     assert_eq!((w, h), (640, 400));
 
     // Row 5: shifted 8px blue bar at x=3..11
@@ -778,20 +759,16 @@ fn pc98_p9_sound86_id_rom_opna_fm_ssg_and_timer_irq12() {
         .copy_from_slice(&[0x01, 0x00, 0x00, 0x00, 0xD2, 0x00, 0x08, 0x00, 0xCB]);
 
     let config = MachineConfig {
-        kind: MachineKind::Pc98,
         speed: PC98_DEFAULT_SPEED,
-        mem_configs: Vec::new(),
-        attributes: Vec::new(),
         pc98: Pc98Config {
             bios_data: Some(bios),
             itf_data: Some(itf),
             sound_data: Some(sound_rom),
             ..Pc98Config::default()
         },
-        ..MachineConfig::default()
     };
     let mut m = Machine::new();
-    m.init(config, BiosDisk::new());
+    m.init(config);
 
     // 1. Sound BIOS ROM at 0xCC000..=0xCFFFF is readable and write-protected
     assert_eq!(m.data_bus.read8(0xCEE00), 0x01);
@@ -933,10 +910,7 @@ fn pc98_p9_real_sound_ux_rom_and_rhythm_wavs_load_and_play() {
     }
 
     let config = MachineConfig {
-        kind: MachineKind::Pc98,
         speed: PC98_DEFAULT_SPEED,
-        mem_configs: Vec::new(),
-        attributes: Vec::new(),
         pc98: Pc98Config {
             bios_data: Some(std::fs::read(&bios_path).expect("read bios_ux.rom")),
             itf_data: Some(std::fs::read(&itf_path).expect("read itf_ux.rom")),
@@ -951,10 +925,9 @@ fn pc98_p9_real_sound_ux_rom_and_rhythm_wavs_load_and_play() {
             ],
             ..Pc98Config::default()
         },
-        ..MachineConfig::default()
     };
     let mut m = Machine::new();
-    m.init(config, BiosDisk::new());
+    m.init(config);
 
     // Verify real sound_ux.rom NEC Sound BIOS signature at 0xCC000 + 0x2E00
     assert_eq!(m.data_bus.read8(0xCEE00), 0x01);

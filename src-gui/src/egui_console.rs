@@ -35,7 +35,6 @@ pub struct EguiConsole {
     screen_image: ColorImage,
     display_rect: Option<Rect>,
     start_instant: Instant,
-    pc98_mode: bool,
     grabbed: bool,
     mouse_sensitivity: f32,
     fb_width: u32,
@@ -55,7 +54,6 @@ impl EguiConsole {
             screen_image: ColorImage::filled([1, 1], Color32::BLACK),
             display_rect: None,
             start_instant: Instant::now(),
-            pc98_mode: false,
             grabbed: false,
             mouse_sensitivity: DEFAULT_MOUSE_SENSITIVITY,
             fb_width: 0,
@@ -195,12 +193,7 @@ impl EguiConsole {
             }
 
             let phys_key = physical_key.unwrap_or(key);
-            let make_code = if self.pc98_mode {
-                Self::translate_key_pc98(phys_key)
-            } else {
-                Self::translate_key(phys_key)
-            };
-            let Some(make_code) = make_code else {
+            let Some(make_code) = Self::translate_key_pc98(phys_key) else {
                 continue;
             };
             let scan_code = if pressed { make_code } else { make_code | 0x80 };
@@ -341,11 +334,6 @@ impl EguiConsole {
     pub fn set_mouse_sensitivity(&mut self, sensitivity: f32) {
         self.mouse_sensitivity = sensitivity;
     }
-
-    pub fn set_pc98_mode(&mut self, enabled: bool) {
-        self.pc98_mode = enabled;
-    }
-
     fn emu_event(
         kind: EmuInputKind,
         scan_code: u8,
@@ -361,118 +349,6 @@ impl EguiConsole {
             x_rel: 0,
             y_rel: 0,
         }
-    }
-
-    #[allow(dead_code)]
-    fn collect_modifier_changes(
-        events: &mut Vec<EmuInputEvent>,
-        timestamp_ms: u64,
-        prev: &mut egui::Modifiers,
-        current: egui::Modifiers,
-    ) {
-        // LCtrl = 0x1D, LShift = 0x2A, LAlt = 0x38 (src-sdl L472-571).
-        const CHECKS: [(&str, u8); 3] = [("ctrl", 0x1D), ("shift", 0x2A), ("alt", 0x38)];
-        let was_now = [prev.ctrl, prev.shift, prev.alt];
-        let cur_now = [current.ctrl, current.shift, current.alt];
-        for ((_, code), (was, now)) in CHECKS.iter().zip(was_now.iter().zip(cur_now.iter())) {
-            if was == now {
-                continue;
-            }
-            let scan_code = if *now { *code } else { *code | 0x80 };
-            events.push(Self::emu_event(
-                EmuInputKind::Key,
-                scan_code,
-                *now,
-                timestamp_ms,
-            ));
-        }
-        *prev = current;
-    }
-
-    fn translate_key(key: egui::Key) -> Option<u8> {
-        Some(match key {
-            egui::Key::Escape => 0x01,
-            egui::Key::Num1 => 0x02,
-            egui::Key::Num2 => 0x03,
-            egui::Key::Num3 => 0x04,
-            egui::Key::Num4 => 0x05,
-            egui::Key::Num5 => 0x06,
-            egui::Key::Num6 => 0x07,
-            egui::Key::Num7 => 0x08,
-            egui::Key::Num8 => 0x09,
-            egui::Key::Num9 => 0x0A,
-            egui::Key::Num0 => 0x0B,
-            egui::Key::Minus => 0x0C,
-            egui::Key::Equals => 0x0D,
-            egui::Key::Backspace => 0x0E,
-            egui::Key::Tab => 0x0F,
-            egui::Key::Q => 0x10,
-            egui::Key::W => 0x11,
-            egui::Key::E => 0x12,
-            egui::Key::R => 0x13,
-            egui::Key::T => 0x14,
-            egui::Key::Y => 0x15,
-            egui::Key::U => 0x16,
-            egui::Key::I => 0x17,
-            egui::Key::O => 0x18,
-            egui::Key::P => 0x19,
-            egui::Key::OpenBracket => 0x1A,
-            egui::Key::CloseBracket => 0x1B,
-            egui::Key::Enter => 0x1C,
-            egui::Key::ControlLeft | egui::Key::ControlRight => 0x1D,
-            egui::Key::A => 0x1E,
-            egui::Key::S => 0x1F,
-            egui::Key::D => 0x20,
-            egui::Key::F => 0x21,
-            egui::Key::G => 0x22,
-            egui::Key::H => 0x23,
-            egui::Key::J => 0x24,
-            egui::Key::K => 0x25,
-            egui::Key::L => 0x26,
-            egui::Key::Semicolon => 0x27,
-            egui::Key::Quote => 0x28,
-            egui::Key::Backtick => 0x29,
-            egui::Key::ShiftLeft => 0x2A,
-            egui::Key::Backslash => 0x2B,
-            egui::Key::Z => 0x2C,
-            egui::Key::X => 0x2D,
-            egui::Key::C => 0x2E,
-            egui::Key::V => 0x2F,
-            egui::Key::B => 0x30,
-            egui::Key::N => 0x31,
-            egui::Key::M => 0x32,
-            egui::Key::Comma => 0x33,
-            egui::Key::Period => 0x34,
-            egui::Key::Slash => 0x35,
-            egui::Key::ShiftRight => 0x36,
-            egui::Key::AltLeft | egui::Key::AltRight => 0x38,
-            egui::Key::Space => 0x39,
-            egui::Key::CapsLock => 0x3A,
-            egui::Key::F1 => 0x3B,
-            egui::Key::F2 => 0x3C,
-            egui::Key::F3 => 0x3D,
-            egui::Key::F4 => 0x3E,
-            egui::Key::F5 => 0x3F,
-            egui::Key::F6 => 0x40,
-            egui::Key::F7 => 0x41,
-            egui::Key::F8 => 0x42,
-            egui::Key::F9 => 0x43,
-            egui::Key::F10 => 0x44,
-            egui::Key::NumLock => 0x45,
-            egui::Key::ScrollLock => 0x46,
-            egui::Key::Home => 0x47,
-            egui::Key::ArrowUp => 0x48,
-            egui::Key::PageUp => 0x49,
-            egui::Key::ArrowLeft => 0x4B,
-            egui::Key::ArrowRight => 0x4D,
-            egui::Key::Plus => 0x4E,
-            egui::Key::End => 0x4F,
-            egui::Key::ArrowDown => 0x50,
-            egui::Key::PageDown => 0x51,
-            egui::Key::Insert => 0x52,
-            egui::Key::Delete => 0x53,
-            _ => return None,
-        })
     }
 
     /// Translate host `egui::Key` to NEC PC-9801 make scan code (0x00..=0x74).

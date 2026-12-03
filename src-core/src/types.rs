@@ -1,4 +1,9 @@
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
 pub const PC98_DEFAULT_SPEED: f64 = 10.0;
+pub const PC98_DEFAULT_FREQUENCY: u64 = 10_000_000;
 pub const PC98_FB_WIDTH: u32 = 640;
 pub const PC98_FB_HEIGHT: u32 = 400;
 pub const PC98_VSYNC_HZ: f64 = 56.4;
@@ -10,19 +15,9 @@ pub const PC98_SOUND_ROM_SIZE: usize = 0x04000; // 16KB (0xCC000-0xCFFFF)
 pub const PC98_FDC_INT_DELAY_CYCLES: u64 = 512;
 pub const PC98_KBD_XFER_HZ: f64 = 1920.0; // 19,200 bps / 10 bits = 1,920 bytes/sec
 pub const SAMPLE_RATE: f64 = 48000.0;
-pub const MACHINE_CONFIG_FILE: &str = "config.toml";
-pub const POST_PORT: u16 = 0x0080; // Power-On Self-Test
-pub const DEFAULT_SPEED: f64 = 14.31;
 pub const FPS: u64 = 60;
 pub const AUDIO_FRAMES_PER_VIDEO_FRAME: usize = (SAMPLE_RATE / FPS as f64) as usize; // 800
 pub const AUDIO_SAMPLES_PER_VIDEO_FRAME: usize = AUDIO_FRAMES_PER_VIDEO_FRAME * 2; // 1600
-pub const DEFAULT_FREQUENCY: u64 = 14_310_000;
-pub const DEFAULT_CPU_FREQUENCY_HZ: f64 = DEFAULT_FREQUENCY as f64; // 14_310_000.0
-pub const WIN_WIDTH: u32 = 720;
-pub const WIN_HEIGHT: u32 = 540;
-pub const MAX_FB_WIDTH: u32 = 720;
-pub const MAX_FB_HEIGHT: u32 = 480;
-pub const MOUSE_BAUDRATE: u32 = 1200;
 
 #[cfg(debug_assertions)]
 use std::sync::atomic::AtomicBool;
@@ -36,13 +31,6 @@ static TEMP_PATH_SEQ: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Copy, Debug)]
 pub enum TimerCalleeId {
     I8253,
-    I8255,
-    Blaster,
-    Mouse,
-    VgaBlink,
-    VgaHBlank,
-    VgaHBlankEnd,
-    VgaDraw,
     Pc98Vsync,
     Pc98FdcInt,
     Pc98Kbd,
@@ -58,16 +46,6 @@ pub struct Timer {
     pub callee_id: TimerCalleeId,
     pub hz: u64,
 }
-
-#[derive(Clone, Copy, Debug)]
-pub struct TimerRequest {
-    pub enabled: bool,
-    pub id: u32,
-}
-
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn generate_temp_path_in(dir: &Path, prefix: &str) -> PathBuf {
     let nanos = SystemTime::now()

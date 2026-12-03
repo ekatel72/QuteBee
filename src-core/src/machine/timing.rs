@@ -3,7 +3,7 @@
 // Ported to Rust and modified from XTulator (`XTulator/timing.c`).
 // Original work: Copyright (C) 2020 Mike Chambers (GPL-2.0-or-later).
 
-use crate::types::{Timer, TimerCalleeId, DEFAULT_FREQUENCY, FPS};
+use crate::types::{Timer, TimerCalleeId, FPS, PC98_DEFAULT_FREQUENCY};
 use std::mem;
 
 #[cfg(debug_assertions)]
@@ -31,7 +31,7 @@ impl Default for Timing {
 impl Timing {
     pub fn new() -> Timing {
         Timing {
-            frequency_hz: DEFAULT_FREQUENCY,
+            frequency_hz: PC98_DEFAULT_FREQUENCY,
             timers: Vec::new(),
             cpu_cycles: 0,
             remaining_cpu_cycles: 0,

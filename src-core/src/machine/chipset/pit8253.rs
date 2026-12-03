@@ -3,22 +3,14 @@
 // Ported to Rust and modified from XTulator (`XTulator/chipset/i8253.c`).
 // Original work: Copyright (C) 2020 Mike Chambers (GPL-2.0-or-later).
 
-use crate::machine::{PortsCalleeId, PortsPair, Timing};
+use crate::machine::Timing;
 use crate::types::{Timer, TimerCalleeId};
 
-#[cfg(debug_assertions)]
-#[allow(unused)]
-use crate::types::LOGGING_ENABLED;
-#[cfg(debug_assertions)]
-#[allow(unused)]
-use std::sync::atomic::Ordering;
-
 const MINIMUM_COUNTER_F: f32 = 50.0;
-const NUM_PORTS: usize = 4;
-const PIT_BASE_FREQUENCY: f64 = 1_193_182.0;
 pub const PIT_PC98_FREQUENCY_10MHZ: f64 = 2_457_600.0;
+const PC98_BEEP_CHANNEL: usize = 1;
 #[cfg(test)]
-const MS_PER_PIT_TICK: f32 = 1000.0 / 1_193_182.0;
+const MS_PER_PIT_TICK: f32 = 1000.0 / PIT_PC98_FREQUENCY_10MHZ as f32;
 
 pub struct Pit8253WriteResult {
     pub transitions: Vec<Transition>,
@@ -78,7 +70,7 @@ struct PitCounter {
 
 impl Default for PitCounter {
     fn default() -> Self {
-        Self::new(PIT_BASE_FREQUENCY)
+        Self::new(PIT_PC98_FREQUENCY_10MHZ)
     }
 }
 
@@ -103,10 +95,6 @@ impl PitCounter {
             new_reload_count: 0x10000,
             ms_per_tick: (1000.0 / base_freq) as f32,
         }
-    }
-
-    pub fn set_base_freq(&mut self, base_freq: f64) {
-        self.ms_per_tick = (1000.0 / base_freq) as f32;
     }
 
     pub fn current_count(&self) -> u16 {
@@ -513,7 +501,6 @@ pub struct Pit8253 {
     last_cpu_cycles: u64,
     cpu_freq: u64,
     base_freq: f64,
-    pc98_mode: bool,
     pending_irq0: bool,
     gate: [bool; 3usize],
     gate_prev: [bool; 3usize],
@@ -529,60 +516,28 @@ impl Pit8253 {
 
     pub fn new() -> Pit8253 {
         let mut pit = Pit8253::default();
-        pit.base_freq = PIT_BASE_FREQUENCY;
-        pit.pc98_mode = false;
-        pit.gate[0] = true;
-        pit.gate[1] = true;
-        pit.gate_prev[0] = true;
-        pit.gate_prev[1] = true;
+        pit.base_freq = PIT_PC98_FREQUENCY_10MHZ;
+        pit.gate = [true, true, true];
+        pit.gate_prev = [true, true, true];
         pit.last_pit2_event_cpu_cycles = 0;
         pit
     }
 
+    #[cfg(test)]
     pub fn set_gate(&mut self, channel: usize, high: bool, cpu_cycles: u64) -> Vec<Transition> {
         let mut transitions = Vec::new();
         if channel < 3 {
             self.gate[channel] = high;
-            if channel == self.speaker_channel() {
+            if channel == PC98_BEEP_CHANNEL {
                 transitions.extend(self.sync_pit2(cpu_cycles, |pit| pit.enable_gate(high)));
             }
         }
         transitions
     }
 
-    pub fn pit2_output_state(&self) -> bool {
-        self.pit_counter.output_state
-    }
-
-    pub fn port_ranges() -> (PortsPair, PortsPair) {
-        let start: u16 = 0x40;
-        let range = start..(start + NUM_PORTS as u16);
-        let read8_pair: PortsPair = (range.clone(), PortsCalleeId::Pit8253Read);
-        let write8_pair: PortsPair = (range, PortsCalleeId::Pit8253Write);
-        (read8_pair, write8_pair)
-    }
-
     pub fn init(&mut self, timing: &mut Timing) {
-        self.base_freq = PIT_BASE_FREQUENCY;
-        self.pc98_mode = false;
-        self.pending_irq0 = false;
-        self.cpu_freq = timing.freq();
-        self.last_cpu_cycles = 0;
-        self.pit_counter.set_base_freq(PIT_BASE_FREQUENCY);
-        let timer = Timer {
-            interval: 48000,
-            previous: 0,
-            callee_id: TimerCalleeId::I8253,
-            enabled: true,
-            hz: 0,
-        };
-        timing.add_timer(timer);
-    }
-
-    pub fn init_pc98(&mut self, timing: &mut Timing) {
         *self = Pit8253::new();
         self.base_freq = PIT_PC98_FREQUENCY_10MHZ;
-        self.pc98_mode = true;
         self.cpu_freq = timing.freq();
         self.last_cpu_cycles = 0;
         self.gate = [true, true, true];
@@ -606,7 +561,7 @@ impl Pit8253 {
         let _ = self.pit_counter.write_control(PitMode::SquareWave);
         let _ = self.pit_counter.write_count(1229);
         let _ = self.pit_counter.enable_gate(true);
-        // ch2: RS-232C  (mode 3)
+        // ch2: RS-232C (mode 3)
         self.mode[2] = 3;
         self.rlmode[2] = 3;
         self.reload[2] = 0x10000;
@@ -636,9 +591,8 @@ impl Pit8253 {
         let pit_clocks = exact_clocks.floor() as i32;
         self.pit_clock_frac = exact_clocks - pit_clocks as f64;
 
-        let ch_limit = if self.pc98_mode { 3 } else { 2 };
         if pit_clocks > 0 {
-            for i in 0..ch_limit {
+            for i in 0..3 {
                 if self.active[i] != 0 {
                     let gated_mode = matches!(self.mode[i], 0 | 2 | 3 | 4);
                     if !self.gate[i] && gated_mode {
@@ -728,7 +682,7 @@ impl Pit8253 {
             }
         }
 
-        for i in 0..ch_limit {
+        for i in 0..3 {
             if matches!(self.mode[i], 1 | 5)
                 && !self.gate_prev[i]
                 && self.gate[i]
@@ -762,12 +716,7 @@ impl Pit8253 {
         response
     }
 
-    pub fn write(&mut self, portnum: u16, value: u8, cpu_cycles: u64) -> Vec<Transition> {
-        let reg = (portnum as usize) & 3;
-        self.write_reg(reg, value, cpu_cycles).transitions
-    }
-
-    pub fn write_pc98(&mut self, portnum: u16, value: u8, cpu_cycles: u64) -> Pit8253WriteResult {
+    pub fn write(&mut self, portnum: u16, value: u8, cpu_cycles: u64) -> Pit8253WriteResult {
         self.advance_counters_to(cpu_cycles);
         let reg = ((portnum >> 1) & 3) as usize;
         self.write_reg(reg, value, cpu_cycles)
@@ -825,11 +774,11 @@ impl Pit8253 {
                     _ => {}
                 }
                 if loaded {
-                    if reg == 0 && self.pc98_mode {
+                    if reg == 0 {
                         self.pending_irq0 = false;
                         clear_irq0 = true;
                     }
-                    if reg == self.speaker_channel() {
+                    if reg == PC98_BEEP_CHANNEL {
                         let reload = self.reload[reg];
                         let mut action_trans = self.pit_counter.write_count(reload);
                         for t in &mut action_trans {
@@ -871,7 +820,7 @@ impl Pit8253 {
                 let rl: u8 = (value >> 4) & 3u8;
                 if rl == 0 {
                     if !self.latched[sel] {
-                        if sel == self.speaker_channel() {
+                        if sel == PC98_BEEP_CHANNEL {
                             self.latch[sel] = self.pit_counter.current_count();
                         } else {
                             self.latch[sel] = self.counter[sel] as u16;
@@ -891,11 +840,11 @@ impl Pit8253 {
                         1..=5 => self.out[sel] = 1,
                         _ => {}
                     }
-                    if sel == 0 && self.pc98_mode {
+                    if sel == 0 {
                         self.pending_irq0 = false;
                         clear_irq0 = true;
                     }
-                    if sel == self.speaker_channel() {
+                    if sel == PC98_BEEP_CHANNEL {
                         let mode = PitMode::from_u8(self.mode[sel]);
                         let mut action_trans = self.pit_counter.write_control(mode);
                         for t in &mut action_trans {
@@ -915,11 +864,6 @@ impl Pit8253 {
     }
 
     pub fn read(&mut self, portnum: u16, cpu_cycles: u64) -> u8 {
-        let reg = (portnum as usize) & 3;
-        self.read_reg(reg, cpu_cycles)
-    }
-
-    pub fn read_pc98(&mut self, portnum: u16, cpu_cycles: u64) -> u8 {
         self.advance_counters_to(cpu_cycles);
         let reg = ((portnum >> 1) & 3) as usize;
         self.read_reg(reg, cpu_cycles)
@@ -932,7 +876,7 @@ impl Pit8253 {
 
         let value = if self.latched[reg] {
             self.latch[reg]
-        } else if reg == self.speaker_channel() {
+        } else if reg == PC98_BEEP_CHANNEL {
             self.current_pit2_count(cpu_cycles)
         } else {
             self.counter[reg] as u16
@@ -996,6 +940,7 @@ impl Pit8253 {
         transitions
     }
 
+    #[cfg(test)]
     fn sync_pit2<F>(&mut self, cpu_cycles: u64, action: F) -> Vec<Transition>
     where
         F: FnOnce(&mut PitCounter) -> Vec<Transition>,
@@ -1013,15 +958,6 @@ impl Pit8253 {
         transitions.extend(action_trans);
         transitions
     }
-
-    #[inline]
-    fn speaker_channel(&self) -> usize {
-        if self.pc98_mode {
-            1
-        } else {
-            2
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1030,20 +966,24 @@ mod tests {
 
     fn make_pit() -> Pit8253 {
         let mut pit = Pit8253::new();
-        pit.cpu_freq = PIT_BASE_FREQUENCY as u64; // 1 CPU cycle == 1 PIT clock
+        pit.cpu_freq = PIT_PC98_FREQUENCY_10MHZ as u64; // 1 CPU cycle == 1 PIT clock
         pit.last_cpu_cycles = 0;
         pit
     }
 
-    /// Helper: write control word then reload value for a channel.
+    fn channel_port(channel: u16) -> u16 {
+        0x71 + (channel & 3) * 2
+    }
+
+    /// Helper: write control word then reload value for a PC-98 PIT channel (0..=2).
     fn setup_channel(pit: &mut Pit8253, channel: u16, mode: u8, reload: u16) {
-        // control word: sel=channel, rl=3 (LSB then MSB), mode=mode
         let sel = ((channel as u8) & 3) << 6;
         let rl = 3u8 << 4;
         let m = (mode & 7) << 1;
-        let _ = pit.write(3, sel | rl | m, 0);
-        let _ = pit.write(channel, (reload & 0xFF) as u8, 0);
-        let _ = pit.write(channel, (reload >> 8) as u8, 0);
+        let port = channel_port(channel);
+        let _ = pit.write(0x77, sel | rl | m, 0);
+        let _ = pit.write(port, (reload & 0xFF) as u8, 0);
+        let _ = pit.write(port, (reload >> 8) as u8, 0);
     }
 
     #[test]
@@ -1053,8 +993,6 @@ mod tests {
         pit.set_gate(0, true, 0);
 
         let resp = pit.tick(100);
-        // With cpu_freq == PIT_BASE_FREQUENCY, 100 cpu cycles == 100 pit_clocks.
-        // reload=10 => approximately 10 wraps.
         assert!(resp.i8259_irq.is_some(), "IRQ should fire on channel 0");
     }
 
@@ -1065,13 +1003,11 @@ mod tests {
         pit.set_gate(0, true, 0);
 
         let resp = pit.tick(10);
-        // Mode 0 counts down once and stops at 0.
         assert!(
             resp.i8259_irq.is_some(),
             "IRQ should fire once on channel 0"
         );
 
-        // Subsequent ticks with no reload should not increase count
         let resp2 = pit.tick(20);
         assert!(resp2.i8259_irq.is_none(), "IRQ should not fire again");
     }
@@ -1079,66 +1015,58 @@ mod tests {
     #[test]
     fn test_mode1_one_shot_gate_trigger() {
         let mut pit = make_pit();
-        setup_channel(&mut pit, 1, 1, 10);
-        pit.set_gate(1, false, 0);
-        pit.gate_prev[1] = false;
+        // Use ch2 (non-BEEP counter channel) to test counter-based Mode 1 gate trigger
+        setup_channel(&mut pit, 2, 1, 10);
+        pit.set_gate(2, false, 0);
+        pit.gate_prev[2] = false;
 
-        // Initially waiting for trigger; out should be 1
-        assert_eq!(pit.out[1], 1);
-        assert!(pit.waiting_trigger[1]);
+        assert_eq!(pit.out[2], 1);
+        assert!(pit.waiting_trigger[2]);
 
-        // GATE rise -> start counting
-        pit.set_gate(1, true, 0);
+        pit.set_gate(2, true, 0);
         let _ = pit.tick(5);
-        // 5 clocks passed, reload=10, still counting -> out=0
-        assert_eq!(pit.out[1], 0);
+        assert_eq!(pit.out[2], 0);
 
-        // Another tick to reach terminal count (elapsed must be 10: 15 - 5)
         let _ = pit.tick(15);
-        assert_eq!(pit.out[1], 1); // TC -> out=1
+        assert_eq!(pit.out[2], 1);
     }
 
     #[test]
     fn test_mode4_software_strobe() {
         let mut pit = make_pit();
-        setup_channel(&mut pit, 1, 4, 5);
-        pit.set_gate(1, true, 0);
+        setup_channel(&mut pit, 2, 4, 5);
+        pit.set_gate(2, true, 0);
 
         let resp = pit.tick(10);
-        // TC -> out=0 (strobe low) then counting stops
-        assert!(resp.i8259_irq.is_none(), "channel 1 should not trigger IRQ");
+        assert!(resp.i8259_irq.is_none(), "channel 2 should not trigger IRQ");
     }
 
     #[test]
     fn test_mode5_hardware_strobe_gate_trigger() {
         let mut pit = make_pit();
-        setup_channel(&mut pit, 1, 5, 10);
-        pit.set_gate(1, false, 0);
-        pit.gate_prev[1] = false;
-        pit.waiting_trigger[1] = true;
+        setup_channel(&mut pit, 2, 5, 10);
+        pit.set_gate(2, false, 0);
+        pit.gate_prev[2] = false;
+        pit.waiting_trigger[2] = true;
 
-        // GATE rise -> start counting (OUT stays HIGH during countdown)
-        pit.set_gate(1, true, 0);
+        pit.set_gate(2, true, 0);
         let resp = pit.tick(5);
-        assert_eq!(pit.out[1], 1);
+        assert_eq!(pit.out[2], 1);
         assert!(resp.i8259_irq.is_none());
 
-        // Reach terminal count (10 clocks after trigger at cycle 5) -> LOW strobe
         let resp2 = pit.tick(15);
-        assert_eq!(pit.out[1], 0);
+        assert_eq!(pit.out[2], 0);
         assert!(resp2.i8259_irq.is_none());
     }
 
     #[test]
     fn mode3_advance_generates_expected_transitions() {
         let mut pc = PitCounter::default();
-        // Mode3, reload=1000, gate ON
+        // Mode3, reload=2000 @ 2.4576MHz => period_ms ≈ 0.814 ms => 10ms ≈ 12.3 periods => ~24 transitions
         let _ = pc.write_control(PitMode::SquareWave);
-        let _ = pc.write_count(1000);
+        let _ = pc.write_count(2000);
         let _ = pc.enable_gate(true);
 
-        // 10ms advance. reload=1000 => period_ms ≈ 0.838 ms => 10/0.838 ≈ 11.9 periods
-        // => expecting ~24 transitions (2 per period)
         let trans = pc.advance(10.0);
         assert!(
             !trans.is_empty(),
@@ -1151,7 +1079,6 @@ mod tests {
             trans
         );
 
-        // Verify monotonic offset_ms
         for i in 1..trans.len() {
             assert!(
                 trans[i].offset_ms > trans[i - 1].offset_ms,
@@ -1168,23 +1095,23 @@ mod tests {
         };
         use crate::types::SAMPLE_RATE;
 
-        let cpu_freq = PIT_BASE_FREQUENCY as u64;
+        let cpu_freq = PIT_PC98_FREQUENCY_10MHZ as u64;
         let mut pit = Pit8253::new();
         pit.cpu_freq = cpu_freq;
         pit.last_cpu_cycles = 0;
 
-        let _ = pit.write(3, 0xB6, 0); // sel=2, rl=3 (LSB+MSB), mode=3
-        let _ = pit.write(2, 0x64, 0); // LSB = 100
-        let trans = pit.write(2, 0x00, 0); // MSB = 0 -> reload = 100 (~11.9 kHz)
+        let _ = pit.write(0x77, 0x76, 0); // sel=1 (BEEP), rl=3 (LSB+MSB), mode=3
+        let _ = pit.write(0x73, 200, 0); // LSB = 200
+        let res = pit.write(0x73, 0x00, 0); // MSB = 0 -> reload = 200 (~12.3 kHz)
 
         let mut spk = PcSpeaker::new();
         spk.select_gate(PC_SPEAKER_USE_TIMER2);
         spk.set_gate_state(PC_SPEAKER_GATE_TIMER2, 1);
         spk.record_direct_event(0, 1, true);
-        spk.add_transitions(&trans);
-        spk.add_transitions(&pit.set_gate(2, true, 0));
+        spk.add_transitions(&res.transitions);
+        spk.add_transitions(&pit.set_gate(1, true, 0));
 
-        let cycles_per_tick = (PIT_BASE_FREQUENCY / SAMPLE_RATE * 50.0) as u64;
+        let cycles_per_tick = (PIT_PC98_FREQUENCY_10MHZ / SAMPLE_RATE * 50.0) as u64;
         let samples_per_tick = cycles_per_tick as f64 / cpu_freq as f64 * SAMPLE_RATE;
 
         for step in 1..=10u64 {
@@ -1219,12 +1146,9 @@ mod tests {
         let _ = pc.write_count(2000); // old_half_ms = 1000 ticks
         let _ = pc.enable_gate(true);
 
-        // Advance partway through the HIGH half-period, then reload with a much shorter period
-        // whose full period (200 ticks) is shorter than old_half_ms (1000 ticks).
         let _ = pc.advance(MS_PER_PIT_TICK * 200.0);
         let _ = pc.write_count(200); // new_period = 200 ticks, new_half = 100 ticks
 
-        // Advance past the HIGH->LOW boundary (800 ticks remaining) + 50 ticks into the LOW half.
         let trans = pc.advance(MS_PER_PIT_TICK * 850.0);
         assert_eq!(
             trans.len(),
@@ -1238,7 +1162,6 @@ mod tests {
         );
         assert!(!pc.output_state, "output_state should be LOW");
 
-        // Advancing another 60 ticks finishes the 100-tick LOW half-period -> LOW->HIGH.
         let trans2 = pc.advance(MS_PER_PIT_TICK * 60.0);
         assert_eq!(
             trans2.len(),
@@ -1252,25 +1175,24 @@ mod tests {
     #[test]
     fn mode3_current_count_and_unlatched_read() {
         let mut pit = make_pit();
-        // Mode 3 on channel 2, reload = 1000
-        setup_channel(&mut pit, 2, 3, 1000);
-        let _ = pit.set_gate(2, true, 0);
+        // Mode 3 on channel 1 (BEEP), reload = 1000
+        setup_channel(&mut pit, 1, 3, 1000);
+        let _ = pit.set_gate(1, true, 0);
 
-        // At t=0, Mode 3 count should be 1000 (not 0)
         assert_eq!(pit.pit_counter.current_count(), 1000);
 
         // Direct read without latch command should return live count (at cycle 100 => 1000 - 200 = 800)
-        let lo = pit.read(2, 100);
-        let hi = pit.read(2, 100);
+        let lo = pit.read(0x73, 100);
+        let hi = pit.read(0x73, 100);
         let live = u16::from_le_bytes([lo, hi]);
         assert_eq!(live, 800);
 
         // Deferred reload while active should not alter current_count before boundary
-        let _ = pit.write(2, (200 & 0xFF) as u8, 100);
-        let _ = pit.write(2, (200 >> 8) as u8, 100);
-        let _ = pit.write(3, 0x80, 100); // latch ch2
-        let lo_l = pit.read(2, 200);
-        let hi_l = pit.read(2, 200);
+        let _ = pit.write(0x73, (200 & 0xFF) as u8, 100);
+        let _ = pit.write(0x73, (200 >> 8) as u8, 100);
+        let _ = pit.write(0x77, 0x40, 100); // latch ch1 (sel=1, rl=0)
+        let lo_l = pit.read(0x73, 200);
+        let hi_l = pit.read(0x73, 200);
         assert_eq!(u16::from_le_bytes([lo_l, hi_l]), 800);
     }
 
@@ -1279,22 +1201,21 @@ mod tests {
         let mut timing = Timing::new();
         timing.set_freq(10_000_000); // V30 10MHz
         let mut pit = Pit8253::new();
-        pit.init_pc98(&mut timing);
+        pit.init(&mut timing);
 
         // ch0 = mode 0, LSB+MSB, reload = 2457 (約 1ms @ 2.4576MHz)
-        let r = pit.write_pc98(0x77, 0x30, 0);
+        let r = pit.write(0x77, 0x30, 0);
         assert!(r.clear_irq0);
-        let _ = pit.write_pc98(0x71, (2457 & 0xFF) as u8, 0);
-        let r2 = pit.write_pc98(0x71, (2457 >> 8) as u8, 0);
+        let _ = pit.write(0x71, (2457 & 0xFF) as u8, 0);
+        let r2 = pit.write(0x71, (2457 >> 8) as u8, 0);
         assert!(r2.clear_irq0);
 
         // 0.5ms (= 5000 CPU cycles)
         let resp1 = pit.tick(5_000);
         assert!(resp1.i8259_irq.is_none());
-        // (2457 - ~1228 = ~1229)
-        let _ = pit.write_pc98(0x77, 0x00, 5_000);
-        let lo = pit.read_pc98(0x71, 5_000);
-        let hi = pit.read_pc98(0x71, 5_000);
+        let _ = pit.write(0x77, 0x00, 5_000);
+        let lo = pit.read(0x71, 5_000);
+        let hi = pit.read(0x71, 5_000);
         let rem = u16::from_le_bytes([lo, hi]);
         assert!(
             rem > 1100 && rem < 1350,
@@ -1311,10 +1232,8 @@ mod tests {
         let mut timing = Timing::new();
         timing.set_freq(10_000_000); // V30 10MHz
         let mut pit = Pit8253::new();
-        pit.init_pc98(&mut timing);
+        pit.init(&mut timing);
 
-        // ch1 default is Mode 3, reload = 1229 (~2000Hz at 2.4576MHz).
-        // Advance 10ms (= 100,000 CPU cycles) -> ~20 periods -> ~40 transitions.
         let resp = pit.tick(100_000);
         assert!(
             resp.transitions.len() >= 36 && resp.transitions.len() <= 44,
@@ -1322,12 +1241,10 @@ mod tests {
             resp.transitions.len()
         );
 
-        // Reprogram ch1 to Mode 3, reload = 2458 (~1000Hz at 2.4576MHz).
-        let _ = pit.write_pc98(0x77, 0x76, 100_000); // sel=1, rl=3, mode=3
-        let _ = pit.write_pc98(0x73, (2458 & 0xFF) as u8, 100_000);
-        let _ = pit.write_pc98(0x73, (2458 >> 8) as u8, 100_000);
+        let _ = pit.write(0x77, 0x76, 100_000); // sel=1, rl=3, mode=3
+        let _ = pit.write(0x73, (2458 & 0xFF) as u8, 100_000);
+        let _ = pit.write(0x73, (2458 >> 8) as u8, 100_000);
 
-        // Advance another 10ms -> ~10 periods -> ~20 transitions.
         let resp2 = pit.tick(200_000);
         assert!(
             resp2.transitions.len() >= 18 && resp2.transitions.len() <= 22,
@@ -1341,17 +1258,16 @@ mod tests {
         let mut timing = Timing::new();
         timing.set_freq(10_000_000);
         let mut pit = Pit8253::new();
-        pit.init_pc98(&mut timing);
+        pit.init(&mut timing);
 
         // Configure ch1 (BEEP) to Mode 0, LSB-only (0x50 -> port 0x77)
-        let _ = pit.write_pc98(0x77, 0x50, 0);
+        let _ = pit.write(0x77, 0x50, 0);
         // Write 100 PIT clocks (~40.69 us = ~407 CPU cycles @ 10MHz) to ch1
-        let r1 = pit.write_pc98(0x73, 100, 1000);
+        let r1 = pit.write(0x73, 100, 1000);
         assert!(r1.transitions.is_empty() || !r1.transitions.last().unwrap().state);
 
         // Write to ch0 (port 0x71) at cycle 1600 (after ch1 expired at ~1407)
-        // Must flush ch1's rising edge at offset ~40.7 us relative to cycle 1000!
-        let r2 = pit.write_pc98(0x71, 0xFF, 1600);
+        let r2 = pit.write(0x71, 0xFF, 1600);
         assert_eq!(r2.transitions.len(), 1);
         assert!(r2.transitions[0].state);
         assert!(

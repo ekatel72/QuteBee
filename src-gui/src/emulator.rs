@@ -34,22 +34,19 @@ pub struct EmulatorRunner {
     audio: Option<CpalAudio>,
     input_processor: InputProcessor,
     mouse_sensitivity: f32,
-    is_pc98: bool,
 }
 
 impl EmulatorRunner {
     pub fn start(cli: &CliOptions, egui_ctx: egui::Context) -> Result<EmulatorRunner> {
         let config_loader = ConfigLoader::load(cli.config_path.as_deref())?;
-        let (machine_config, bios_disk, mouse_sensitivity) = config_loader.into_parts();
+        let (machine_config, mouse_sensitivity) = config_loader.into_parts();
 
         let mut machine = EmuCore::new();
         machine
-            .init_machine_sdl(machine_config, bios_disk)
+            .init_machine(machine_config)
             .map_err(|e| anyhow!("machine init failed: {e}"))?;
 
-        let is_pc98 = machine.is_pc98();
         let mut input_processor = InputProcessor::new();
-        input_processor.set_pc98_mode(is_pc98);
         input_processor.set_max_cycles_per_sec(machine.max_cycles_per_sec());
 
         let mut audio = CpalAudio::new();
@@ -95,7 +92,6 @@ impl EmulatorRunner {
             audio: Some(audio),
             input_processor,
             mouse_sensitivity,
-            is_pc98,
         })
     }
 
@@ -172,10 +168,6 @@ impl EmulatorRunner {
         self.mouse_sensitivity
     }
 
-    pub fn is_pc98(&self) -> bool {
-        self.is_pc98
-    }
-
     fn emulator_thread(
         mut machine: EmuCore,
         running: Arc<AtomicBool>,
@@ -201,12 +193,12 @@ impl EmulatorRunner {
             }
             machine.execute_frame_with_events(&mut local_events);
 
-            let fb = machine.render_screen_sdl();
+            let fb = machine.render_screen();
             *lock_unpoisoned(&latest_frame) = Some(fb);
             emulated_frames.fetch_add(1, Ordering::Release);
             egui_ctx.request_repaint();
 
-            let samples = machine.drain_audio_samples_sdl();
+            let samples = machine.drain_audio_samples();
             audio_ring.write(&samples);
             let current_len = audio_ring.len();
             if current_len < AUDIO_SAMPLES_PER_VIDEO_FRAME {

@@ -2,13 +2,12 @@ use std::mem;
 
 use crate::{
     sync_state::{EmuInputEvent, EmuInputKind},
-    types::{DEFAULT_FREQUENCY, FPS},
+    types::{FPS, PC98_DEFAULT_FREQUENCY},
 };
 
 const KEY_REPEAT_DELAY: u64 = 500;
 const KEY_REPEAT_INTERVAL: u64 = 100;
 
-const MODIFIER_SCAN_CODES: [u8; 4] = [0x1D, 0x2A, 0x36, 0x38]; // LCtrl, LShift, RShift, LAlt
 const PC98_MODIFIER_SCAN_CODES: [u8; 5] = [0x70, 0x71, 0x72, 0x73, 0x74]; // SHIFT, CAPS, KANA, GRPH, CTRL
 
 pub struct InputProcessor {
@@ -16,7 +15,6 @@ pub struct InputProcessor {
     cycles_per_frame: u64,
     current_frame: u64,
     start_ticks: u64,
-    pc98_mode: bool,
     // Store the repeat fire tick. The index should be emu_scan_code.
     keyboard_state: [Option<u64>; 0x80],
     pending_events: Vec<EmuInputEvent>,
@@ -34,11 +32,10 @@ impl Default for InputProcessor {
 impl InputProcessor {
     pub fn new() -> InputProcessor {
         InputProcessor {
-            max_cycles_per_sec: DEFAULT_FREQUENCY,
-            cycles_per_frame: DEFAULT_FREQUENCY / FPS,
+            max_cycles_per_sec: PC98_DEFAULT_FREQUENCY,
+            cycles_per_frame: PC98_DEFAULT_FREQUENCY / FPS,
             current_frame: 1,
             start_ticks: 0,
-            pc98_mode: false,
             keyboard_state: [None; 0x80],
             pending_events: Vec::new(),
             quit_requested: false,
@@ -113,14 +110,9 @@ impl InputProcessor {
 
         // Generate keyboard repeat events
         // Repeat Delay: 0.5 seconds, Repeat Interval: 0.1 seconds
-        let modifiers: &[u8] = if self.pc98_mode {
-            &PC98_MODIFIER_SCAN_CODES
-        } else {
-            &MODIFIER_SCAN_CODES
-        };
         for (code, state) in self.keyboard_state.iter_mut().enumerate() {
             let code = code as u8;
-            if modifiers.contains(&code) {
+            if PC98_MODIFIER_SCAN_CODES.contains(&code) {
                 continue;
             }
             if let Some(fire_tick) = state {
@@ -174,10 +166,6 @@ impl InputProcessor {
         self.debug2_pressed = false;
         pressed
     }
-
-    pub fn set_pc98_mode(&mut self, enabled: bool) {
-        self.pc98_mode = enabled;
-    }
 }
 
 #[cfg(test)]
@@ -185,9 +173,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pc98_mode_repeats_key_a_0x1d_and_skips_pc98_modifiers() {
+    fn pc98_repeats_key_a_0x1d_and_skips_pc98_modifiers() {
         let mut proc = InputProcessor::new();
-        proc.set_pc98_mode(true);
         proc.set_max_cycles_per_sec(10_000_000);
 
         let key_evt = |scan_code: u8, timestamp_ms: u64| EmuInputEvent {
@@ -200,7 +187,7 @@ mod tests {
             y_rel: 0,
         };
 
-        // Press 'A' (0x1D, which is XT LCtrl) and PC-98 CTRL (0x74)
+        // Press 'A' (0x1D) and PC-98 CTRL (0x74)
         proc.update_inputs(vec![key_evt(0x1D, 100), key_evt(0x74, 100)], 116);
         let initial = proc.events();
         assert_eq!(initial.len(), 2);

@@ -17,7 +17,6 @@ use std::sync::atomic::Ordering;
 
 pub const PC_SPEAKER_GATE_TIMER2: u8 = 1;
 pub const PC_SPEAKER_USE_TIMER2: u8 = 1;
-pub const PC_SPEAKER_USE_DIRECT: u8 = 0;
 const PC_SPEAKER_GATE_DIRECT: u8 = 0;
 const POSITIVE_AMPLITUDE: f32 = 0.2f32;
 const NEGATIVE_AMPLITUDE: f32 = -0.2f32;
@@ -499,7 +498,7 @@ impl PcSpeaker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const PIT_BASE_FREQUENCY: f64 = 1_193_182.0;
+    use crate::machine::chipset::pit8253::PIT_PC98_FREQUENCY_10MHZ;
 
     #[test]
     fn impulse_add_and_integrate() {
@@ -551,8 +550,11 @@ mod tests {
     fn tick_generates_samples() {
         let mut spk = PcSpeaker::new();
         spk.last_cpu_cycles = 0;
-        let cpu_freq = PIT_BASE_FREQUENCY as u64;
-        spk.tick((PIT_BASE_FREQUENCY / SAMPLE_RATE) as u64 + 1, cpu_freq);
+        let cpu_freq = PIT_PC98_FREQUENCY_10MHZ as u64;
+        spk.tick(
+            (PIT_PC98_FREQUENCY_10MHZ / SAMPLE_RATE) as u64 + 1,
+            cpu_freq,
+        );
         spk.flush_samples();
         assert!(!spk.drain_samples().is_empty());
     }

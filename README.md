@@ -2,8 +2,17 @@
 
 ## Overview
 
-QuteBee is a NEC PC-9801VX emulator
+QuteBee is a NEC PC-9801VX emulator written in Rust.
 
+## Usage
+
+Place your PC-9801 ROM files (`bios.rom`, `itf.rom`, `font.rom`, optional `sound.rom`) and configure paths in `config.toml`, then run:
+
+```bash
+cargo run --release
+# or specify a config file explicitly:
+cargo run --release -- -c path/to/config.toml
+```
 
 ## License
 

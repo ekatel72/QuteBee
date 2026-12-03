@@ -24,7 +24,6 @@ impl QuteBeeApp {
     fn new(runner: EmulatorRunner) -> Self {
         let mut console = EguiConsole::new();
         console.set_mouse_sensitivity(runner.mouse_sensitivity());
-        console.set_pc98_mode(runner.is_pc98());
         Self { console, runner }
     }
 }
