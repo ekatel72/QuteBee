@@ -40,6 +40,14 @@ enum FdcEvent {
     NextData,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FddDriveStatus {
+    pub inserted: bool,
+    pub path: Option<PathBuf>,
+    pub write_protected: bool,
+    pub dirty: bool,
+}
+
 pub struct Pc98Fdc {
     drives: [Option<FloppyDiskImage>; 4],
     equip: u8,
@@ -190,24 +198,76 @@ impl Pc98Fdc {
         data: Vec<u8>,
         path: Option<PathBuf>,
     ) -> Result<()> {
+        self.insert_disk_with_protect(drive, data, path, false)
+    }
+
+    pub fn insert_disk_with_protect(
+        &mut self,
+        drive: usize,
+        data: Vec<u8>,
+        path: Option<PathBuf>,
+        force_write_protect: bool,
+    ) -> Result<()> {
         if drive >= 4 {
             anyhow::bail!("Invalid PC-98 FDD drive number: {drive}");
         }
-        let img = FloppyDiskImage::from_bytes(data, path)?;
+        let mut img = FloppyDiskImage::from_bytes(data, path)?;
+        if force_write_protect {
+            img.set_write_protected(true);
+        }
+        if let Some(ref mut prev) = self.drives[drive] {
+            prev.flush_to_disk()?;
+        }
         self.drives[drive] = Some(img);
+        self.crcn[drive] = 0;
         self.equip |= 1u8 << drive;
         Ok(())
     }
 
-    #[allow(unused)]
-    pub fn eject_disk(&mut self, drive: usize) {
-        if drive < 4 {
-            self.drives[drive] = None;
+    pub fn eject_disk(&mut self, drive: usize) -> Result<()> {
+        if drive >= 4 {
+            anyhow::bail!("Invalid PC-98 FDD drive number: {drive}");
+        }
+        if let Some(ref mut prev) = self.drives[drive] {
+            prev.flush_to_disk()?;
+        }
+        self.drives[drive] = None;
+        self.crcn[drive] = 0;
+        Ok(())
+    }
+
+    pub fn set_write_protected(&mut self, drive: usize, protected: bool) -> Result<()> {
+        if drive >= 4 {
+            anyhow::bail!("Invalid PC-98 FDD drive number: {drive}");
+        }
+        if let Some(ref mut disk) = self.drives[drive] {
+            disk.set_write_protected(protected);
+        }
+        Ok(())
+    }
+
+    pub fn drive_status(&self, drive: usize) -> FddDriveStatus {
+        match self.drives.get(drive).and_then(|d| d.as_ref()) {
+            Some(disk) => FddDriveStatus {
+                inserted: true,
+                path: disk.path().map(|p| p.to_path_buf()),
+                write_protected: disk.is_write_protected(),
+                dirty: disk.is_dirty(),
+            },
+            None => FddDriveStatus::default(),
         }
     }
 
-    pub fn flush_to_disk(&self) -> Result<()> {
-        for disk in self.drives.iter().flatten() {
+    pub fn drive_statuses(&self) -> [FddDriveStatus; 2] {
+        [self.drive_status(0), self.drive_status(1)]
+    }
+
+    pub fn has_dirty_disk(&self) -> bool {
+        self.drives.iter().flatten().any(|d| d.is_dirty())
+    }
+
+    pub fn flush_to_disk(&mut self) -> Result<()> {
+        for disk in self.drives.iter_mut().flatten() {
             disk.flush_to_disk()?;
         }
         Ok(())
@@ -655,6 +715,10 @@ impl Pc98Fdc {
                 if !self.drive_check(true) {
                     return;
                 }
+                let sector_size = 128usize << (self.n.min(7));
+                if self.bufp < sector_size && sector_size <= self.buf.len() {
+                    self.buf[self.bufp..sector_size].fill(0);
+                }
                 let id = self.current_sector_id();
                 let cyl = self.treg[self.us];
                 let mfm = self.mf != 0;
@@ -951,5 +1015,66 @@ mod tests {
         let res: Vec<u8> = (0..7).map(|_| fdc.read_port(0x92, 0x3E)).collect();
         assert_eq!(res, vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x03]);
         assert_eq!(fdc.read_port(0x90, 0x3E), 0x80);
+    }
+
+    #[test]
+    fn fdc_write_data_dma_readback_and_write_protect() {
+        let mut fdc = Pc98Fdc::new();
+        fdc.insert_disk(0, make_fdi_with_pattern(), None).unwrap();
+
+        // Write Data (MFM, cmd=0x45): C=0, H=0, R=2, N=3, EOT=8, GPL=0x35, DTL=0xFF
+        fdc.write_port(0x94, 0x18); // DMA enable + Motor ON
+        for b in [0x45u8, 0x00, 0x00, 0x00, 0x02, 0x03, 0x08, 0x35, 0xFF] {
+            fdc.write_port(0x92, b);
+        }
+        assert!(fdc.dma_ready());
+
+        for i in 0..1024usize {
+            if i == 1023 {
+                fdc.set_tc();
+            }
+            fdc.dma_write_byte((i ^ 0xA5) as u8);
+        }
+        assert!(!fdc.dma_ready());
+        assert_eq!(fdc.take_irq_schedule(), Some(FDC_IRQ_1MB));
+        assert!(fdc.has_dirty_disk());
+
+        // 7-byte success result phase (ST0=0, ST1=0, ST2=0)
+        let res: Vec<u8> = (0..7).map(|_| fdc.read_port(0x92, 0x3E)).collect();
+        assert_eq!(&res[0..3], &[0x00, 0x00, 0x00]);
+
+        // Read back sector R=2 and verify written payload
+        for b in [0x46u8, 0x00, 0x00, 0x00, 0x02, 0x03, 0x08, 0x35, 0xFF] {
+            fdc.write_port(0x92, b);
+        }
+        let mut readback = vec![0u8; 1024];
+        for (i, slot) in readback.iter_mut().enumerate() {
+            if i == 1023 {
+                fdc.set_tc();
+            }
+            *slot = fdc.dma_read_byte();
+        }
+        let _ = fdc.take_irq_schedule();
+        for _ in 0..7 {
+            let _ = fdc.read_port(0x92, 0x3E);
+        }
+        for (i, &b) in readback.iter().enumerate() {
+            assert_eq!(b, (i ^ 0xA5) as u8);
+        }
+
+        // Enable write protection -> ST3 bit6 set & Write Data returns ST1 NW (0x02)
+        fdc.set_write_protected(0, true).unwrap();
+        fdc.write_port(0x92, 0x04); // Sense Device Status
+        fdc.write_port(0x92, 0x00);
+        let st3 = fdc.read_port(0x92, 0x3E);
+        assert_ne!(st3 & 0x40, 0);
+
+        for b in [0x45u8, 0x00, 0x00, 0x00, 0x02, 0x03, 0x08, 0x35, 0xFF] {
+            fdc.write_port(0x92, b);
+        }
+        assert!(!fdc.dma_ready());
+        let err_res: Vec<u8> = (0..7).map(|_| fdc.read_port(0x92, 0x3E)).collect();
+        assert_ne!(err_res[0] & 0x40, 0); // IC0 abnormal termination
+        assert_ne!(err_res[1] & 0x02, 0); // ST1 NW (Not Writable)
     }
 }

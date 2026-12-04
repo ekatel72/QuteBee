@@ -20,6 +20,7 @@ const PC98_GRAM_E_START: usize = 0xE0000;
 const PC98_GRAM_E_SIZE: usize = 0x08000;
 const PC98_BIOS_START: usize = 0xE8000;
 const PC98_ITF_START: usize = 0xF8000;
+const PC98_DEFAULT_MEMSW: [u8; 8] = [0x48, 0x05, 0x04, 0x00, 0x01, 0x00, 0x00, 0x6E];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MemoryError {
@@ -93,7 +94,6 @@ impl MemoryMap {
         self.register_ram(0x00000, 0xA0000);
         // 0xA0000-0xA3FFF: TVRAM (text 0xA0000-0xA1FFF + attr 0xA2000-0xA3FFF)
         self.register_ram(0xA0000, 0x04000);
-        const PC98_DEFAULT_MEMSW: [u8; 8] = [0x48, 0x05, 0x04, 0x00, 0x01, 0x00, 0x00, 0x6E];
         for (i, &val) in PC98_DEFAULT_MEMSW.iter().enumerate() {
             self.memory[0xA3FE2 + i * 4] = val;
         }
@@ -108,6 +108,23 @@ impl MemoryMap {
         self.analog_16color = false;
         self.msw_accessable = false;
         self.sound_rom = None;
+    }
+
+    /// Reset RAM/TVRAM and bank flags while keeping loaded BIOS/ITF/Sound ROMs.
+    /// - `hard == false` (Soft Reset): preserves battery-backed Memory Switch (`0xA3FE0..0xA4000`).
+    /// - `hard == true` (Hard Reset): restores `PC98_DEFAULT_MEMSW`.
+    pub fn reset(&mut self, hard: bool) {
+        // Clear 640KB conventional RAM and TVRAM (text + attr before MSW)
+        self.memory[0x00000..PC98_MSW_START].fill(0);
+        if hard {
+            self.memory[PC98_MSW_START..PC98_TVRAM_END].fill(0);
+            for (i, &val) in PC98_DEFAULT_MEMSW.iter().enumerate() {
+                self.memory[0xA3FE2 + i * 4] = val;
+            }
+        }
+        self.itf_bank = true;
+        self.analog_16color = false;
+        self.msw_accessable = false;
     }
 
     pub fn set_itf_bank(&mut self, enable: bool) {

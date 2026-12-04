@@ -94,6 +94,14 @@ impl Pc98Sound86 {
         self.sample_buffer.clear();
     }
 
+    pub fn reset_keep_samples(&mut self, has_adpcm: bool, cpu_freq_hz: u64) {
+        self.opna.reset(has_adpcm, self.irq);
+        self.pcm86.reset(cpu_freq_hz);
+        self.last_audio_cycle = 0;
+        self.sample_frac = 0.0;
+        self.sample_buffer.clear();
+    }
+
     pub fn on_reset_cycles(&mut self, cpu_cycles: u64) {
         if cpu_cycles < self.last_audio_cycle {
             self.last_audio_cycle = cpu_cycles;

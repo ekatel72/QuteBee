@@ -8,6 +8,12 @@ use crate::{speed_control::SpeedControl, types::PC98_DEFAULT_SPEED};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResetKind {
+    Soft,
+    Hard,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pc98FddImage {
     pub data: Vec<u8>,

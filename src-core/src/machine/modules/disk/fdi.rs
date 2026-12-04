@@ -6,7 +6,7 @@
 use crate::types::generate_temp_path_in;
 use anyhow::{bail, Context, Result};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const D88_HEADER_MIN: usize = 0x2B0; // 32B header + 164 * 4B track table
 const D88_MAX_TRACKS: usize = 164;
@@ -267,6 +267,18 @@ impl FloppyDiskImage {
 
     pub fn is_write_protected(&self) -> bool {
         self.write_protected
+    }
+
+    pub fn set_write_protected(&mut self, protected: bool) {
+        self.write_protected = protected;
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
     }
 
     fn media_matches(&self, ctrl_media: DiskMediaType) -> bool {
@@ -530,7 +542,7 @@ impl FloppyDiskImage {
         self.write_sector(cyl, head, id, mfm, ctrl_media, &buf)
     }
 
-    pub fn flush_to_disk(&self) -> Result<()> {
+    pub fn flush_to_disk(&mut self) -> Result<()> {
         if !self.dirty {
             return Ok(());
         }
@@ -545,6 +557,7 @@ impl FloppyDiskImage {
             let _ = fs::remove_file(&tmp);
             format!("Failed to replace FDD image: {}", path.display())
         })?;
+        self.dirty = false;
         Ok(())
     }
 }
@@ -625,5 +638,47 @@ mod tests {
             .unwrap();
         assert_eq!(b_fdi, b_d88);
         assert_eq!(&b_fdi[3..11], b"NEC 2.00");
+    }
+
+    #[test]
+    fn write_protect_toggle_and_flush_persists_fdi_and_clears_dirty() {
+        let tmp_path = generate_temp_path_in(&std::env::temp_dir(), "fdi_flush_test");
+        let initial = make_synthetic_fdi_2hd();
+        fs::write(&tmp_path, &initial).unwrap();
+
+        let mut img = FloppyDiskImage::from_bytes(initial, Some(tmp_path.clone())).unwrap();
+        let id = SectorId {
+            c: 0,
+            h: 0,
+            r: 2,
+            n: 3,
+        };
+        let payload = [0x5Au8; 1024];
+
+        // Write protect blocks writes
+        img.set_write_protected(true);
+        assert_eq!(
+            img.write_sector(0, 0, id, true, DiskMediaType::Disk2HD, &payload),
+            Err(FddError::WriteProtected)
+        );
+        assert!(!img.is_dirty());
+
+        // Unprotect, write, flush, and reload from host file
+        img.set_write_protected(false);
+        img.write_sector(0, 0, id, true, DiskMediaType::Disk2HD, &payload)
+            .unwrap();
+        assert!(img.is_dirty());
+
+        img.flush_to_disk().unwrap();
+        assert!(!img.is_dirty());
+
+        let reloaded_bytes = fs::read(&tmp_path).unwrap();
+        let _ = fs::remove_file(&tmp_path);
+        let reloaded = FloppyDiskImage::from_bytes(reloaded_bytes, None).unwrap();
+        let mut verify = [0u8; 1024];
+        reloaded
+            .read_sector(0, 0, id, true, DiskMediaType::Disk2HD, &mut verify)
+            .unwrap();
+        assert_eq!(verify, payload);
     }
 }

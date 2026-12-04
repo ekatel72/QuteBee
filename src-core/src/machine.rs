@@ -10,6 +10,6 @@ mod pc98_tests;
 mod ports;
 mod timing;
 
-pub use machine_definition::{Machine, MachineConfig, Pc98Config, Pc98FddImage};
+pub use machine_definition::{Machine, MachineConfig, Pc98Config, Pc98FddImage, ResetKind};
 pub use ports::PortsCalleeId;
 pub use timing::Timing;

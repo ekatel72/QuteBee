@@ -507,6 +507,11 @@ impl Cpu {
         self.skip_intr = false;
     }
 
+    pub fn hard_reset(&mut self) {
+        self.reset();
+        self.cycles = 0;
+    }
+
     pub fn step_ip(&mut self, x: u16) {
         self.ip = self.ip.wrapping_add(x);
     }

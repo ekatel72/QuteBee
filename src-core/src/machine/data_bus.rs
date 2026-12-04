@@ -23,7 +23,7 @@ use crate::{
                 pc98_sound86::{Pc98Sound86, Sound86Action, TimerUpdate},
                 pcspeaker::{PcSpeaker, PC_SPEAKER_GATE_TIMER2, PC_SPEAKER_USE_TIMER2},
             },
-            disk::fdc::Pc98Fdc,
+            disk::fdc::{FddDriveStatus, Pc98Fdc},
             input::pc98_kbd::{Pc98KbdAction, Pc98Keyboard},
             input::pc98_mouse::Pc98Mouse,
             video::{
@@ -63,6 +63,8 @@ pub struct DataBus {
     pc98_mouse_timer_id: Option<u32>,
     pc98_sound86: Pc98Sound86,
     pc98_sound86_enabled: bool,
+    pc98_sound86_adpcm: bool,
+    initial_dipsw: [u8; 3],
     pc98_opna_timer_a_id: Option<u32>,
     pc98_opna_timer_b_id: Option<u32>,
     pc98_pcm86_timer_id: Option<u32>,
@@ -92,6 +94,8 @@ impl DataBus {
             pc98_mouse_timer_id: None,
             pc98_sound86: Pc98Sound86::new(),
             pc98_sound86_enabled: false,
+            pc98_sound86_adpcm: false,
+            initial_dipsw: PC98_DEFAULT_DIPSW,
             pc98_opna_timer_a_id: None,
             pc98_opna_timer_b_id: None,
             pc98_pcm86_timer_id: None,
@@ -130,12 +134,46 @@ impl DataBus {
         self.pc98_fdc.insert_disk(drive_num, data, path)
     }
 
-    pub fn flush_pc98_fdc_to_disk(&self) -> Result<()> {
+    pub fn pc98_fdc_insert_with_protect(
+        &mut self,
+        drive_num: usize,
+        data: Vec<u8>,
+        path: Option<PathBuf>,
+        force_write_protect: bool,
+    ) -> Result<()> {
+        self.pc98_fdc
+            .insert_disk_with_protect(drive_num, data, path, force_write_protect)
+    }
+
+    pub fn pc98_fdc_eject(&mut self, drive_num: usize) -> Result<()> {
+        self.pc98_fdc.eject_disk(drive_num)
+    }
+
+    pub fn pc98_fdc_set_write_protected(
+        &mut self,
+        drive_num: usize,
+        protected: bool,
+    ) -> Result<()> {
+        self.pc98_fdc.set_write_protected(drive_num, protected)
+    }
+
+    pub fn pc98_fdd_statuses(&self) -> [FddDriveStatus; 2] {
+        self.pc98_fdc.drive_statuses()
+    }
+
+    pub fn has_dirty_pc98_fdc(&self) -> bool {
+        self.pc98_fdc.has_dirty_disk()
+    }
+
+    pub fn flush_pc98_fdc_to_disk(&mut self) -> Result<()> {
         self.pc98_fdc.flush_to_disk()
     }
 
     pub fn init(&mut self, config: &MachineConfig) {
         self.ports.clear();
+        self.timing.clear_timers();
+        self.initial_dipsw = config.pc98.dipsw;
+        self.pc98_sound86_adpcm = config.pc98.sound86_adpcm;
 
         let bios_data = config
             .pc98
@@ -164,13 +202,7 @@ impl DataBus {
         self.pc98_sys.reset(config.pc98.dipsw);
         self.pc98_kbd.reset();
         self.pc98_mouse.reset();
-        self.pcspeaker = PcSpeaker::new();
-        self.pcspeaker
-            .set_volume(Self::pc98_beep_volume(self.pc98_sys.dipsw.beep_vol));
-        self.pcspeaker.select_gate(PC_SPEAKER_USE_TIMER2);
-        self.pcspeaker.set_gate_state(PC_SPEAKER_GATE_TIMER2, 1);
-        self.pcspeaker.reset_muted();
-        self.pcspeaker.set_output_filter_enabled(true);
+        self.reset_pcspeaker_state();
 
         if let Some(ref img) = config.pc98.fd0_data {
             self.pc98_fdc
@@ -183,49 +215,7 @@ impl DataBus {
                 .expect("Failed to mount PC-98 fd1 image");
         }
 
-        let vsync_timer = Timer {
-            interval: 564,
-            previous: 0,
-            callee_id: TimerCalleeId::Pc98Vsync,
-            enabled: true,
-            hz: 0,
-        };
-        let vsync_id = self.timing.add_timer(vsync_timer);
-        self.timing
-            .update_interval_freq(vsync_id, PC98_VSYNC_TICK_HZ);
-
-        let fdc_timer = Timer {
-            interval: 1000,
-            previous: 0,
-            callee_id: TimerCalleeId::Pc98FdcInt,
-            enabled: false,
-            hz: 0,
-        };
-        let fdc_timer_id = self.timing.add_timer(fdc_timer);
-        self.timing
-            .update_interval(fdc_timer_id, PC98_FDC_INT_DELAY_CYCLES);
-        self.pc98_fdc_timer_id = Some(fdc_timer_id);
-
-        let kbd_timer = Timer {
-            interval: 1920,
-            previous: 0,
-            callee_id: TimerCalleeId::Pc98Kbd,
-            enabled: false,
-            hz: 0,
-        };
-        let kbd_timer_id = self.timing.add_timer(kbd_timer);
-        self.timing
-            .update_interval_freq(kbd_timer_id, PC98_KBD_XFER_HZ);
-        self.pc98_kbd_timer_id = Some(kbd_timer_id);
-
-        let mouse_timer_id = self.timing.add_timer(Timer {
-            interval: 120, // interpreted as Hz by add_timer
-            previous: 0,
-            callee_id: TimerCalleeId::Pc98Mouse,
-            enabled: true,
-            hz: 0,
-        });
-        self.pc98_mouse_timer_id = Some(mouse_timer_id);
+        self.register_pc98_base_timers();
 
         self.ports.register_ports(
             DualPic8259::PC98_PORTS,
@@ -358,30 +348,7 @@ impl DataBus {
                 &config.pc98.rhythm_wavs,
                 self.timing.freq(),
             );
-            let opna_ta_id = self.timing.add_timer(Timer {
-                interval: 1000,
-                previous: 0,
-                callee_id: TimerCalleeId::Pc98OpnaTimerA,
-                enabled: false,
-                hz: 0,
-            });
-            let opna_tb_id = self.timing.add_timer(Timer {
-                interval: 1000,
-                previous: 0,
-                callee_id: TimerCalleeId::Pc98OpnaTimerB,
-                enabled: false,
-                hz: 0,
-            });
-            let pcm86_id = self.timing.add_timer(Timer {
-                interval: 1000,
-                previous: 0,
-                callee_id: TimerCalleeId::Pc98Pcm86Irq,
-                enabled: false,
-                hz: 0,
-            });
-            self.pc98_opna_timer_a_id = Some(opna_ta_id);
-            self.pc98_opna_timer_b_id = Some(opna_tb_id);
-            self.pc98_pcm86_timer_id = Some(pcm86_id);
+            self.register_pc98_sound86_timers();
 
             self.ports.register_ports(
                 Pc98Sound86::OPNA_PORTS,
@@ -398,6 +365,46 @@ impl DataBus {
             self.pc98_opna_timer_b_id = None;
             self.pc98_pcm86_timer_id = None;
         }
+    }
+
+    /// System reset (ITF reboot) preserving mounted ROMs, font, rhythm WAVs, and FDD media.
+    /// Flushes dirty floppy writes before resetting hardware state.
+    pub fn reset(&mut self, hard: bool) -> Result<()> {
+        self.pc98_fdc.flush_to_disk()?;
+
+        let dipsw = if hard {
+            self.initial_dipsw
+        } else {
+            self.pc98_sys.dipsw.sw
+        };
+
+        self.timing.clear_timers();
+        self.mem_map.reset(hard);
+        self.pc98_video.reset(&dipsw);
+        self.pic_pc98.init();
+        self.pit8253.init(&mut self.timing);
+        self.i8237.init();
+        self.sysport_pc98.reset();
+        self.printer_pc98.reset();
+        self.upd4990.reset();
+        self.pc98_sys.reset(dipsw);
+        self.pc98_kbd.reset();
+        self.pc98_mouse.reset();
+        self.pc98_fdc.reset();
+        self.reset_pcspeaker_state();
+        self.register_pc98_base_timers();
+
+        if self.pc98_sound86_enabled {
+            self.pc98_sound86
+                .reset_keep_samples(self.pc98_sound86_adpcm, self.timing.freq());
+            self.register_pc98_sound86_timers();
+        } else {
+            self.pc98_opna_timer_a_id = None;
+            self.pc98_opna_timer_b_id = None;
+            self.pc98_pcm86_timer_id = None;
+        }
+        self.last_pit_cpu_cycles = 0;
+        Ok(())
     }
 
     pub fn render_screen(&mut self) {
@@ -808,6 +815,86 @@ impl DataBus {
     pub fn pc98_key_event(&mut self, scan_code: u8, pressed: bool) {
         let action = self.pc98_kbd.key_event(scan_code, pressed);
         self.apply_pc98_kbd_action(action);
+    }
+
+    fn reset_pcspeaker_state(&mut self) {
+        self.pcspeaker = PcSpeaker::new();
+        self.pcspeaker
+            .set_volume(Self::pc98_beep_volume(self.pc98_sys.dipsw.beep_vol));
+        self.pcspeaker.select_gate(PC_SPEAKER_USE_TIMER2);
+        self.pcspeaker.set_gate_state(PC_SPEAKER_GATE_TIMER2, 1);
+        self.pcspeaker.reset_muted();
+        self.pcspeaker.set_output_filter_enabled(true);
+    }
+
+    fn register_pc98_base_timers(&mut self) {
+        let vsync_id = self.timing.add_timer(Timer {
+            interval: 564,
+            previous: 0,
+            callee_id: TimerCalleeId::Pc98Vsync,
+            enabled: true,
+            hz: 0,
+        });
+        self.timing
+            .update_interval_freq(vsync_id, PC98_VSYNC_TICK_HZ);
+
+        let fdc_timer_id = self.timing.add_timer(Timer {
+            interval: 1000,
+            previous: 0,
+            callee_id: TimerCalleeId::Pc98FdcInt,
+            enabled: false,
+            hz: 0,
+        });
+        self.timing
+            .update_interval(fdc_timer_id, PC98_FDC_INT_DELAY_CYCLES);
+        self.pc98_fdc_timer_id = Some(fdc_timer_id);
+
+        let kbd_timer_id = self.timing.add_timer(Timer {
+            interval: 1920,
+            previous: 0,
+            callee_id: TimerCalleeId::Pc98Kbd,
+            enabled: false,
+            hz: 0,
+        });
+        self.timing
+            .update_interval_freq(kbd_timer_id, PC98_KBD_XFER_HZ);
+        self.pc98_kbd_timer_id = Some(kbd_timer_id);
+
+        let mouse_timer_id = self.timing.add_timer(Timer {
+            interval: 120,
+            previous: 0,
+            callee_id: TimerCalleeId::Pc98Mouse,
+            enabled: true,
+            hz: 0,
+        });
+        self.pc98_mouse_timer_id = Some(mouse_timer_id);
+    }
+
+    fn register_pc98_sound86_timers(&mut self) {
+        let opna_ta_id = self.timing.add_timer(Timer {
+            interval: 1000,
+            previous: 0,
+            callee_id: TimerCalleeId::Pc98OpnaTimerA,
+            enabled: false,
+            hz: 0,
+        });
+        let opna_tb_id = self.timing.add_timer(Timer {
+            interval: 1000,
+            previous: 0,
+            callee_id: TimerCalleeId::Pc98OpnaTimerB,
+            enabled: false,
+            hz: 0,
+        });
+        let pcm86_id = self.timing.add_timer(Timer {
+            interval: 1000,
+            previous: 0,
+            callee_id: TimerCalleeId::Pc98Pcm86Irq,
+            enabled: false,
+            hz: 0,
+        });
+        self.pc98_opna_timer_a_id = Some(opna_ta_id);
+        self.pc98_opna_timer_b_id = Some(opna_tb_id);
+        self.pc98_pcm86_timer_id = Some(pcm86_id);
     }
 
     fn apply_pc98_sound86_timer(&mut self, timer_id: Option<u32>, upd: TimerUpdate) {

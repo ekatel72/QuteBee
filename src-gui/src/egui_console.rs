@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+use crate::emulator::EmuStatusSnapshot;
 use eframe::egui::{
     self, Color32, ColorImage, PointerButton, Pos2, Rect, TextureHandle, TextureOptions, Vec2,
 };
+use qutebee_core::emu_api::FddDriveStatus;
 use qutebee_core::sync_state::{EmuInputEvent, EmuInputKind, FrameBuffer};
 use std::time::Instant;
 
@@ -14,6 +16,18 @@ const FPS_WINDOW: usize = 30;
 const MOUSE_REL_MIN: f32 = -128.0;
 const MOUSE_REL_MAX: f32 = 127.0;
 const DEFAULT_MOUSE_SENSITIVITY: f32 = 0.55;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MenuAction {
+    ResetSoft,
+    ResetHard,
+    Exit,
+    OpenFloppy(usize),
+    EjectFloppy(usize),
+    ToggleWriteProtect { drive: usize, protected: bool },
+    FlushFloppies,
+    DismissError,
+}
 
 fn convert_argb_to_rgba(fb: &FrameBuffer, dst: &mut [Color32]) {
     let width = fb.width as usize;
@@ -67,18 +81,54 @@ impl EguiConsole {
         }
     }
 
-    pub fn draw_top_bar(&self, ui: &mut egui::Ui) {
+    pub fn draw_top_bar(&self, ui: &mut egui::Ui, status: &EmuStatusSnapshot) -> Vec<MenuAction> {
+        let mut actions = Vec::new();
         egui::Panel::top(TOP_BAR_ID).show(ui, |ui| {
             ui.add_enabled_ui(!self.grabbed(), |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(&self.base_title);
-                    // Future controls slot (P5/P9): FDD image selector, reset, volume, etc.
+                egui::MenuBar::new().ui(ui, |ui| {
+                    ui.menu_button("File", |ui| {
+                        let any_dirty = status.fdd.iter().any(|d| d.dirty);
+                        if ui
+                            .add_enabled(any_dirty, egui::Button::new("Save Disk Changes"))
+                            .clicked()
+                        {
+                            actions.push(MenuAction::FlushFloppies);
+                        }
+                        ui.separator();
+                        if ui.button("Exit").clicked() {
+                            actions.push(MenuAction::Exit);
+                        }
+                    });
+
+                    ui.menu_button("Emulate", |ui| {
+                        if ui.button("Soft Reset").clicked() {
+                            actions.push(MenuAction::ResetSoft);
+                        }
+                        if ui.button("Hard Reset").clicked() {
+                            actions.push(MenuAction::ResetHard);
+                        }
+                    });
+
+                    Self::draw_fdd_menu(ui, 0, "FDD1 (A:)", &status.fdd[0], &mut actions);
+                    Self::draw_fdd_menu(ui, 1, "FDD2 (B:)", &status.fdd[1], &mut actions);
+
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(self.status_text());
                     });
                 });
             });
+
+            if let Some(ref err) = status.last_error {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.colored_label(Color32::from_rgb(235, 95, 85), err);
+                    if ui.small_button("Dismiss").clicked() {
+                        actions.push(MenuAction::DismissError);
+                    }
+                });
+            }
         });
+        actions
     }
 
     pub fn draw_screen(&mut self, ui: &mut egui::Ui) {
@@ -97,9 +147,14 @@ impl EguiConsole {
         let scale = (available.x / tex_size.x).min(available.y / tex_size.y);
         let display_size = tex_size * scale;
 
-        let image = egui::Image::new(texture).fit_to_exact_size(display_size);
+        let image = egui::Image::new(texture)
+            .fit_to_exact_size(display_size)
+            .sense(egui::Sense::click());
         let painted = ui.centered_and_justified(|ui| ui.add(image));
         self.display_rect = Some(painted.inner.rect);
+        if !self.grabbed && painted.inner.clicked_by(PointerButton::Primary) {
+            self.set_grabbed(ui.ctx(), true);
+        }
     }
 
     pub fn update_framebuffer(&mut self, ctx: &egui::Context, fb: FrameBuffer) {
@@ -205,7 +260,7 @@ impl EguiConsole {
             ));
         }
 
-        for (pos, button, pressed, modifiers) in raw_buttons {
+        for (_pos, button, pressed, modifiers) in raw_buttons {
             if self.grabbed {
                 let ungrab = pressed
                     && ((button == PointerButton::Primary && modifiers.ctrl && modifiers.alt)
@@ -222,11 +277,6 @@ impl EguiConsole {
                 if let Some(kind) = kind {
                     events.push(Self::emu_event(kind, 0, pressed, timestamp_ms));
                 }
-            } else if button == PointerButton::Primary
-                && pressed
-                && self.display_rect.is_some_and(|rect| rect.contains(pos))
-            {
-                self.set_grabbed(ctx, true);
             }
         }
 
@@ -351,6 +401,57 @@ impl EguiConsole {
             x_rel: 0,
             y_rel: 0,
         }
+    }
+
+    fn draw_fdd_menu(
+        ui: &mut egui::Ui,
+        drive: usize,
+        label: &str,
+        info: &FddDriveStatus,
+        actions: &mut Vec<MenuAction>,
+    ) {
+        ui.menu_button(label, |ui| {
+            let file_label = match info.path.as_ref() {
+                Some(path) => {
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("(unnamed)");
+                    if info.dirty {
+                        format!("{name} *")
+                    } else {
+                        name.to_string()
+                    }
+                }
+                None if info.inserted => "(In-memory image)".to_string(),
+                None => "(Empty)".to_string(),
+            };
+            let lbl = ui.add(egui::Label::new(egui::RichText::new(file_label).italics()));
+            if let Some(ref path) = info.path {
+                lbl.on_hover_text(path.display().to_string());
+            }
+            ui.separator();
+
+            if ui.button("Open...").clicked() {
+                actions.push(MenuAction::OpenFloppy(drive));
+            }
+            if ui
+                .add_enabled(info.inserted, egui::Button::new("Eject"))
+                .clicked()
+            {
+                actions.push(MenuAction::EjectFloppy(drive));
+            }
+            ui.separator();
+
+            let mut wp = info.write_protected;
+            let resp = ui.add_enabled(info.inserted, egui::Checkbox::new(&mut wp, "Write Protect"));
+            if resp.changed() {
+                actions.push(MenuAction::ToggleWriteProtect {
+                    drive,
+                    protected: wp,
+                });
+            }
+        });
     }
 
     /// Translate host `egui::Key` to NEC PC-9801 make scan code (0x00..=0x74).

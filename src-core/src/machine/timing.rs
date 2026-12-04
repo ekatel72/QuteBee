@@ -40,6 +40,14 @@ impl Timing {
         }
     }
 
+    pub fn clear_timers(&mut self) {
+        self.timers.clear();
+        self.pending_callees.clear();
+        self.cpu_cycles = 0;
+        self.remaining_cpu_cycles = 0;
+        self.next_fire_cycle = u64::MAX;
+    }
+
     pub fn reset_cycles(&mut self, cpu_cycles: u64) {
         self.cpu_cycles = cpu_cycles;
         let v = self.frequency_hz / FPS;

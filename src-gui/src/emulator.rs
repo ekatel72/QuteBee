@@ -5,29 +5,62 @@ use crate::config::ConfigLoader;
 use crate::cpal_audio::{AudioRingBuffer, CpalAudio};
 use anyhow::{anyhow, Result};
 use eframe::egui;
-use qutebee_core::emu_api::EmuCore;
+use qutebee_core::emu_api::{EmuCore, FddDriveStatus, ResetKind};
 use qutebee_core::input_adapter::InputProcessor;
 use qutebee_core::sync_state::{EmuInputEvent, EmuInputKind, FrameBuffer};
 use qutebee_core::types::{AUDIO_SAMPLES_PER_VIDEO_FRAME, FPS};
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
+    mpsc::{self, Receiver, Sender},
     Arc, Mutex, MutexGuard,
 };
 use std::thread;
 use std::time::{Duration, Instant};
 
 const EMU_THREAD_NAME: &str = "qutebee-emu";
+const AUTO_FLUSH_DELAY: Duration = Duration::from_secs(1);
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|err| err.into_inner())
 }
 
+pub enum EmuCommand {
+    InsertFloppy {
+        drive: usize,
+        path: PathBuf,
+        data: Vec<u8>,
+        write_protected: bool,
+    },
+    EjectFloppy {
+        drive: usize,
+    },
+    SetFloppyWriteProtect {
+        drive: usize,
+        protected: bool,
+    },
+    FlushFloppies,
+    Reset(ResetKind),
+    /// Placeholder for P13 live settings application (clock/volume/etc.).
+    #[allow(dead_code)]
+    ApplySettings,
+    Shutdown,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EmuStatusSnapshot {
+    pub fdd: [FddDriveStatus; 2],
+    pub last_error: Option<String>,
+}
+
 pub struct EmulatorRunner {
     emu_thread: Option<thread::JoinHandle<()>>,
     running: Arc<AtomicBool>,
+    cmd_tx: Sender<EmuCommand>,
     input_events: Arc<Mutex<VecDeque<EmuInputEvent>>>,
     latest_frame: Arc<Mutex<Option<FrameBuffer>>>,
+    status: Arc<Mutex<EmuStatusSnapshot>>,
     emulated_frames: Arc<AtomicU64>,
     last_input_frame: u64,
     pending_raw_events: Vec<EmuInputEvent>,
@@ -46,6 +79,11 @@ impl EmulatorRunner {
             .init_machine(machine_config)
             .map_err(|e| anyhow!("machine init failed: {e}"))?;
 
+        let initial_status = EmuStatusSnapshot {
+            fdd: machine.fdd_statuses(),
+            last_error: None,
+        };
+
         let mut input_processor = InputProcessor::new();
         input_processor.set_max_cycles_per_sec(machine.max_cycles_per_sec());
 
@@ -56,14 +94,17 @@ impl EmulatorRunner {
         let audio_ring = audio.ring.clone();
 
         let running = Arc::new(AtomicBool::new(true));
+        let (cmd_tx, cmd_rx) = mpsc::channel::<EmuCommand>();
         let input_events = Arc::new(Mutex::new(VecDeque::<EmuInputEvent>::new()));
         let latest_frame = Arc::new(Mutex::new(None::<FrameBuffer>));
+        let status = Arc::new(Mutex::new(initial_status));
         let emulated_frames = Arc::new(AtomicU64::new(0));
 
         let emu_thread = {
             let running = running.clone();
             let input_events = input_events.clone();
             let latest_frame = latest_frame.clone();
+            let status = status.clone();
             let emulated_frames = emulated_frames.clone();
             let egui_ctx = egui_ctx.clone();
             thread::Builder::new()
@@ -72,8 +113,10 @@ impl EmulatorRunner {
                     Self::emulator_thread(
                         machine,
                         running,
+                        cmd_rx,
                         input_events,
                         latest_frame,
+                        status,
                         emulated_frames,
                         audio_ring,
                         egui_ctx,
@@ -84,8 +127,10 @@ impl EmulatorRunner {
         Ok(EmulatorRunner {
             emu_thread: Some(emu_thread),
             running,
+            cmd_tx,
             input_events,
             latest_frame,
+            status,
             emulated_frames,
             last_input_frame: 0,
             pending_raw_events: Vec::new(),
@@ -93,6 +138,51 @@ impl EmulatorRunner {
             input_processor,
             mouse_sensitivity,
         })
+    }
+
+    pub fn send_command(&self, cmd: EmuCommand) {
+        if let Err(err) = self.cmd_tx.send(cmd) {
+            log::warn!("Failed to deliver command to emulator thread: {err}");
+        }
+    }
+
+    pub fn insert_floppy(&self, drive: usize, path: PathBuf, data: Vec<u8>, write_protected: bool) {
+        self.send_command(EmuCommand::InsertFloppy {
+            drive,
+            path,
+            data,
+            write_protected,
+        });
+    }
+
+    pub fn eject_floppy(&self, drive: usize) {
+        self.send_command(EmuCommand::EjectFloppy { drive });
+    }
+
+    pub fn set_floppy_write_protect(&self, drive: usize, protected: bool) {
+        self.send_command(EmuCommand::SetFloppyWriteProtect { drive, protected });
+    }
+
+    pub fn flush_floppies(&self) {
+        self.send_command(EmuCommand::FlushFloppies);
+    }
+
+    pub fn reset(&mut self, kind: ResetKind) {
+        self.pending_raw_events.clear();
+        lock_unpoisoned(&self.input_events).clear();
+        self.send_command(EmuCommand::Reset(kind));
+    }
+
+    pub fn status_snapshot(&self) -> EmuStatusSnapshot {
+        lock_unpoisoned(&self.status).clone()
+    }
+
+    pub fn clear_last_error(&self) {
+        lock_unpoisoned(&self.status).last_error = None;
+    }
+
+    pub fn set_last_error(&self, msg: String) {
+        lock_unpoisoned(&self.status).last_error = Some(msg);
     }
 
     pub fn push_inputs(&mut self, events: Vec<EmuInputEvent>, end_ticks_ms: u64) {
@@ -151,6 +241,7 @@ impl EmulatorRunner {
     }
 
     pub fn shutdown(&mut self) {
+        let _ = self.cmd_tx.send(EmuCommand::Shutdown);
         self.running.store(false, Ordering::Relaxed);
         self.audio.take();
         if let Some(handle) = self.emu_thread.take() {
@@ -168,30 +259,137 @@ impl EmulatorRunner {
         self.mouse_sensitivity
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emulator_thread(
         mut machine: EmuCore,
         running: Arc<AtomicBool>,
+        cmd_rx: Receiver<EmuCommand>,
         input_events: Arc<Mutex<VecDeque<EmuInputEvent>>>,
         latest_frame: Arc<Mutex<Option<FrameBuffer>>>,
+        status: Arc<Mutex<EmuStatusSnapshot>>,
         emulated_frames: Arc<AtomicU64>,
         audio_ring: Arc<AudioRingBuffer>,
         egui_ctx: egui::Context,
     ) {
-        // Pre-fill ring buffer with one video frame of silence (1600 stereo f32
-        // samples = 800 frames @ 48 kHz / 60 fps) to establish a stable watermark.
         let silence = vec![0.0f32; AUDIO_SAMPLES_PER_VIDEO_FRAME];
         audio_ring.write(&silence);
 
         let target_frame_duration = Duration::from_secs_f64(1.0 / FPS as f64);
         let mut next_frame_time = Instant::now();
         let mut local_events: VecDeque<EmuInputEvent> = VecDeque::new();
+        let mut dirty_since: Option<Instant> = None;
+        let mut last_dirty_flags = [false, false];
 
         while running.load(Ordering::Relaxed) {
+            // 1. Drain control commands from GUI without locking frame/input mutexes unnecessarily.
+            let mut status_changed = false;
+            let mut last_error: Option<String> = None;
+            while let Ok(cmd) = cmd_rx.try_recv() {
+                match cmd {
+                    EmuCommand::InsertFloppy {
+                        drive,
+                        path,
+                        data,
+                        write_protected,
+                    } => {
+                        match machine.insert_disk_with_protect(
+                            drive,
+                            &data,
+                            Some(path.clone()),
+                            write_protected,
+                        ) {
+                            Ok(()) => {
+                                log::info!("Inserted FDD{} image: {}", drive + 1, path.display());
+                                dirty_since = None;
+                            }
+                            Err(e) => {
+                                log::error!("Failed to insert FDD{}: {e}", drive + 1);
+                                last_error = Some(format!("FDD{} open failed: {e}", drive + 1));
+                            }
+                        }
+                        status_changed = true;
+                    }
+                    EmuCommand::EjectFloppy { drive } => {
+                        if let Err(e) = machine.eject_disk(drive) {
+                            log::error!("Failed to eject FDD{}: {e}", drive + 1);
+                            last_error = Some(format!("FDD{} eject failed: {e}", drive + 1));
+                        } else {
+                            log::info!("Ejected FDD{}", drive + 1);
+                        }
+                        status_changed = true;
+                    }
+                    EmuCommand::SetFloppyWriteProtect { drive, protected } => {
+                        if let Err(e) = machine.set_disk_write_protected(drive, protected) {
+                            log::error!("Failed to update FDD{} write protect: {e}", drive + 1);
+                            last_error = Some(e);
+                        }
+                        status_changed = true;
+                    }
+                    EmuCommand::FlushFloppies => {
+                        if let Err(e) = machine.flush_to_disk() {
+                            log::error!("Failed to flush disk images: {e}");
+                            last_error = Some(e);
+                        } else {
+                            dirty_since = None;
+                        }
+                        status_changed = true;
+                    }
+                    EmuCommand::Reset(kind) => {
+                        local_events.clear();
+                        lock_unpoisoned(&input_events).clear();
+                        if let Err(e) = machine.reset(kind) {
+                            log::error!("System reset ({kind:?}) failed: {e}");
+                            last_error = Some(e);
+                        } else {
+                            log::info!("System reset executed ({kind:?})");
+                            dirty_since = None;
+                        }
+                        status_changed = true;
+                    }
+                    EmuCommand::ApplySettings => {}
+                    EmuCommand::Shutdown => {
+                        running.store(false, Ordering::Relaxed);
+                        break;
+                    }
+                }
+            }
+
+            if !running.load(Ordering::Relaxed) {
+                break;
+            }
+
+            // 2. Execute one video frame.
             {
                 let mut shared = lock_unpoisoned(&input_events);
                 local_events.extend(shared.drain(..));
             }
             machine.execute_frame_with_events(&mut local_events);
+
+            // 3. Debounced auto-flush when guest writes to a floppy image.
+            if machine.has_dirty_disk() {
+                let started = *dirty_since.get_or_insert_with(Instant::now);
+                if started.elapsed() >= AUTO_FLUSH_DELAY {
+                    if let Err(e) = machine.flush_to_disk() {
+                        log::error!("Auto-flush failed: {e}");
+                        last_error = Some(e);
+                    }
+                    dirty_since = None;
+                    status_changed = true;
+                }
+            } else {
+                dirty_since = None;
+            }
+
+            let cur_statuses = machine.fdd_statuses();
+            let cur_dirty = [cur_statuses[0].dirty, cur_statuses[1].dirty];
+            if status_changed || cur_dirty != last_dirty_flags || last_error.is_some() {
+                last_dirty_flags = cur_dirty;
+                let mut snap = lock_unpoisoned(&status);
+                snap.fdd = cur_statuses;
+                if let Some(err) = last_error {
+                    snap.last_error = Some(err);
+                }
+            }
 
             let fb = machine.render_screen();
             *lock_unpoisoned(&latest_frame) = Some(fb);
@@ -220,7 +418,7 @@ impl EmulatorRunner {
         }
 
         if let Err(e) = machine.flush_to_disk() {
-            log::error!("Failed to flush disk images: {e}");
+            log::error!("Failed to flush disk images on shutdown: {e}");
         }
     }
 }

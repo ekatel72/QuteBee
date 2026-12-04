@@ -1,3 +1,5 @@
+pub use crate::machine::modules::disk::fdc::FddDriveStatus;
+pub use crate::machine::ResetKind;
 use crate::machine::{Machine, MachineConfig};
 use crate::sync_state::{EmuInputEvent, FrameBuffer};
 use std::collections::VecDeque;
@@ -17,6 +19,12 @@ impl EmuCore {
     pub fn init_machine(&mut self, config: MachineConfig) -> Result<(), String> {
         self.inner.init(config);
         Ok(())
+    }
+
+    pub fn reset(&mut self, kind: ResetKind) -> Result<(), String> {
+        self.inner
+            .reset(kind)
+            .map_err(|e| format!("reset error: {e}"))
     }
 
     pub fn execute_frame_with_events(&mut self, input_events: &mut VecDeque<EmuInputEvent>) {
@@ -39,10 +47,18 @@ impl EmuCore {
         self.inner.spd_ctrl.max_cycles_per_sec()
     }
 
-    pub fn flush_to_disk(&self) -> Result<(), String> {
+    pub fn flush_to_disk(&mut self) -> Result<(), String> {
         self.inner
             .flush_to_disk()
-            .map_err(|e| format!("flush_to_disk error: {}", e))
+            .map_err(|e| format!("flush_to_disk error: {e}"))
+    }
+
+    pub fn has_dirty_disk(&self) -> bool {
+        self.inner.has_dirty_disk()
+    }
+
+    pub fn fdd_statuses(&self) -> [FddDriveStatus; 2] {
+        self.inner.fdd_statuses()
     }
 
     /// Insert a floppy disk image into the given drive number (0=A:, 1=B:).
@@ -52,10 +68,35 @@ impl EmuCore {
         data: &[u8],
         path: Option<PathBuf>,
     ) -> Result<(), String> {
+        self.insert_disk_with_protect(drivenum, data, path, false)
+    }
+
+    pub fn insert_disk_with_protect(
+        &mut self,
+        drivenum: usize,
+        data: &[u8],
+        path: Option<PathBuf>,
+        force_write_protect: bool,
+    ) -> Result<(), String> {
         self.inner
-            .insert_disk(drivenum, data.to_vec(), path)
-            .map_err(|e| format!("insert_disk error: {}", e))?;
-        Ok(())
+            .insert_disk_with_protect(drivenum, data.to_vec(), path, force_write_protect)
+            .map_err(|e| format!("insert_disk error: {e}"))
+    }
+
+    pub fn eject_disk(&mut self, drivenum: usize) -> Result<(), String> {
+        self.inner
+            .eject_disk(drivenum)
+            .map_err(|e| format!("eject_disk error: {e}"))
+    }
+
+    pub fn set_disk_write_protected(
+        &mut self,
+        drivenum: usize,
+        protected: bool,
+    ) -> Result<(), String> {
+        self.inner
+            .set_disk_write_protected(drivenum, protected)
+            .map_err(|e| format!("set_disk_write_protected error: {e}"))
     }
 
     pub fn drain_audio_samples(&mut self) -> Vec<f32> {

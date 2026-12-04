@@ -5,7 +5,8 @@
 
 use super::{
     cpu::{REG_CS, REG_DS},
-    Machine,
+    modules::disk::fdc::FddDriveStatus,
+    Machine, ResetKind,
 };
 use crate::{
     machine::cpu::BYTE_REG_TABLE,
@@ -32,6 +33,39 @@ impl Machine {
         self.data_bus.pc98_fdc_insert(drive_num, data, path)
     }
 
+    pub fn insert_disk_with_protect(
+        &mut self,
+        drive_num: usize,
+        data: Vec<u8>,
+        path: Option<PathBuf>,
+        force_write_protect: bool,
+    ) -> Result<()> {
+        self.data_bus
+            .pc98_fdc_insert_with_protect(drive_num, data, path, force_write_protect)
+    }
+
+    pub fn eject_disk(&mut self, drive_num: usize) -> Result<()> {
+        self.data_bus.pc98_fdc_eject(drive_num)
+    }
+
+    pub fn set_disk_write_protected(&mut self, drive_num: usize, protected: bool) -> Result<()> {
+        self.data_bus
+            .pc98_fdc_set_write_protected(drive_num, protected)
+    }
+
+    pub fn fdd_statuses(&self) -> [FddDriveStatus; 2] {
+        self.data_bus.pc98_fdd_statuses()
+    }
+
+    pub fn has_dirty_disk(&self) -> bool {
+        self.data_bus.has_dirty_pc98_fdc()
+    }
+
+    pub fn reset(&mut self, kind: ResetKind) -> Result<()> {
+        self.cpu.hard_reset();
+        self.data_bus.reset(kind == ResetKind::Hard)
+    }
+
     pub fn execute_frame(&mut self, input_events: &mut VecDeque<EmuInputEvent>) {
         let cycles = self.cpu.cycles();
         self.data_bus.reset_cycles(cycles);
@@ -43,7 +77,7 @@ impl Machine {
         self.data_bus.pcspeaker_tick();
     }
 
-    pub fn flush_to_disk(&self) -> Result<()> {
+    pub fn flush_to_disk(&mut self) -> Result<()> {
         self.data_bus.flush_pc98_fdc_to_disk()
     }
 

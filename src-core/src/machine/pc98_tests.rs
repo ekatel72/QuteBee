@@ -1055,3 +1055,90 @@ fn pc98_p14_bus_mouse_ports_nibbles_and_irq15h() {
     m.data_bus.pc98_mouse_tick();
     assert_eq!(m.data_bus.pic8259_nextintr(), Some(0x15));
 }
+
+#[test]
+fn pc98_p12_soft_and_hard_reset_behavior() {
+    use super::ResetKind;
+
+    let bios = vec![0x90; PC98_BIOS_ROM_SIZE];
+    let itf = vec![0x90; PC98_ITF_ROM_SIZE];
+    let mut m = make_pc98_machine(bios, itf);
+
+    // Switch off ITF bank, modify RAM and Memory Switch (MSW)
+    m.data_bus.write_port_u8(0x043D, 0x12);
+    assert!(!m.data_bus.is_itf_bank());
+    m.data_bus.write8(0x01000, 0x77);
+    m.data_bus.write_port_u8(0x68, 0x0D); // enable MSW write
+    m.data_bus.write8(0xA3FE2, 0xAB);
+    assert_eq!(m.data_bus.read8(0xA3FE2), 0xAB);
+
+    // Soft reset: ITF bank returns ON, CPU resets to FFFF:0000, main RAM cleared, MSW preserved
+    m.reset(ResetKind::Soft).unwrap();
+    assert!(m.data_bus.is_itf_bank());
+    assert_eq!(m.cpu.seg_regs(REG_CS), 0xFFFF);
+    assert_eq!(m.cpu.ip(), 0x0000);
+    assert_eq!(m.data_bus.read8(0x01000), 0x00);
+    assert_eq!(m.data_bus.read8(0xA3FE2), 0xAB);
+
+    // Hard reset: MSW restored to PC98_DEFAULT_MEMSW (0x48)
+    m.reset(ResetKind::Hard).unwrap();
+    assert!(m.data_bus.is_itf_bank());
+    assert_eq!(m.data_bus.read8(0xA3FE2), 0x48);
+}
+
+#[test]
+fn pc98_p12_dmac_fdc_write_sector_and_flush_on_eject() {
+    use crate::types::generate_temp_path_in;
+
+    let bios = vec![0x90; PC98_BIOS_ROM_SIZE];
+    let itf = vec![0x90; PC98_ITF_ROM_SIZE];
+    let mut m = make_pc98_machine(bios, itf);
+
+    // Prepare a synthetic formatted 2HD FDI image on disk
+    let tmp_path = generate_temp_path_in(&std::env::temp_dir(), "pc98_p12_dma_write");
+    let mut fdi = vec![0u8; 4096 + 77 * 2 * 8 * 1024];
+    fdi[4..8].copy_from_slice(&0x90u32.to_le_bytes());
+    fdi[8..12].copy_from_slice(&4096u32.to_le_bytes());
+    fdi[12..16].copy_from_slice(&(77 * 2 * 8 * 1024u32).to_le_bytes());
+    fdi[16..20].copy_from_slice(&1024u32.to_le_bytes());
+    fdi[20..24].copy_from_slice(&8u32.to_le_bytes());
+    fdi[24..28].copy_from_slice(&2u32.to_le_bytes());
+    fdi[28..32].copy_from_slice(&77u32.to_le_bytes());
+    std::fs::write(&tmp_path, &fdi).unwrap();
+
+    m.insert_disk(0, fdi, Some(tmp_path.clone())).unwrap();
+
+    // Fill source buffer in conventional RAM at 0x02000 (1024 bytes)
+    for i in 0..1024u32 {
+        m.data_bus.write8(0x02000 + i, ((i * 7 + 3) & 0xFF) as u8);
+    }
+
+    // Configure DMAC ch2 (1MB FDD): page=0, addr=0x2000, count=1023, mode=0x4A (read from memory)
+    m.data_bus.write_port_u8(0x19, 0x00); // clear flip-flop
+    m.data_bus.write_port_u8(0x23, 0x00); // ch2 page = 0
+    m.data_bus.write_port_u8(0x09, 0x00); // addr lo
+    m.data_bus.write_port_u8(0x09, 0x20); // addr hi -> 0x2000
+    m.data_bus.write_port_u8(0x0B, 0xFF); // count lo
+    m.data_bus.write_port_u8(0x0B, 0x03); // count hi -> 1024 bytes
+    m.data_bus.write_port_u8(0x17, 0x4A); // single, inc, non-auto, mem->dev (0x08), ch2
+    m.data_bus.write_port_u8(0x15, 0x02); // unmask ch2
+
+    // Issue FDC Write Data (MFM, 0x45) to C=0, H=0, R=3, N=3
+    m.data_bus.write_port_u8(0x94, 0x18);
+    for b in [0x45u8, 0x00, 0x00, 0x00, 0x03, 0x03, 0x08, 0x35, 0xFF] {
+        m.data_bus.write_port_u8(0x92, b);
+    }
+    assert!(m.has_dirty_disk());
+
+    // Ejecting drive 0 must flush modified sector to tmp_path automatically
+    m.eject_disk(0).unwrap();
+    assert!(!m.fdd_statuses()[0].inserted);
+
+    let saved = std::fs::read(&tmp_path).unwrap();
+    let _ = std::fs::remove_file(&tmp_path);
+    // Sector R=3 starts at header (4096) + 2 * 1024
+    let off = 4096 + 2 * 1024;
+    for i in 0..1024usize {
+        assert_eq!(saved[off + i], ((i * 7 + 3) & 0xFF) as u8);
+    }
+}
