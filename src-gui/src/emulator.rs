@@ -51,7 +51,10 @@ pub enum EmuCommand {
         protected: bool,
     },
     FlushFloppies,
-    Reset(ResetKind),
+    Reset {
+        kind: ResetKind,
+        held_keys: Vec<u8>,
+    },
     ApplySettings(LiveSettingsUpdate),
     Shutdown,
 }
@@ -191,11 +194,11 @@ impl EmulatorRunner {
         self.send_command(EmuCommand::FlushFloppies);
     }
 
-    pub fn reset(&mut self, kind: ResetKind) {
+    pub fn reset_with_held_keys(&mut self, kind: ResetKind, held_keys: Vec<u8>) {
         self.pending_raw_events.clear();
         self.input_processor.reset_cycle_counter();
         lock_unpoisoned(&self.input_events).clear();
-        self.send_command(EmuCommand::Reset(kind));
+        self.send_command(EmuCommand::Reset { kind, held_keys });
     }
 
     pub fn apply_live_settings(&mut self, update: LiveSettingsUpdate) {
@@ -364,7 +367,7 @@ impl EmulatorRunner {
                         }
                         status_changed = true;
                     }
-                    EmuCommand::Reset(kind) => {
+                    EmuCommand::Reset { kind, held_keys } => {
                         local_events.clear();
                         lock_unpoisoned(&input_events).clear();
                         if let Err(e) = machine.reset(kind) {
@@ -373,6 +376,17 @@ impl EmulatorRunner {
                         } else {
                             log::info!("System reset executed ({kind:?})");
                             dirty_since = None;
+                            for scan_code in held_keys {
+                                local_events.push_back(EmuInputEvent {
+                                    kind: EmuInputKind::Key,
+                                    timestamp_ms: 0,
+                                    fire_cycle: 0,
+                                    scan_code: scan_code & 0x7F,
+                                    pressed: true,
+                                    x_rel: 0,
+                                    y_rel: 0,
+                                });
+                            }
                         }
                         status_changed = true;
                     }

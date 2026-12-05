@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+use crate::keymap::{normalize_host_key_list, pc98_key_def, KeyMapConfig};
 use anyhow::{bail, Context, Result};
 use directories::ProjectDirs;
 use qutebee_core::machine::modules::audio::pc98_opna::RhythmGen;
@@ -9,6 +10,7 @@ use qutebee_core::types::{
     PC98_SOUND_ROM_SIZE,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use toml_edit::{DocumentMut, Item, Table, Value};
@@ -42,12 +44,19 @@ struct RawAppConfig {
 #[serde(default)]
 pub struct UiConfig {
     pub mouse_sensitivity: f32,
+    /// Optional external keymap TOML file path (relative to config.toml).
+    pub keymap_file: Option<String>,
+    /// Inline keymap overrides (`pc98_key_id = ["HostKey", ...]`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub keymap: BTreeMap<String, Vec<String>>,
 }
 
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
             mouse_sensitivity: default_mouse_sensitivity(),
+            keymap_file: None,
+            keymap: BTreeMap::new(),
         }
     }
 }
@@ -133,6 +142,14 @@ impl EditableConfig {
             default_mouse_sensitivity()
         };
         out.ui.mouse_sensitivity = round2_f32(sens);
+        out.ui.keymap_file = normalize_opt_path(&out.ui.keymap_file);
+        let mut clean_keymap = BTreeMap::new();
+        for (id, keys) in &out.ui.keymap {
+            if pc98_key_def(id).is_some() {
+                clean_keymap.insert(id.clone(), normalize_host_key_list(keys));
+            }
+        }
+        out.ui.keymap = clean_keymap;
         out
     }
 
@@ -190,6 +207,9 @@ impl EditableConfig {
         if !approx_eq_f32(a.ui.mouse_sensitivity, b.ui.mouse_sensitivity) {
             changed.push("Mouse Sensitivity");
         }
+        if a.ui.keymap_file != b.ui.keymap_file || a.ui.keymap != b.ui.keymap {
+            changed.push("Keyboard Mapping");
+        }
 
         changed
     }
@@ -206,6 +226,30 @@ impl EditableConfig {
             || a.machine.pc98.enable_sound86 != b.machine.pc98.enable_sound86
             || a.machine.pc98.sound86_irq != b.machine.pc98.sound86_irq
             || a.machine.pc98.sound86_adpcm != b.machine.pc98.sound86_adpcm
+    }
+
+    /// Loads the base keymap from `ui.keymap_file` (falling back to built-in default if unset/missing).
+    pub fn resolve_base_keymap(&self, config_path: &Path) -> KeyMapConfig {
+        if let Some(ref entry) = normalize_opt_path(&self.ui.keymap_file) {
+            let path = ConfigStore::resolve_entry_path(config_path, entry);
+            match KeyMapConfig::load_from_file(&path) {
+                Ok(map) => return map,
+                Err(err) => {
+                    log::warn!(
+                        "Failed to load keymap_file '{}', using default keymap: {err:#}",
+                        path.display()
+                    );
+                }
+            }
+        }
+        KeyMapConfig::default_pc98()
+    }
+
+    /// Returns the effective keymap (`resolve_base_keymap` + inline `ui.keymap` overrides).
+    pub fn effective_keymap(&self, config_path: &Path) -> KeyMapConfig {
+        let mut map = self.resolve_base_keymap(config_path);
+        map.apply_overrides(&self.ui.keymap);
+        map
     }
 }
 
@@ -727,6 +771,28 @@ fn apply_editable_to_doc(doc: &mut DocumentMut, cfg: &EditableConfig) {
         "mouse_sensitivity",
         Value::from(round2_f64(f64::from(cfg.ui.mouse_sensitivity))),
     );
+    set_opt_string(ui_tbl, "keymap_file", &cfg.ui.keymap_file);
+
+    if cfg.ui.keymap.is_empty() {
+        remove_key_preserving_comments(ui_tbl, "keymap");
+    } else {
+        let km_tbl = ensure_subtable(ui_tbl, "keymap");
+        let stale_keys: Vec<String> = km_tbl
+            .iter()
+            .map(|(k, _)| k.to_string())
+            .filter(|k| !cfg.ui.keymap.contains_key(k))
+            .collect();
+        for stale in stale_keys {
+            remove_key_preserving_comments(km_tbl, &stale);
+        }
+        for (pc98_id, host_keys) in &cfg.ui.keymap {
+            let mut arr = toml_edit::Array::new();
+            for hk in host_keys {
+                arr.push(hk.as_str());
+            }
+            set_value_preserving_decor(km_tbl, pc98_id, Value::Array(arr));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -866,5 +932,31 @@ mouse_sensitivity = 0.75
         assert!(!reloaded.differs_from(&cfg));
         assert!(reloaded.machine.pc98.fd0.is_none());
         assert!(reloaded.machine.pc98.fd1_write_protect);
+    }
+
+    #[test]
+    fn keymap_overrides_and_file_persist_without_losing_comments() {
+        let tmp = generate_temp_path_in(&std::env::temp_dir(), "cfg_keymap");
+        let base_toml = "# Custom header\n\n[machine]\nclock_mhz = 10.0\n\n[ui]\n# keep me\nmouse_sensitivity = 0.75\n";
+        fs::write(&tmp, base_toml).unwrap();
+
+        let mut cfg = ConfigStore::read_editable(&tmp).unwrap();
+        cfg.ui.keymap.insert("z".to_string(), vec!["X".to_string()]);
+        cfg.ui.keymap.insert("x".to_string(), vec!["Z".to_string()]);
+        assert!(cfg
+            .change_summary(&EditableConfig::default())
+            .contains(&"Keyboard Mapping"));
+
+        ConfigStore::save_atomic(&tmp, &cfg).unwrap();
+        let saved = fs::read_to_string(&tmp).unwrap();
+        let reloaded = ConfigStore::read_editable(&tmp).unwrap();
+        let _ = fs::remove_file(&tmp);
+
+        assert!(saved.contains("# Custom header"));
+        assert!(saved.contains("# keep me"));
+        assert_eq!(reloaded.ui.keymap, cfg.ui.keymap);
+        let eff = reloaded.effective_keymap(&tmp);
+        assert_eq!(eff.lookup_host_key(eframe::egui::Key::X), Some(0x29)); // PC-98 Z
+        assert_eq!(eff.lookup_host_key(eframe::egui::Key::Z), Some(0x2A)); // PC-98 X
     }
 }

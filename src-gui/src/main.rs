@@ -1,18 +1,24 @@
+mod async_dialog;
 mod cli;
 mod config;
 mod cpal_audio;
 mod egui_console;
 mod emulator;
+mod keymap;
 mod settings_ui;
+mod soft_keyboard;
 
+use crate::async_dialog::PendingFileDialog;
 use crate::cli::CliOptions;
 use crate::config::{ConfigStore, EditableConfig};
 use crate::egui_console::{EguiConsole, MenuAction};
 use crate::emulator::{EmuStatusSnapshot, EmulatorRunner, LiveSettingsUpdate};
 use crate::settings_ui::{SettingsUiState, FDD_DIALOG_EXTENSIONS};
+use crate::soft_keyboard::SoftKeyboardState;
 use eframe::egui::{self, Color32};
 use qutebee_core::emu_api::ResetKind;
 use qutebee_core::speed_control::clamp_clock_mhz;
+use qutebee_core::sync_state::EmuInputEvent;
 use std::fs;
 use std::io::Cursor;
 use std::path::PathBuf;
@@ -58,6 +64,9 @@ struct QuteBeeApp {
     last_synced_fdd_wp: [bool; 2],
     last_synced_dipsw: [u8; 3],
     last_synced_memsw: [u8; 8],
+    soft_keyboard: SoftKeyboardState,
+    pending_soft_events: Vec<EmuInputEvent>,
+    pending_fdd_dialog: PendingFileDialog<usize>,
 }
 
 impl QuteBeeApp {
@@ -65,6 +74,7 @@ impl QuteBeeApp {
         let normalized = store.config.normalized();
         let mut console = EguiConsole::new();
         console.set_mouse_sensitivity(normalized.ui.mouse_sensitivity);
+        console.set_keymap(normalized.effective_keymap(&store.config_path));
 
         let launcher_error = if !store.config_existed {
             Some(format!(
@@ -101,6 +111,9 @@ impl QuteBeeApp {
             ],
             last_synced_dipsw: normalized.machine.pc98.dipsw,
             last_synced_memsw: normalized.machine.pc98.memsw,
+            soft_keyboard: SoftKeyboardState::new(),
+            pending_soft_events: Vec::new(),
+            pending_fdd_dialog: PendingFileDialog::new(),
         }
     }
 
@@ -135,6 +148,9 @@ impl QuteBeeApp {
         self.running_config = normalized;
         self.console
             .set_mouse_sensitivity(self.current_config.ui.mouse_sensitivity);
+        self.console
+            .set_keymap(self.current_config.effective_keymap(&self.config_path));
+        self.pending_soft_events.clear();
         self.runner = Some(runner);
         self.mode = AppMode::Running;
         self.settings_open = false;
@@ -145,6 +161,9 @@ impl QuteBeeApp {
 
     fn restart_emulator(&mut self, ctx: &egui::Context) -> Result<(), String> {
         self.console.release_grab(ctx);
+        self.pending_fdd_dialog.clear();
+        let ticks = self.console.ticks_ms();
+        let _ = self.soft_keyboard.release_all(ticks, false);
         if let Some(mut old_runner) = self.runner.take() {
             old_runner.shutdown();
         }
@@ -270,6 +289,8 @@ impl QuteBeeApp {
 
         self.console
             .set_mouse_sensitivity(draft.ui.mouse_sensitivity);
+        self.console
+            .set_keymap(draft.effective_keymap(&self.config_path));
         self.current_config = draft;
         Ok(())
     }
@@ -279,6 +300,7 @@ impl QuteBeeApp {
             MenuAction::OpenSettings => {
                 self.console.release_grab(ctx);
                 self.settings_draft = self.current_config.clone();
+                self.settings_ui.reset_transient_state();
                 self.settings_error = None;
                 self.settings_open = true;
             }
@@ -291,12 +313,16 @@ impl QuteBeeApp {
             }
             MenuAction::ResetSoft => {
                 if let Some(runner) = self.runner.as_mut() {
-                    runner.reset(ResetKind::Soft);
+                    self.pending_soft_events.clear();
+                    let held_keys = self.soft_keyboard.locked_scan_codes_for_reset();
+                    runner.reset_with_held_keys(ResetKind::Soft, held_keys);
                 }
             }
             MenuAction::ResetHard => {
                 if let Some(runner) = self.runner.as_mut() {
-                    runner.reset(ResetKind::Hard);
+                    self.pending_soft_events.clear();
+                    let held_keys = self.soft_keyboard.locked_scan_codes_for_reset();
+                    runner.reset_with_held_keys(ResetKind::Hard, held_keys);
                 }
             }
             MenuAction::SetClockMhz(mhz) => {
@@ -314,7 +340,7 @@ impl QuteBeeApp {
             MenuAction::Exit => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
-            MenuAction::OpenFloppy(drive) => self.open_floppy_dialog(drive),
+            MenuAction::OpenFloppy(drive) => self.open_floppy_dialog(ctx, drive),
             MenuAction::EjectFloppy(drive) => {
                 if let Some(runner) = self.runner.as_ref() {
                     runner.eject_floppy(drive);
@@ -343,13 +369,24 @@ impl QuteBeeApp {
                     runner.clear_last_error();
                 }
             }
+            MenuAction::ToggleSoftwareKeyboard => {
+                self.console.release_grab(ctx);
+                let ticks = self.console.ticks_ms();
+                let released = self.soft_keyboard.toggle_open(ticks);
+                self.pending_soft_events.extend(released);
+            }
         }
     }
 
-    fn open_floppy_dialog(&self, drive: usize) {
+    fn open_floppy_dialog(&mut self, ctx: &egui::Context, drive: usize) {
         let Some(runner) = self.runner.as_ref() else {
             return;
         };
+        if self.pending_fdd_dialog.is_open() {
+            return;
+        }
+        self.console.release_grab(ctx);
+
         let status = runner.status_snapshot();
         let initial_dir: Option<PathBuf> = status
             .fdd
@@ -359,7 +396,7 @@ impl QuteBeeApp {
             .and_then(|p| p.parent())
             .map(|p| p.to_path_buf());
 
-        let mut dialog = rfd::FileDialog::new()
+        let mut dialog = rfd::AsyncFileDialog::new()
             .set_title(format!(
                 "Open FDD{} ({}:) Image",
                 drive + 1,
@@ -373,7 +410,11 @@ impl QuteBeeApp {
             }
         }
 
-        let Some(path) = dialog.pick_file() else {
+        self.pending_fdd_dialog.start_pick(ctx, drive, dialog);
+    }
+
+    fn finish_open_floppy(&self, drive: usize, path: PathBuf) {
+        let Some(runner) = self.runner.as_ref() else {
             return;
         };
         let readonly = fs::metadata(&path)
@@ -465,6 +506,7 @@ impl QuteBeeApp {
         egui::Window::new("Settings")
             .open(&mut open)
             .default_size([560.0, 420.0])
+            .min_size([480.0, 280.0])
             .resizable(true)
             .collapsible(false)
             .show(ctx, |ui| {
@@ -499,6 +541,9 @@ impl QuteBeeApp {
             });
 
         self.settings_open = open;
+        if !self.settings_open {
+            self.settings_ui.reset_transient_state();
+        }
 
         if do_cancel {
             self.settings_open = false;
@@ -613,12 +658,26 @@ impl eframe::App for QuteBeeApp {
                 self.draw_launcher_ui(ui);
             }
             AppMode::Running => {
-                let ui_modal_active = self.settings_open || self.show_exit_confirm;
+                if let Some((drive, Some(path))) = self.pending_fdd_dialog.poll(&ctx) {
+                    self.finish_open_floppy(drive, path);
+                }
+
+                let ui_modal_active = self.settings_open
+                    || self.show_exit_confirm
+                    || self.pending_fdd_dialog.is_open();
                 if ui_modal_active {
                     self.console.release_grab(&ctx);
                 }
 
                 let ticks_ms = self.console.ticks_ms();
+                let soft_events = if !ui_modal_active {
+                    self.soft_keyboard.draw(&ctx, ticks_ms)
+                } else {
+                    self.soft_keyboard
+                        .poll_pending_releases(ticks_ms, Some(&ctx))
+                };
+                self.pending_soft_events.extend(soft_events);
+
                 let mut status = EmuStatusSnapshot::default();
                 let mut emu_quit = false;
 
@@ -627,7 +686,8 @@ impl eframe::App for QuteBeeApp {
                         self.console.update_framebuffer(&ctx, fb);
                     }
                     if !ui_modal_active {
-                        let events = self.console.collect_events(&ctx);
+                        let mut events = self.console.collect_events(&ctx);
+                        events.extend(self.pending_soft_events.drain(..));
                         runner.push_inputs(events, ticks_ms);
                     }
                     emu_quit = runner.quit_requested();
@@ -642,7 +702,9 @@ impl eframe::App for QuteBeeApp {
 
                 let dirty = self.is_config_dirty();
                 self.console.update_title(&ctx, dirty);
-                let actions = self.console.draw_top_bar(ui, &status, dirty);
+                let actions =
+                    self.console
+                        .draw_top_bar(ui, &status, dirty, self.soft_keyboard.is_open());
                 for action in actions {
                     self.handle_menu_action(&ctx, action);
                 }
@@ -659,6 +721,7 @@ impl eframe::App for QuteBeeApp {
     }
 
     fn on_exit(&mut self) {
+        self.pending_fdd_dialog.clear();
         if let Some(mut runner) = self.runner.take() {
             runner.shutdown();
         }

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+use crate::async_dialog::PendingFileDialog;
 use crate::config::{ConfigStore, EditableConfig};
+use crate::keymap::{KeyMapConfig, Pc98KeyCategory, PC98_KEY_CATALOG};
 use eframe::egui::{self, Color32};
 use qutebee_core::emu_api::{AudioVolumeConfig, PC98_DEFAULT_DIPSW, PC98_DEFAULT_MEMSW};
 use qutebee_core::types::{PC98_CLOCK_MAX_MHZ, PC98_CLOCK_MIN_MHZ};
@@ -12,6 +14,7 @@ pub const FDD_DIALOG_EXTENSIONS: &[&str] = &[
 const ROM_DIALOG_EXTENSIONS: &[&str] = &["rom", "ROM", "bin", "BIN"];
 pub const CLOCK_PRESETS_MHZ: &[f64] = &[5.0, 8.0, 10.0, 16.0, 20.0, 40.0, 100.0];
 const SOUND86_IRQS: &[u8] = &[3, 10, 12, 13];
+const KEYMAP_DIALOG_EXTENSIONS: &[&str] = &["toml", "TOML"];
 
 const DIPSW1_BITS: [&str; 8] = [
     "bit0: Scan freq (0=24kHz Hi-Res / 1=15kHz)",
@@ -63,21 +66,114 @@ pub enum SettingsTab {
     RomDisks,
     Switches,
     Sound,
+    Keyboard,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsDialogTarget {
+    BiosRom,
+    ItfRom,
+    FontRom,
+    SoundRom,
+    Fd0,
+    Fd1,
+    LoadKeymap,
+    SaveKeymap,
 }
 
 pub struct SettingsUiState {
     pub active_tab: SettingsTab,
+    capturing_pc98_id: Option<&'static str>,
+    keymap_filter: String,
+    keymap_category: Option<Pc98KeyCategory>,
+    swap_on_conflict: bool,
+    keymap_status: Option<(bool, String)>, // (is_error, message)
+    pending_dialog: PendingFileDialog<SettingsDialogTarget>,
 }
 
 impl Default for SettingsUiState {
     fn default() -> Self {
         Self {
             active_tab: SettingsTab::System,
+            capturing_pc98_id: None,
+            keymap_filter: String::new(),
+            keymap_category: None,
+            swap_on_conflict: true,
+            keymap_status: None,
+            pending_dialog: PendingFileDialog::new(),
         }
     }
 }
 
 impl SettingsUiState {
+    pub fn reset_transient_state(&mut self) {
+        self.capturing_pc98_id = None;
+        self.keymap_status = None;
+        self.pending_dialog.clear();
+    }
+
+    fn poll_pending_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        config_path: &Path,
+        cfg: &mut EditableConfig,
+    ) {
+        let Some((target, Some(picked))) = self.pending_dialog.poll(ctx) else {
+            return;
+        };
+        match target {
+            SettingsDialogTarget::BiosRom => {
+                cfg.machine.pc98.bios_rom =
+                    Some(ConfigStore::path_to_config_string(config_path, &picked));
+            }
+            SettingsDialogTarget::ItfRom => {
+                cfg.machine.pc98.itf_rom =
+                    Some(ConfigStore::path_to_config_string(config_path, &picked));
+            }
+            SettingsDialogTarget::FontRom => {
+                cfg.machine.pc98.font_rom =
+                    Some(ConfigStore::path_to_config_string(config_path, &picked));
+            }
+            SettingsDialogTarget::SoundRom => {
+                cfg.machine.pc98.sound_rom =
+                    Some(ConfigStore::path_to_config_string(config_path, &picked));
+            }
+            SettingsDialogTarget::Fd0 => {
+                cfg.machine.pc98.fd0 =
+                    Some(ConfigStore::path_to_config_string(config_path, &picked));
+            }
+            SettingsDialogTarget::Fd1 => {
+                cfg.machine.pc98.fd1 =
+                    Some(ConfigStore::path_to_config_string(config_path, &picked));
+            }
+            SettingsDialogTarget::LoadKeymap => match KeyMapConfig::load_from_file(&picked) {
+                Ok(_loaded) => {
+                    let rel = ConfigStore::path_to_config_string(config_path, &picked);
+                    cfg.ui.keymap_file = Some(rel.clone());
+                    cfg.ui.keymap.clear();
+                    self.keymap_status = Some((false, format!("Loaded keymap: {rel}")));
+                }
+                Err(err) => {
+                    self.keymap_status = Some((true, format!("Load failed: {err:#}")));
+                }
+            },
+            SettingsDialogTarget::SaveKeymap => {
+                let effective = cfg.effective_keymap(config_path);
+                match effective.save_to_file(&picked) {
+                    Ok(()) => {
+                        let rel = ConfigStore::path_to_config_string(config_path, &picked);
+                        cfg.ui.keymap_file = Some(rel.clone());
+                        cfg.ui.keymap.clear();
+                        self.keymap_status = Some((false, format!("Saved keymap: {rel}")));
+                    }
+                    Err(err) => {
+                        self.keymap_status = Some((true, format!("Save failed: {err:#}")));
+                    }
+                }
+            }
+        }
+    }
+
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -85,6 +181,8 @@ impl SettingsUiState {
         cfg: &mut EditableConfig,
         is_running: bool,
     ) {
+        self.poll_pending_dialog(ui.ctx(), config_path, cfg);
+
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.active_tab, SettingsTab::System, "System / Clock");
             ui.selectable_value(&mut self.active_tab, SettingsTab::RomDisks, "ROM & Disks");
@@ -94,17 +192,25 @@ impl SettingsUiState {
                 "DIPSW & Memory SW",
             );
             ui.selectable_value(&mut self.active_tab, SettingsTab::Sound, "Sound");
+            ui.selectable_value(&mut self.active_tab, SettingsTab::Keyboard, "Keyboard");
         });
+        if self.active_tab != SettingsTab::Keyboard {
+            self.capturing_pc98_id = None;
+        }
         ui.separator();
 
-        egui::ScrollArea::vertical()
-            .id_salt("settings_tab_scroll")
-            .show(ui, |ui| match self.active_tab {
-                SettingsTab::System => Self::draw_system_tab(ui, cfg, is_running),
-                SettingsTab::RomDisks => Self::draw_rom_disks_tab(ui, config_path, cfg, is_running),
-                SettingsTab::Switches => Self::draw_switches_tab(ui, cfg, is_running),
-                SettingsTab::Sound => Self::draw_sound_tab(ui, cfg, is_running),
-            });
+        let mut scroll = egui::ScrollArea::vertical().id_salt("settings_tab_scroll");
+        if is_running {
+            let max_h = (ui.available_height() - 80.0).max(140.0);
+            scroll = scroll.max_height(max_h);
+        }
+        scroll.show(ui, |ui| match self.active_tab {
+            SettingsTab::System => Self::draw_system_tab(ui, cfg, is_running),
+            SettingsTab::RomDisks => self.draw_rom_disks_tab(ui, config_path, cfg, is_running),
+            SettingsTab::Switches => Self::draw_switches_tab(ui, cfg, is_running),
+            SettingsTab::Sound => Self::draw_sound_tab(ui, cfg, is_running),
+            SettingsTab::Keyboard => self.draw_keyboard_tab(ui, config_path, cfg, is_running),
+        });
     }
 
     fn draw_system_tab(ui: &mut egui::Ui, cfg: &mut EditableConfig, is_running: bool) {
@@ -169,6 +275,7 @@ impl SettingsUiState {
     }
 
     fn draw_rom_disks_tab(
+        &mut self,
         ui: &mut egui::Ui,
         config_path: &Path,
         cfg: &mut EditableConfig,
@@ -183,41 +290,45 @@ impl SettingsUiState {
         }
         ui.add_space(4.0);
 
-        Self::draw_path_row(
+        self.draw_path_row(
             ui,
             config_path,
             "BIOS ROM (96KB, required)",
             &mut cfg.machine.pc98.bios_rom,
+            SettingsDialogTarget::BiosRom,
             "Select PC-98 BIOS ROM (96KB)",
             "ROM Files",
             ROM_DIALOG_EXTENSIONS,
             true,
         );
-        Self::draw_path_row(
+        self.draw_path_row(
             ui,
             config_path,
             "ITF ROM (32KB, required)",
             &mut cfg.machine.pc98.itf_rom,
+            SettingsDialogTarget::ItfRom,
             "Select PC-98 ITF ROM (32KB)",
             "ROM Files",
             ROM_DIALOG_EXTENSIONS,
             true,
         );
-        Self::draw_path_row(
+        self.draw_path_row(
             ui,
             config_path,
             "Font ROM (optional)",
             &mut cfg.machine.pc98.font_rom,
+            SettingsDialogTarget::FontRom,
             "Select PC-98 Font ROM",
             "ROM Files",
             ROM_DIALOG_EXTENSIONS,
             false,
         );
-        Self::draw_path_row(
+        self.draw_path_row(
             ui,
             config_path,
             "Sound ROM (16KB, optional)",
             &mut cfg.machine.pc98.sound_rom,
+            SettingsDialogTarget::SoundRom,
             "Select PC-9801-86 Sound ROM (16KB)",
             "ROM Files",
             ROM_DIALOG_EXTENSIONS,
@@ -232,30 +343,34 @@ impl SettingsUiState {
         }
         ui.add_space(4.0);
 
-        Self::draw_fdd_row(
+        self.draw_fdd_row(
             ui,
             config_path,
             "FDD1 (A:)",
             &mut cfg.machine.pc98.fd0,
             &mut cfg.machine.pc98.fd0_write_protect,
+            SettingsDialogTarget::Fd0,
             "Select FDD1 (A:) Image",
         );
-        Self::draw_fdd_row(
+        self.draw_fdd_row(
             ui,
             config_path,
             "FDD2 (B:)",
             &mut cfg.machine.pc98.fd1,
             &mut cfg.machine.pc98.fd1_write_protect,
+            SettingsDialogTarget::Fd1,
             "Select FDD2 (B:) Image",
         );
     }
 
     #[allow(clippy::too_many_arguments)]
     fn draw_path_row(
+        &mut self,
         ui: &mut egui::Ui,
         config_path: &Path,
         label: &str,
         slot: &mut Option<String>,
+        target: SettingsDialogTarget,
         dialog_title: &str,
         filter_name: &str,
         extensions: &[&str],
@@ -297,8 +412,14 @@ impl SettingsUiState {
                 };
             }
 
-            if ui.button("Browse...").clicked() {
-                let mut dialog = rfd::FileDialog::new()
+            if ui
+                .add_enabled(
+                    !self.pending_dialog.is_open(),
+                    egui::Button::new("Browse..."),
+                )
+                .clicked()
+            {
+                let mut dialog = rfd::AsyncFileDialog::new()
                     .set_title(dialog_title)
                     .add_filter(filter_name, extensions)
                     .add_filter("All Files", &["*"]);
@@ -311,9 +432,7 @@ impl SettingsUiState {
                 if initial_dir.is_dir() {
                     dialog = dialog.set_directory(initial_dir);
                 }
-                if let Some(picked) = dialog.pick_file() {
-                    *slot = Some(ConfigStore::path_to_config_string(config_path, &picked));
-                }
+                self.pending_dialog.start_pick(ui.ctx(), target, dialog);
             }
 
             if ui
@@ -326,19 +445,23 @@ impl SettingsUiState {
         ui.add_space(4.0);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_fdd_row(
+        &mut self,
         ui: &mut egui::Ui,
         config_path: &Path,
         label: &str,
         slot: &mut Option<String>,
         write_protect: &mut bool,
+        target: SettingsDialogTarget,
         dialog_title: &str,
     ) {
-        Self::draw_path_row(
+        self.draw_path_row(
             ui,
             config_path,
             label,
             slot,
+            target,
             dialog_title,
             "PC-98 Floppy Images",
             FDD_DIALOG_EXTENSIONS,
@@ -579,5 +702,280 @@ impl SettingsUiState {
             *value = pct / 100.0;
         }
         ui.end_row();
+    }
+
+    fn draw_keyboard_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        config_path: &Path,
+        cfg: &mut EditableConfig,
+        is_running: bool,
+    ) {
+        ui.heading("PC-9801 Keyboard Mapping (Key Swapping)");
+        if is_running {
+            ui.small("Keymap changes take effect immediately on Apply.");
+        }
+        ui.add_space(4.0);
+
+        let base_map = cfg.resolve_base_keymap(config_path);
+        let default_map = KeyMapConfig::default_pc98();
+        let mut effective = cfg.effective_keymap(config_path);
+        let mut effective_changed = false;
+
+        // Keymap file reference & Import/Export/Reset buttons
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Keymap file:");
+            match cfg
+                .ui
+                .keymap_file
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(entry) => {
+                    let resolved = ConfigStore::resolve_entry_path(config_path, entry);
+                    ui.monospace(entry);
+                    if resolved.is_file() {
+                        ui.colored_label(Color32::from_rgb(110, 200, 120), "[OK]");
+                    } else {
+                        ui.colored_label(Color32::from_rgb(235, 95, 85), "[Missing]")
+                            .on_hover_text(format!("Not found: {}", resolved.display()));
+                    }
+                }
+                None => {
+                    ui.small("(Built-in Default)");
+                }
+            }
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            let dialog_busy = self.pending_dialog.is_open();
+            if ui
+                .add_enabled(!dialog_busy, egui::Button::new("Load Keymap..."))
+                .clicked()
+            {
+                self.capturing_pc98_id = None;
+                let mut dialog = rfd::AsyncFileDialog::new()
+                    .set_title("Load Keymap TOML")
+                    .add_filter("Keymap TOML", KEYMAP_DIALOG_EXTENSIONS)
+                    .add_filter("All Files", &["*"]);
+                let dir = ConfigStore::config_base_dir(config_path);
+                if dir.is_dir() {
+                    dialog = dialog.set_directory(dir);
+                }
+                self.pending_dialog
+                    .start_pick(ui.ctx(), SettingsDialogTarget::LoadKeymap, dialog);
+            }
+
+            if ui
+                .add_enabled(!dialog_busy, egui::Button::new("Save Keymap..."))
+                .clicked()
+            {
+                self.capturing_pc98_id = None;
+                let mut dialog = rfd::AsyncFileDialog::new()
+                    .set_title("Save Keymap TOML")
+                    .set_file_name("keymap.toml")
+                    .add_filter("Keymap TOML", KEYMAP_DIALOG_EXTENSIONS)
+                    .add_filter("All Files", &["*"]);
+                let dir = ConfigStore::config_base_dir(config_path);
+                if dir.is_dir() {
+                    dialog = dialog.set_directory(dir);
+                }
+                self.pending_dialog
+                    .start_save(ui.ctx(), SettingsDialogTarget::SaveKeymap, dialog);
+            }
+
+            if ui
+                .add_enabled(
+                    cfg.ui.keymap_file.is_some(),
+                    egui::Button::new("Detach File"),
+                )
+                .on_hover_text("Stop referencing external keymap file (keeps current edits inline in config.toml).")
+                .clicked()
+            {
+                self.capturing_pc98_id = None;
+                cfg.ui.keymap_file = None;
+                cfg.ui.keymap = effective.diff_against(&default_map);
+                self.keymap_status = Some((false, "Detached keymap file (stored inline)".into()));
+            }
+
+            if ui.button("Reset All to Default").clicked() {
+                self.capturing_pc98_id = None;
+                cfg.ui.keymap_file = None;
+                cfg.ui.keymap.clear();
+                effective = KeyMapConfig::default_pc98();
+                self.keymap_status = Some((false, "Restored built-in default keymap".into()));
+            }
+        });
+
+        if let Some((is_err, ref msg)) = self.keymap_status {
+            let color = if is_err {
+                Color32::from_rgb(235, 95, 85)
+            } else {
+                Color32::from_rgb(110, 200, 120)
+            };
+            ui.colored_label(color, msg);
+        }
+
+        // Duplicate host-key conflict banner
+        let conflicts = effective.find_conflicts();
+        if !conflicts.is_empty() {
+            ui.add_space(4.0);
+            let details = conflicts
+                .iter()
+                .map(|(hk, owners)| format!("{hk} -> [{}]", owners.join(", ")))
+                .collect::<Vec<_>>()
+                .join("; ");
+            ui.colored_label(
+                Color32::from_rgb(235, 180, 75),
+                format!("Duplicate host key bindings detected: {details}"),
+            );
+        }
+
+        // Active key-capture intercept
+        if let Some(target_id) = self.capturing_pc98_id {
+            let captured_key = ui.ctx().input(|i| {
+                i.events.iter().find_map(|ev| match ev {
+                    egui::Event::Key {
+                        key,
+                        physical_key,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    } => Some(physical_key.unwrap_or(*key)),
+                    _ => None,
+                })
+            });
+            if let Some(host_key) = captured_key {
+                let msg = effective.assign_primary(target_id, host_key, self.swap_on_conflict);
+                self.capturing_pc98_id = None;
+                self.keymap_status = Some((false, msg));
+                effective_changed = true;
+            }
+        }
+
+        ui.add_space(6.0);
+        ui.separator();
+
+        // Filter & swap options
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.keymap_category, None, "All");
+            for cat in [
+                Pc98KeyCategory::Main,
+                Pc98KeyCategory::Function,
+                Pc98KeyCategory::EditCursor,
+                Pc98KeyCategory::Tenkey,
+                Pc98KeyCategory::Modifier,
+            ] {
+                ui.selectable_value(&mut self.keymap_category, Some(cat), cat.label());
+            }
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Search:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.keymap_filter)
+                    .hint_text("e.g. HELP, XFER, Shift, F1")
+                    .desired_width(180.0),
+            );
+            ui.checkbox(&mut self.swap_on_conflict, "Swap on conflict")
+                .on_hover_text(
+                    "When checked, assigning a host key already bound to another PC-98 key \
+                     swaps the two bindings automatically.",
+                );
+        });
+        ui.add_space(4.0);
+
+        let filter_lc = self.keymap_filter.trim().to_ascii_lowercase();
+
+        egui::Grid::new("keymap_editor_grid")
+            .num_columns(4)
+            .striped(true)
+            .spacing([10.0, 4.0])
+            .show(ui, |ui| {
+                ui.strong("PC-98 Key");
+                ui.strong("Scan");
+                ui.strong("Host Key(s)");
+                ui.strong("Actions");
+                ui.end_row();
+
+                for def in PC98_KEY_CATALOG {
+                    if let Some(cat) = self.keymap_category {
+                        if def.category != cat {
+                            continue;
+                        }
+                    }
+
+                    let bound = effective.host_keys_for(def.id);
+                    let has_binding = !bound.is_empty();
+                    let bound_text = if !has_binding {
+                        "(Unassigned)".to_string()
+                    } else {
+                        bound.join(", ")
+                    };
+
+                    if !filter_lc.is_empty() {
+                        let matches = def.label.to_ascii_lowercase().contains(&filter_lc)
+                            || def.id.to_ascii_lowercase().contains(&filter_lc)
+                            || bound_text.to_ascii_lowercase().contains(&filter_lc);
+                        if !matches {
+                            continue;
+                        }
+                    }
+
+                    let is_custom = bound != default_map.host_keys_for(def.id);
+                    let is_capturing = self.capturing_pc98_id == Some(def.id);
+
+                    if is_custom {
+                        ui.colored_label(Color32::from_rgb(130, 200, 255), def.label);
+                    } else {
+                        ui.label(def.label);
+                    }
+                    ui.monospace(format!("0x{:02X}", def.scan_code));
+
+                    if is_capturing {
+                        ui.colored_label(Color32::from_rgb(245, 200, 80), "Press any host key...");
+                    } else if has_binding {
+                        ui.small(&bound_text);
+                    } else {
+                        ui.monospace(&bound_text);
+                    }
+
+                    ui.horizontal(|ui| {
+                        if is_capturing {
+                            if ui.small_button("Cancel").clicked() {
+                                self.capturing_pc98_id = None;
+                            }
+                        } else if ui.small_button("Assign").clicked() {
+                            self.capturing_pc98_id = Some(def.id);
+                        }
+                        if ui
+                            .add_enabled(has_binding, egui::Button::new("Clear").small())
+                            .clicked()
+                        {
+                            self.capturing_pc98_id = None;
+                            effective.clear_binding(def.id);
+                            self.keymap_status =
+                                Some((false, format!("Cleared binding for '{}'", def.label)));
+                            effective_changed = true;
+                        }
+                        if ui
+                            .add_enabled(is_custom, egui::Button::new("Reset").small())
+                            .clicked()
+                        {
+                            self.capturing_pc98_id = None;
+                            effective.reset_key(def.id);
+                            self.keymap_status =
+                                Some((false, format!("Reset '{}' to default", def.label)));
+                            effective_changed = true;
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
+
+        if effective_changed {
+            cfg.ui.keymap = effective.diff_against(&base_map);
+        }
     }
 }
