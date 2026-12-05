@@ -3,6 +3,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const PC98_DEFAULT_SPEED: f64 = 10.0;
+pub const PC98_CLOCK_MIN_MHZ: f64 = 5.0;
+pub const PC98_CLOCK_MAX_MHZ: f64 = 100.0;
 pub const PC98_DEFAULT_FREQUENCY: u64 = 10_000_000;
 pub const PC98_FB_WIDTH: u32 = 640;
 pub const PC98_FB_HEIGHT: u32 = 400;

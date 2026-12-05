@@ -1,5 +1,5 @@
 pub use crate::machine::modules::disk::fdc::FddDriveStatus;
-pub use crate::machine::ResetKind;
+pub use crate::machine::{AudioVolumeConfig, ResetKind, PC98_DEFAULT_DIPSW, PC98_DEFAULT_MEMSW};
 use crate::machine::{Machine, MachineConfig};
 use crate::sync_state::{EmuInputEvent, FrameBuffer};
 use std::collections::VecDeque;
@@ -101,6 +101,34 @@ impl EmuCore {
 
     pub fn drain_audio_samples(&mut self) -> Vec<f32> {
         self.inner.drain_audio_samples()
+    }
+
+    pub fn set_clock_mhz(&mut self, clock_mhz: f64) -> f64 {
+        self.inner.set_clock_mhz(clock_mhz)
+    }
+
+    pub fn clock_mhz(&self) -> f64 {
+        self.inner.clock_mhz()
+    }
+
+    pub fn dipsw(&self) -> [u8; 3] {
+        self.inner.dipsw()
+    }
+
+    pub fn set_dipsw(&mut self, dipsw: [u8; 3]) {
+        self.inner.set_dipsw(dipsw);
+    }
+
+    pub fn memsw(&self) -> [u8; 8] {
+        self.inner.memsw()
+    }
+
+    pub fn set_memsw(&mut self, memsw: [u8; 8]) {
+        self.inner.set_memsw(memsw);
+    }
+
+    pub fn set_audio_volumes(&mut self, volume: AudioVolumeConfig) {
+        self.inner.set_audio_volumes(volume);
     }
 }
 

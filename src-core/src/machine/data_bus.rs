@@ -16,7 +16,7 @@ use crate::{
             pit8253::{Pit8253, Pit8253Response},
             upd4990::Upd4990,
         },
-        machine_definition::MachineConfig,
+        machine_definition::{AudioVolumeConfig, MachineConfig},
         memory_map::MemoryMap,
         modules::{
             audio::{
@@ -68,6 +68,7 @@ pub struct DataBus {
     pc98_opna_timer_a_id: Option<u32>,
     pc98_opna_timer_b_id: Option<u32>,
     pc98_pcm86_timer_id: Option<u32>,
+    audio_volumes: AudioVolumeConfig,
     last_pit_cpu_cycles: u64,
 }
 
@@ -99,6 +100,7 @@ impl DataBus {
             pc98_opna_timer_a_id: None,
             pc98_opna_timer_b_id: None,
             pc98_pcm86_timer_id: None,
+            audio_volumes: AudioVolumeConfig::default(),
             last_pit_cpu_cycles: 0,
         }
     }
@@ -169,6 +171,37 @@ impl DataBus {
         self.pc98_fdc.flush_to_disk()
     }
 
+    pub fn on_cpu_freq_changed(&mut self, cpu_freq_hz: u64) {
+        self.pit8253.set_cpu_freq(cpu_freq_hz);
+        if self.pc98_sound86_enabled {
+            self.pc98_sound86.on_cpu_freq_changed(cpu_freq_hz);
+        }
+    }
+
+    pub fn dipsw(&self) -> [u8; 3] {
+        self.pc98_sys.dipsw.sw
+    }
+
+    pub fn set_dipsw(&mut self, dipsw: [u8; 3]) {
+        self.initial_dipsw = dipsw;
+        self.pc98_sys.dipsw.sw = dipsw;
+    }
+
+    pub fn memsw(&self) -> [u8; 8] {
+        self.mem_map.read_memsw()
+    }
+
+    pub fn set_memsw(&mut self, memsw: [u8; 8]) {
+        self.mem_map.set_initial_memsw(memsw);
+        self.mem_map.write_memsw(memsw);
+    }
+
+    pub fn set_audio_volumes(&mut self, volume: AudioVolumeConfig) {
+        let vol = volume.clamped();
+        self.audio_volumes = vol;
+        self.pc98_sound86.set_gains(vol.opna, vol.pcm86);
+    }
+
     pub fn init(&mut self, config: &MachineConfig) {
         self.ports.clear();
         self.timing.clear_timers();
@@ -186,6 +219,7 @@ impl DataBus {
             .as_deref()
             .expect("PC-98 itf.rom data must be loaded");
 
+        self.mem_map.set_initial_memsw(config.pc98.memsw);
         self.mem_map.init(bios_data, itf_data);
 
         self.pc98_video.reset(&config.pc98.dipsw);
@@ -206,12 +240,22 @@ impl DataBus {
 
         if let Some(ref img) = config.pc98.fd0_data {
             self.pc98_fdc
-                .insert_disk(0, img.data.clone(), img.path.clone())
+                .insert_disk_with_protect(
+                    0,
+                    img.data.clone(),
+                    img.path.clone(),
+                    img.write_protected || config.pc98.fd0_write_protect,
+                )
                 .expect("Failed to mount PC-98 fd0 image");
         }
         if let Some(ref img) = config.pc98.fd1_data {
             self.pc98_fdc
-                .insert_disk(1, img.data.clone(), img.path.clone())
+                .insert_disk_with_protect(
+                    1,
+                    img.data.clone(),
+                    img.path.clone(),
+                    img.write_protected || config.pc98.fd1_write_protect,
+                )
                 .expect("Failed to mount PC-98 fd1 image");
         }
 
@@ -365,6 +409,7 @@ impl DataBus {
             self.pc98_opna_timer_b_id = None;
             self.pc98_pcm86_timer_id = None;
         }
+        self.set_audio_volumes(config.pc98.volume);
     }
 
     /// System reset (ITF reboot) preserving mounted ROMs, font, rhythm WAVs, and FDD media.
@@ -450,15 +495,28 @@ impl DataBus {
 
     pub fn drain_audio_samples(&mut self) -> Vec<f32> {
         self.pcspeaker.flush_samples();
-        let beep_samples = self.pcspeaker.drain_samples();
-        if self.pc98_sound86_enabled {
+        let mut beep_samples = self.pcspeaker.drain_samples();
+        let beep_gain = self.audio_volumes.beep;
+        if (beep_gain - 1.0).abs() > f32::EPSILON {
+            for s in &mut beep_samples {
+                *s *= beep_gain;
+            }
+        }
+        let mut out = if self.pc98_sound86_enabled {
             let cpu_cycles = self.timing.cycles();
             let cpu_freq = self.timing.freq();
-            return self
-                .pc98_sound86
-                .drain_mixed_samples(cpu_cycles, cpu_freq, beep_samples);
+            self.pc98_sound86
+                .drain_mixed_samples(cpu_cycles, cpu_freq, beep_samples)
+        } else {
+            beep_samples
+        };
+        let master = self.audio_volumes.master;
+        if (master - 1.0).abs() > f32::EPSILON {
+            for s in &mut out {
+                *s = (*s * master).clamp(-1.0, 1.0);
+            }
         }
-        beep_samples
+        out
     }
 
     pub fn reset_cycles(&mut self, cpu_cycles: u64) {

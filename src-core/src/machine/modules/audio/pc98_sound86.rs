@@ -40,6 +40,9 @@ pub struct Pc98Sound86 {
     sample_frac: f64,
     sample_buffer: Vec<f32>,
     mix_scratch: Vec<i32>,
+    pcm86_scratch: Vec<i32>,
+    opna_gain: f32,
+    pcm86_gain: f32,
 }
 
 impl Default for Pc98Sound86 {
@@ -66,6 +69,9 @@ impl Pc98Sound86 {
             sample_frac: 0.0,
             sample_buffer: Vec::with_capacity(4096),
             mix_scratch: Vec::with_capacity(4096),
+            pcm86_scratch: Vec::with_capacity(4096),
+            opna_gain: 1.0,
+            pcm86_gain: 1.0,
         }
     }
 
@@ -114,6 +120,15 @@ impl Pc98Sound86 {
         self.irq
     }
 
+    pub fn set_gains(&mut self, opna_gain: f32, pcm86_gain: f32) {
+        self.opna_gain = opna_gain.clamp(0.0, 1.0);
+        self.pcm86_gain = pcm86_gain.clamp(0.0, 1.0);
+    }
+
+    pub fn on_cpu_freq_changed(&mut self, cpu_freq_hz: u64) {
+        self.pcm86.on_cpu_freq_changed(cpu_freq_hz);
+    }
+
     fn render_frames(&mut self, frames: usize, cpu_cycles: u64) -> bool {
         if frames == 0 {
             return false;
@@ -123,9 +138,26 @@ impl Pc98Sound86 {
         self.mix_scratch.resize(samples, 0);
 
         self.opna.mix_pcm(&mut self.mix_scratch, frames);
-        let pcm_act = self
-            .pcm86
-            .mix_pcm(&mut self.mix_scratch, frames, cpu_cycles);
+        if (self.opna_gain - 1.0).abs() > f32::EPSILON {
+            for s in &mut self.mix_scratch {
+                *s = (*s as f32 * self.opna_gain).round() as i32;
+            }
+        }
+
+        let pcm_act = if (self.pcm86_gain - 1.0).abs() > f32::EPSILON {
+            self.pcm86_scratch.clear();
+            self.pcm86_scratch.resize(samples, 0);
+            let act = self
+                .pcm86
+                .mix_pcm(&mut self.pcm86_scratch, frames, cpu_cycles);
+            for (dst, &src) in self.mix_scratch.iter_mut().zip(self.pcm86_scratch.iter()) {
+                *dst = dst.saturating_add((src as f32 * self.pcm86_gain).round() as i32);
+            }
+            act
+        } else {
+            self.pcm86
+                .mix_pcm(&mut self.mix_scratch, frames, cpu_cycles)
+        };
 
         if self.sample_buffer.len() + samples > MAX_BUFFERED_SAMPLES {
             let overflow = (self.sample_buffer.len() + samples) - MAX_BUFFERED_SAMPLES;

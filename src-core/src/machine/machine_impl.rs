@@ -6,7 +6,7 @@
 use super::{
     cpu::{REG_CS, REG_DS},
     modules::disk::fdc::FddDriveStatus,
-    Machine, ResetKind,
+    AudioVolumeConfig, Machine, ResetKind,
 };
 use crate::{
     machine::cpu::BYTE_REG_TABLE,
@@ -83,6 +83,39 @@ impl Machine {
 
     pub fn drain_audio_samples(&mut self) -> Vec<f32> {
         self.data_bus.drain_audio_samples()
+    }
+
+    pub fn set_clock_mhz(&mut self, clock_mhz: f64) -> f64 {
+        let applied = self
+            .spd_ctrl
+            .set_speed(clock_mhz, self.data_bus.timing_mut());
+        self.data_bus
+            .on_cpu_freq_changed(self.spd_ctrl.max_cycles_per_sec());
+        applied
+    }
+
+    pub fn clock_mhz(&self) -> f64 {
+        self.spd_ctrl.clock_mhz()
+    }
+
+    pub fn dipsw(&self) -> [u8; 3] {
+        self.data_bus.dipsw()
+    }
+
+    pub fn set_dipsw(&mut self, dipsw: [u8; 3]) {
+        self.data_bus.set_dipsw(dipsw);
+    }
+
+    pub fn memsw(&self) -> [u8; 8] {
+        self.data_bus.memsw()
+    }
+
+    pub fn set_memsw(&mut self, memsw: [u8; 8]) {
+        self.data_bus.set_memsw(memsw);
+    }
+
+    pub fn set_audio_volumes(&mut self, volume: AudioVolumeConfig) {
+        self.data_bus.set_audio_volumes(volume);
     }
 
     fn execute_cpu(&mut self, input_events: &mut VecDeque<EmuInputEvent>) {

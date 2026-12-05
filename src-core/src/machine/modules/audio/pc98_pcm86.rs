@@ -177,6 +177,11 @@ impl Pc98Pcm86 {
         }
     }
 
+    pub fn on_cpu_freq_changed(&mut self, cpu_freq_hz: u64) {
+        let rate_idx = self.fifo & 0x07;
+        self.set_pcm_rate(rate_idx, cpu_freq_hz);
+    }
+
     fn advance_virtual_clock(&mut self, cpu_cycles: u64) -> u64 {
         let now_q6 = cpu_cycles << 6;
         let mut past_q6 = now_q6.saturating_sub(self.lastclock_q6);

@@ -10,12 +10,13 @@ use std::path::Path;
 
 fn make_pc98_machine(bios: Vec<u8>, itf: Vec<u8>) -> Machine {
     let config = MachineConfig {
-        speed: PC98_DEFAULT_SPEED,
+        clock_mhz: PC98_DEFAULT_SPEED,
         pc98: Pc98Config {
             bios_data: Some(bios),
             itf_data: Some(itf),
             ..Pc98Config::default()
         },
+        ..MachineConfig::default()
     };
     let mut m = Machine::new();
     m.init(config);
@@ -176,13 +177,14 @@ fn pc98_p4_real_rom_renders_japanese_bios_text() {
     }
 
     let config = MachineConfig {
-        speed: PC98_DEFAULT_SPEED,
+        clock_mhz: PC98_DEFAULT_SPEED,
         pc98: Pc98Config {
             bios_data: Some(std::fs::read(&bios_path).expect("read bios_ux.rom")),
             itf_data: Some(std::fs::read(&itf_path).expect("read itf_ux.rom")),
             font_data: Some(std::fs::read(&font_path).expect("read font_ux.rom")),
             ..Pc98Config::default()
         },
+        ..MachineConfig::default()
     };
     let mut m = Machine::new();
     m.init(config);
@@ -230,17 +232,19 @@ fn verify_pc98_bios_reads_ipl_from_image(image_rel: &str) {
     }
 
     let config = MachineConfig {
-        speed: PC98_DEFAULT_SPEED,
+        clock_mhz: PC98_DEFAULT_SPEED,
         pc98: Pc98Config {
             bios_data: Some(std::fs::read(&bios_path).expect("read bios_ux.rom")),
             itf_data: Some(std::fs::read(&itf_path).expect("read itf_ux.rom")),
             font_data: Some(std::fs::read(&font_path).expect("read font_ux.rom")),
             fd0_data: Some(Pc98FddImage {
                 data: std::fs::read(&fdd_path).expect("read floppy image"),
+                write_protected: false,
                 path: None,
             }),
             ..Pc98Config::default()
         },
+        ..MachineConfig::default()
     };
 
     let mut m = Machine::new();
@@ -381,17 +385,19 @@ fn pc98_p6_msdos33_boots_to_prompt_and_executes_command() {
     }
 
     let config = MachineConfig {
-        speed: PC98_DEFAULT_SPEED,
+        clock_mhz: PC98_DEFAULT_SPEED,
         pc98: Pc98Config {
             bios_data: Some(std::fs::read(&bios_path).expect("read bios_ux.rom")),
             itf_data: Some(std::fs::read(&itf_path).expect("read itf_ux.rom")),
             font_data: Some(std::fs::read(&font_path).expect("read font_ux.rom")),
             fd0_data: Some(Pc98FddImage {
                 data: std::fs::read(&fdd_path).expect("read dos33-1.fdi"),
+                write_protected: false,
                 path: None,
             }),
             ..Pc98Config::default()
         },
+        ..MachineConfig::default()
     };
 
     let mut m = Machine::new();
@@ -759,13 +765,14 @@ fn pc98_p9_sound86_id_rom_opna_fm_ssg_and_timer_irq12() {
         .copy_from_slice(&[0x01, 0x00, 0x00, 0x00, 0xD2, 0x00, 0x08, 0x00, 0xCB]);
 
     let config = MachineConfig {
-        speed: PC98_DEFAULT_SPEED,
+        clock_mhz: PC98_DEFAULT_SPEED,
         pc98: Pc98Config {
             bios_data: Some(bios),
             itf_data: Some(itf),
             sound_data: Some(sound_rom),
             ..Pc98Config::default()
         },
+        ..MachineConfig::default()
     };
     let mut m = Machine::new();
     m.init(config);
@@ -910,7 +917,7 @@ fn pc98_p9_real_sound_ux_rom_and_rhythm_wavs_load_and_play() {
     }
 
     let config = MachineConfig {
-        speed: PC98_DEFAULT_SPEED,
+        clock_mhz: PC98_DEFAULT_SPEED,
         pc98: Pc98Config {
             bios_data: Some(std::fs::read(&bios_path).expect("read bios_ux.rom")),
             itf_data: Some(std::fs::read(&itf_path).expect("read itf_ux.rom")),
@@ -925,6 +932,7 @@ fn pc98_p9_real_sound_ux_rom_and_rhythm_wavs_load_and_play() {
             ],
             ..Pc98Config::default()
         },
+        ..MachineConfig::default()
     };
     let mut m = Machine::new();
     m.init(config);
@@ -1141,4 +1149,130 @@ fn pc98_p12_dmac_fdc_write_sector_and_flush_on_eject() {
     for i in 0..1024usize {
         assert_eq!(saved[off + i], ((i * 7 + 3) & 0xFF) as u8);
     }
+}
+
+#[test]
+fn pc98_p13_clock_fixed_bounds_clamp_and_live_update() {
+    let bios = vec![0x90; PC98_BIOS_ROM_SIZE];
+    let itf = vec![0x90; PC98_ITF_ROM_SIZE];
+    let config = MachineConfig {
+        clock_mhz: 200.0,
+        pc98: Pc98Config {
+            bios_data: Some(bios),
+            itf_data: Some(itf),
+            ..Pc98Config::default()
+        },
+    };
+    let mut m = Machine::new();
+    m.init(config);
+
+    // Clamped to fixed upper bound (100 MHz) at init
+    assert_eq!(m.clock_mhz(), 100.0);
+    assert_eq!(m.spd_ctrl.max_cycles_per_sec(), 100_000_000);
+
+    // Live update below fixed lower bound clamps to 5 MHz
+    assert_eq!(m.set_clock_mhz(2.5), 5.0);
+    assert_eq!(m.clock_mhz(), 5.0);
+    assert_eq!(m.spd_ctrl.max_cycles_per_sec(), 5_000_000);
+
+    // Valid mid-range clock (40 MHz) applies directly
+    assert_eq!(m.set_clock_mhz(40.0), 40.0);
+    assert_eq!(m.spd_ctrl.max_cycles_per_sec(), 40_000_000);
+}
+
+#[test]
+fn pc98_p13_fdd_config_write_protect() {
+    let bios = vec![0x90; PC98_BIOS_ROM_SIZE];
+    let itf = vec![0x90; PC98_ITF_ROM_SIZE];
+    // Minimal 1.25MB 2HD raw image (77*2*8*1024 = 1_261_568 bytes)
+    let raw_2hd = vec![0u8; 77 * 2 * 8 * 1024];
+    let config = MachineConfig {
+        pc98: Pc98Config {
+            bios_data: Some(bios),
+            itf_data: Some(itf),
+            fd0_write_protect: true,
+            fd1_write_protect: false,
+            fd0_data: Some(Pc98FddImage {
+                data: raw_2hd.clone(),
+                path: None,
+                write_protected: false,
+            }),
+            fd1_data: Some(Pc98FddImage {
+                data: raw_2hd,
+                path: None,
+                write_protected: false,
+            }),
+            ..Pc98Config::default()
+        },
+        ..MachineConfig::default()
+    };
+    let mut m = Machine::new();
+    m.init(config);
+
+    let statuses = m.fdd_statuses();
+    assert!(statuses[0].inserted && statuses[0].write_protected);
+    assert!(statuses[1].inserted && !statuses[1].write_protected);
+}
+
+#[test]
+fn pc98_p13_memsw_persistence_and_hard_reset() {
+    use super::ResetKind;
+
+    let custom_memsw = [0x4A, 0x05, 0x04, 0x01, 0x02, 0x00, 0x00, 0x6E];
+    let bios = vec![0x90; PC98_BIOS_ROM_SIZE];
+    let itf = vec![0x90; PC98_ITF_ROM_SIZE];
+    let config = MachineConfig {
+        pc98: Pc98Config {
+            memsw: custom_memsw,
+            bios_data: Some(bios),
+            itf_data: Some(itf),
+            ..Pc98Config::default()
+        },
+        ..MachineConfig::default()
+    };
+    let mut m = Machine::new();
+    m.init(config);
+
+    // Configured memsw is loaded at 0xA3FE2 + i*4
+    assert_eq!(m.memsw(), custom_memsw);
+    assert_eq!(m.data_bus.read8(0xA3FE2), 0x4A);
+    assert_eq!(m.data_bus.read8(0xA3FF2), 0x02);
+
+    // Guest modifies MSW (e.g. via HELP setup screen or SWITCH.EXE)
+    m.data_bus.write_port_u8(0x68, 0x0D); // enable MSW write
+    m.data_bus.write8(0xA3FE2, 0x55);
+    assert_eq!(m.memsw()[0], 0x55);
+
+    // Soft reset preserves live guest MSW modification
+    m.reset(ResetKind::Soft).unwrap();
+    assert_eq!(m.memsw()[0], 0x55);
+
+    // Hard reset restores configured initial_memsw
+    m.reset(ResetKind::Hard).unwrap();
+    assert_eq!(m.memsw(), custom_memsw);
+}
+
+#[test]
+fn pc98_p13_audio_volume_balance() {
+    use super::AudioVolumeConfig;
+
+    let bios = vec![0x90; PC98_BIOS_ROM_SIZE];
+    let itf = vec![0x90; PC98_ITF_ROM_SIZE];
+    let mut m = make_pc98_machine(bios, itf);
+
+    // Enable BEEP (unmute via SysPort Port C bit3=0) and advance 1 frame
+    m.data_bus.write_port_u8(0x37, 0x06);
+    m.set_audio_volumes(AudioVolumeConfig {
+        master: 0.0,
+        opna: 1.0,
+        pcm86: 1.0,
+        beep: 1.0,
+    });
+    let mut events = VecDeque::new();
+    m.execute_frame(&mut events);
+    let muted = m.drain_audio_samples();
+    assert!(
+        muted.iter().all(|&s| s == 0.0),
+        "master=0.0 must produce silence"
+    );
 }

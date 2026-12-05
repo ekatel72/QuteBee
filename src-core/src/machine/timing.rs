@@ -176,11 +176,13 @@ impl Timing {
     }
 
     pub fn set_freq(&mut self, freq: u64) {
+        let freq = freq.max(1);
         self.frequency_hz = freq;
         for timer in self.timers.iter_mut() {
             if timer.hz != 0 {
-                timer.interval = (freq as f64 / timer.hz as f64) as u64;
+                timer.interval = ((freq as f64 / timer.hz as f64) as u64).max(1);
             }
         }
+        self.calculate_next_fire_cycles();
     }
 }

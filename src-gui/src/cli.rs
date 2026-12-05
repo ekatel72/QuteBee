@@ -3,16 +3,20 @@ use std::path::PathBuf;
 
 pub const CONFIG_FLAG_SHORT: &str = "-c";
 pub const CONFIG_FLAG_LONG: &str = "--config";
+const AUTOSTART_FLAG_SHORT: &str = "-a";
+const AUTOSTART_FLAG_LONG: &str = "--autostart";
 const HELP_FLAG_SHORT: &str = "-h";
 const HELP_FLAG_LONG: &str = "--help";
 
-const USAGE: &str = "Usage: qutebee [-c | --config <PATH>] [-h | --help]\n  \
+const USAGE: &str = "Usage: qutebee [-c | --config <PATH>] [-a | --autostart] [-h | --help]\n  \
 -c, --config <PATH>  Path to config.toml (no fallback search)\n  \
+-a, --autostart      Skip settings window and start emulation immediately\n  \
 -h, --help           Show this help";
 
 #[derive(Debug, Default)]
 pub struct CliOptions {
     pub config_path: Option<PathBuf>,
+    pub autostart: bool,
 }
 
 impl CliOptions {
@@ -37,6 +41,8 @@ impl CliOptions {
                 set_config_path(&mut opts, arg, value)?;
             } else if let Some(value) = arg.strip_prefix("--config=") {
                 set_config_path(&mut opts, CONFIG_FLAG_LONG, value)?;
+            } else if arg == AUTOSTART_FLAG_SHORT || arg == AUTOSTART_FLAG_LONG {
+                opts.autostart = true;
             } else {
                 bail!("Unknown argument: {}\n{}", arg, USAGE);
             }
@@ -68,6 +74,7 @@ mod tests {
     fn no_args_gives_none() {
         let opts = CliOptions::parse(&args(&[])).unwrap();
         assert!(opts.config_path.is_none());
+        assert!(!opts.autostart);
     }
 
     #[test]
@@ -86,6 +93,14 @@ mod tests {
     fn long_flag_eq_value() {
         let opts = CliOptions::parse(&args(&["--config=y.toml"])).unwrap();
         assert_eq!(opts.config_path, Some(PathBuf::from("y.toml")));
+    }
+
+    #[test]
+    fn autostart_short_and_long() {
+        assert!(CliOptions::parse(&args(&["-a"])).unwrap().autostart);
+        let opts = CliOptions::parse(&args(&["--autostart", "-c", "x.toml"])).unwrap();
+        assert!(opts.autostart);
+        assert_eq!(opts.config_path, Some(PathBuf::from("x.toml")));
     }
 
     #[test]

@@ -13,7 +13,7 @@ const PC98_MODIFIER_SCAN_CODES: [u8; 5] = [0x70, 0x71, 0x72, 0x73, 0x74]; // SHI
 pub struct InputProcessor {
     max_cycles_per_sec: u64,
     cycles_per_frame: u64,
-    current_frame: u64,
+    accumulated_cycles: u64,
     start_ticks: u64,
     // Store the repeat fire tick. The index should be emu_scan_code.
     keyboard_state: [Option<u64>; 0x80],
@@ -34,7 +34,7 @@ impl InputProcessor {
         InputProcessor {
             max_cycles_per_sec: PC98_DEFAULT_FREQUENCY,
             cycles_per_frame: PC98_DEFAULT_FREQUENCY / FPS,
-            current_frame: 1,
+            accumulated_cycles: 0,
             start_ticks: 0,
             keyboard_state: [None; 0x80],
             pending_events: Vec::new(),
@@ -45,7 +45,10 @@ impl InputProcessor {
     }
 
     pub fn update_inputs(&mut self, events: Vec<EmuInputEvent>, end_ticks: u64) {
-        let start_cycle = self.cycles_per_frame * self.current_frame;
+        if self.accumulated_cycles == 0 {
+            self.accumulated_cycles = self.cycles_per_frame;
+        }
+        let start_cycle = self.accumulated_cycles;
         for evt in events {
             let elapsed_ms = evt.timestamp_ms.saturating_sub(self.start_ticks);
             let fire_cycle = start_cycle + (elapsed_ms * self.max_cycles_per_sec / 1000);
@@ -134,13 +137,21 @@ impl InputProcessor {
                 *state = Some(*fire_tick);
             }
         }
-        self.current_frame += 1;
+        self.accumulated_cycles = self
+            .accumulated_cycles
+            .saturating_add(self.cycles_per_frame);
         self.start_ticks = end_ticks;
     }
 
     pub fn set_max_cycles_per_sec(&mut self, cycles: u64) {
         self.max_cycles_per_sec = cycles;
         self.cycles_per_frame = cycles / FPS;
+    }
+
+    pub fn reset_cycle_counter(&mut self) {
+        self.accumulated_cycles = 0;
+        self.keyboard_state = [None; 0x80];
+        self.pending_events.clear();
     }
 
     pub fn set_start_ticks(&mut self, ticks: u64) {
@@ -198,5 +209,32 @@ mod tests {
         assert_eq!(repeated.len(), 1);
         assert_eq!(repeated[0].scan_code, 0x1D);
         assert!(repeated[0].pressed);
+    }
+
+    #[test]
+    fn clock_change_keeps_fire_cycle_monotonic() {
+        let mut proc = InputProcessor::new();
+        proc.set_max_cycles_per_sec(10_000_000);
+        let key_evt = |timestamp_ms: u64| EmuInputEvent {
+            kind: EmuInputKind::Key,
+            timestamp_ms,
+            fire_cycle: 0,
+            scan_code: 0x1D,
+            pressed: true,
+            x_rel: 0,
+            y_rel: 0,
+        };
+
+        for f in 0..10 {
+            proc.update_inputs(vec![], f * 16);
+        }
+        proc.update_inputs(vec![key_evt(160)], 166);
+        let c1 = proc.events()[0].fire_cycle;
+
+        // Dropping CPU clock from 10MHz to 5MHz must not rewind fire_cycle.
+        proc.set_max_cycles_per_sec(5_000_000);
+        proc.update_inputs(vec![key_evt(176)], 182);
+        let c2 = proc.events()[0].fire_cycle;
+        assert!(c2 > c1, "fire_cycle must stay monotonic: c1={c1}, c2={c2}");
     }
 }

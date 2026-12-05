@@ -10,6 +10,10 @@ mod pc98_tests;
 mod ports;
 mod timing;
 
-pub use machine_definition::{Machine, MachineConfig, Pc98Config, Pc98FddImage, ResetKind};
+pub use chipset::pc98_sys::PC98_DEFAULT_DIPSW;
+pub use machine_definition::{
+    AudioVolumeConfig, Machine, MachineConfig, Pc98Config, Pc98FddImage, ResetKind,
+};
+pub use memory_map::PC98_DEFAULT_MEMSW;
 pub use ports::PortsCalleeId;
 pub use timing::Timing;

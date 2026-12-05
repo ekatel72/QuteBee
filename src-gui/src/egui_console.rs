@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 use crate::emulator::EmuStatusSnapshot;
+use crate::settings_ui::CLOCK_PRESETS_MHZ;
 use eframe::egui::{
     self, Color32, ColorImage, PointerButton, Pos2, Rect, TextureHandle, TextureOptions, Vec2,
 };
 use qutebee_core::emu_api::FddDriveStatus;
 use qutebee_core::sync_state::{EmuInputEvent, EmuInputKind, FrameBuffer};
+use qutebee_core::types::{PC98_CLOCK_MAX_MHZ, PC98_CLOCK_MIN_MHZ};
 use std::time::Instant;
 
 const TOP_BAR_ID: &str = "top_bar";
@@ -17,10 +19,13 @@ const MOUSE_REL_MIN: f32 = -128.0;
 const MOUSE_REL_MAX: f32 = 127.0;
 const DEFAULT_MOUSE_SENSITIVITY: f32 = 0.55;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum MenuAction {
+    OpenSettings,
+    SaveConfig,
     ResetSoft,
     ResetHard,
+    SetClockMhz(f64),
     Exit,
     OpenFloppy(usize),
     EjectFloppy(usize),
@@ -81,7 +86,12 @@ impl EguiConsole {
         }
     }
 
-    pub fn draw_top_bar(&self, ui: &mut egui::Ui, status: &EmuStatusSnapshot) -> Vec<MenuAction> {
+    pub fn draw_top_bar(
+        &self,
+        ui: &mut egui::Ui,
+        status: &EmuStatusSnapshot,
+        config_dirty: bool,
+    ) -> Vec<MenuAction> {
         let mut actions = Vec::new();
         egui::Panel::top(TOP_BAR_ID).show(ui, |ui| {
             ui.add_enabled_ui(!self.grabbed(), |ui| {
@@ -93,6 +103,16 @@ impl EguiConsole {
                             .clicked()
                         {
                             actions.push(MenuAction::FlushFloppies);
+                        }
+                        if ui
+                            .add_enabled(config_dirty, egui::Button::new("Save Config"))
+                            .clicked()
+                        {
+                            actions.push(MenuAction::SaveConfig);
+                        }
+                        ui.separator();
+                        if ui.button("Settings...").clicked() {
+                            actions.push(MenuAction::OpenSettings);
                         }
                         ui.separator();
                         if ui.button("Exit").clicked() {
@@ -106,6 +126,39 @@ impl EguiConsole {
                         }
                         if ui.button("Hard Reset").clicked() {
                             actions.push(MenuAction::ResetHard);
+                        }
+                        ui.separator();
+                        ui.menu_button(format!("CPU Clock ({:.1} MHz)", status.clock_mhz), |ui| {
+                            let mut clk = status
+                                .clock_mhz
+                                .clamp(PC98_CLOCK_MIN_MHZ, PC98_CLOCK_MAX_MHZ);
+                            if ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut clk,
+                                        PC98_CLOCK_MIN_MHZ..=PC98_CLOCK_MAX_MHZ,
+                                    )
+                                    .logarithmic(true)
+                                    .fixed_decimals(1)
+                                    .suffix(" MHz"),
+                                )
+                                .changed()
+                            {
+                                actions.push(MenuAction::SetClockMhz((clk * 10.0).round() / 10.0));
+                            }
+                            ui.separator();
+                            for &preset in CLOCK_PRESETS_MHZ {
+                                let selected = (status.clock_mhz - preset).abs() < 0.05;
+                                let btn = egui::Button::new(format!("{preset:.1} MHz"))
+                                    .selected(selected);
+                                if ui.add(btn).clicked() {
+                                    actions.push(MenuAction::SetClockMhz(preset));
+                                }
+                            }
+                        });
+                        ui.separator();
+                        if ui.button("Settings...").clicked() {
+                            actions.push(MenuAction::OpenSettings);
                         }
                     });
 
@@ -131,7 +184,7 @@ impl EguiConsole {
         actions
     }
 
-    pub fn draw_screen(&mut self, ui: &mut egui::Ui) {
+    pub fn draw_screen(&mut self, ui: &mut egui::Ui, allow_grab: bool) {
         let Some(texture) = self.screen_texture.as_ref() else {
             ui.centered_and_justified(|ui| {
                 ui.label(WAITING_MESSAGE);
@@ -152,7 +205,7 @@ impl EguiConsole {
             .sense(egui::Sense::click());
         let painted = ui.centered_and_justified(|ui| ui.add(image));
         self.display_rect = Some(painted.inner.rect);
-        if !self.grabbed && painted.inner.clicked_by(PointerButton::Primary) {
+        if allow_grab && !self.grabbed && painted.inner.clicked_by(PointerButton::Primary) {
             self.set_grabbed(ui.ctx(), true);
         }
     }
@@ -190,13 +243,11 @@ impl EguiConsole {
     pub fn collect_events(&mut self, ctx: &egui::Context) -> Vec<EmuInputEvent> {
         let timestamp_ms = self.ticks_ms();
 
-        let mut close_requested = false;
         let mut raw_keys: Vec<(egui::Key, Option<egui::Key>, bool)> = Vec::new();
         let mut raw_buttons: Vec<(Pos2, PointerButton, bool, egui::Modifiers)> = Vec::new();
         let mut raw_motion = Vec2::ZERO;
         let mut pointer_delta = Vec2::ZERO;
         ctx.input(|i| {
-            close_requested = i.viewport().close_requested();
             for event in &i.events {
                 match event {
                     egui::Event::Key {
@@ -229,13 +280,6 @@ impl EguiConsole {
         });
 
         let mut events = Vec::new();
-        if close_requested {
-            if self.grabbed {
-                self.set_grabbed(ctx, false);
-            }
-            events.push(Self::emu_event(EmuInputKind::Quit, 0, false, timestamp_ms));
-        }
-
         for (key, physical_key, pressed) in raw_keys {
             let debug_kind = match key {
                 egui::Key::F11 => Some(EmuInputKind::Debug1),
@@ -307,6 +351,12 @@ impl EguiConsole {
         self.start_instant.elapsed().as_millis() as u64
     }
 
+    pub fn release_grab(&mut self, ctx: &egui::Context) {
+        if self.grabbed {
+            self.set_grabbed(ctx, false);
+        }
+    }
+
     fn set_grabbed(&mut self, ctx: &egui::Context, grabbed: bool) {
         self.grabbed = grabbed;
         ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(Self::grab_mode(grabbed)));
@@ -353,26 +403,39 @@ impl EguiConsole {
         self.fps.map(|fps| format!("{fps:.2} FPS"))
     }
 
-    pub fn status_text(&self) -> String {
-        let size = if self.fb_width > 0 && self.fb_height > 0 {
-            format!("{}x{}", self.fb_width, self.fb_height)
-        } else {
-            "--x--".to_string()
-        };
-        let fps = self.fps_text().unwrap_or_else(|| "--".to_string());
-        let mouse = if self.grabbed {
+    /// Menu bar status text (mouse capture state only; FPS removed, size moved to window title bar).
+    pub fn status_text(&self) -> &'static str {
+        if self.grabbed {
             "mouse: captured (Ctrl+Alt / middle-click releases)"
         } else {
             "mouse: free (click screen to capture)"
-        };
-        format!("{size} | {fps} | {mouse}")
+        }
     }
 
-    pub fn update_title(&mut self, ctx: &egui::Context) {
-        let Some(fps_text) = self.fps_text() else {
-            return;
+    pub fn set_launcher_title(&mut self, ctx: &egui::Context, config_dirty: bool) {
+        let prefix = if config_dirty {
+            format!("{}*", self.base_title)
+        } else {
+            self.base_title.clone()
         };
-        let title = format!("{} - {}", self.base_title, fps_text);
+        let title = format!("{prefix} - Settings");
+        if title != self.last_title {
+            self.last_title = title.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
+    }
+
+    pub fn update_title(&mut self, ctx: &egui::Context, config_dirty: bool) {
+        let prefix = if config_dirty {
+            format!("{}*", self.base_title)
+        } else {
+            self.base_title.clone()
+        };
+        let size = self.size_text();
+        let title = match self.fps_text() {
+            Some(fps_text) => format!("{prefix} - {size} - {fps_text}"),
+            None => format!("{prefix} - {size}"),
+        };
         if title != self.last_title {
             self.last_title = title.clone();
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
@@ -386,6 +449,15 @@ impl EguiConsole {
     pub fn set_mouse_sensitivity(&mut self, sensitivity: f32) {
         self.mouse_sensitivity = sensitivity;
     }
+
+    fn size_text(&self) -> String {
+        if self.fb_width > 0 && self.fb_height > 0 {
+            format!("{}x{}", self.fb_width, self.fb_height)
+        } else {
+            "--x--".to_string()
+        }
+    }
+
     fn emu_event(
         kind: EmuInputKind,
         scan_code: u8,

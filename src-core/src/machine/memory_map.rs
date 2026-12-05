@@ -8,6 +8,7 @@ use std::cmp::min;
 
 pub const MEMORY_RANGE: usize = 0x100000;
 pub const MEMORY_MASK: u32 = 0x0FFFFF;
+pub const PC98_DEFAULT_MEMSW: [u8; 8] = [0x48, 0x05, 0x04, 0x00, 0x01, 0x00, 0x00, 0x6E];
 
 const PC98_TVRAM_START: usize = 0xA0000;
 const PC98_TVRAM_ATTR_START: usize = 0xA2000;
@@ -20,7 +21,6 @@ const PC98_GRAM_E_START: usize = 0xE0000;
 const PC98_GRAM_E_SIZE: usize = 0x08000;
 const PC98_BIOS_START: usize = 0xE8000;
 const PC98_ITF_START: usize = 0xF8000;
-const PC98_DEFAULT_MEMSW: [u8; 8] = [0x48, 0x05, 0x04, 0x00, 0x01, 0x00, 0x00, 0x6E];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MemoryError {
@@ -41,6 +41,7 @@ pub struct MemoryMap {
     itf_bank: bool,
     analog_16color: bool,
     msw_accessable: bool,
+    initial_memsw: [u8; 8],
     bios_rom: Vec<u8>,
     itf_rom: Vec<u8>,
     sound_rom: Option<Vec<u8>>,
@@ -69,6 +70,7 @@ impl MemoryMap {
             itf_bank: true,
             analog_16color: false,
             msw_accessable: false,
+            initial_memsw: PC98_DEFAULT_MEMSW,
             bios_rom: Vec::new(),
             itf_rom: Vec::new(),
             sound_rom: None,
@@ -94,9 +96,7 @@ impl MemoryMap {
         self.register_ram(0x00000, 0xA0000);
         // 0xA0000-0xA3FFF: TVRAM (text 0xA0000-0xA1FFF + attr 0xA2000-0xA3FFF)
         self.register_ram(0xA0000, 0x04000);
-        for (i, &val) in PC98_DEFAULT_MEMSW.iter().enumerate() {
-            self.memory[0xA3FE2 + i * 4] = val;
-        }
+        self.write_memsw(self.initial_memsw);
         // 0xA4000-0xA4FFF: CG Window 4KB (DataBus -> Pc98Video::cgrom)
         self.register_vram_range(PC98_CGWIN_START, PC98_CGWIN_SIZE);
         // 0xA8000-0xBFFFF: G-RAM planes B(0xA8000) / R(0xB0000) / G(0xB8000) (DataBus -> Pc98Video)
@@ -112,19 +112,35 @@ impl MemoryMap {
 
     /// Reset RAM/TVRAM and bank flags while keeping loaded BIOS/ITF/Sound ROMs.
     /// - `hard == false` (Soft Reset): preserves battery-backed Memory Switch (`0xA3FE0..0xA4000`).
-    /// - `hard == true` (Hard Reset): restores `PC98_DEFAULT_MEMSW`.
+    /// - `hard == true` (Hard Reset): restores configured `initial_memsw`.
     pub fn reset(&mut self, hard: bool) {
         // Clear 640KB conventional RAM and TVRAM (text + attr before MSW)
         self.memory[0x00000..PC98_MSW_START].fill(0);
         if hard {
             self.memory[PC98_MSW_START..PC98_TVRAM_END].fill(0);
-            for (i, &val) in PC98_DEFAULT_MEMSW.iter().enumerate() {
-                self.memory[0xA3FE2 + i * 4] = val;
-            }
+            self.write_memsw(self.initial_memsw);
         }
         self.itf_bank = true;
         self.analog_16color = false;
         self.msw_accessable = false;
+    }
+
+    pub fn set_initial_memsw(&mut self, memsw: [u8; 8]) {
+        self.initial_memsw = memsw;
+    }
+
+    pub fn read_memsw(&self) -> [u8; 8] {
+        let mut out = [0u8; 8];
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = self.memory[0xA3FE2 + i * 4];
+        }
+        out
+    }
+
+    pub fn write_memsw(&mut self, memsw: [u8; 8]) {
+        for (i, &val) in memsw.iter().enumerate() {
+            self.memory[0xA3FE2 + i * 4] = val;
+        }
     }
 
     pub fn set_itf_bank(&mut self, enable: bool) {

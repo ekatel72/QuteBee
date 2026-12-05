@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-use crate::cli::CliOptions;
-use crate::config::ConfigLoader;
 use crate::cpal_audio::{AudioRingBuffer, CpalAudio};
 use anyhow::{anyhow, Result};
 use eframe::egui;
-use qutebee_core::emu_api::{EmuCore, FddDriveStatus, ResetKind};
+use qutebee_core::emu_api::{
+    AudioVolumeConfig, EmuCore, FddDriveStatus, ResetKind, PC98_DEFAULT_DIPSW, PC98_DEFAULT_MEMSW,
+};
 use qutebee_core::input_adapter::InputProcessor;
+use qutebee_core::machine::MachineConfig;
+use qutebee_core::speed_control::clamp_clock_mhz;
 use qutebee_core::sync_state::{EmuInputEvent, EmuInputKind, FrameBuffer};
-use qutebee_core::types::{AUDIO_SAMPLES_PER_VIDEO_FRAME, FPS};
+use qutebee_core::types::{AUDIO_SAMPLES_PER_VIDEO_FRAME, FPS, PC98_DEFAULT_SPEED};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{
@@ -24,6 +26,14 @@ const AUTO_FLUSH_DELAY: Duration = Duration::from_secs(1);
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveSettingsUpdate {
+    pub clock_mhz: f64,
+    pub dipsw: [u8; 3],
+    pub memsw: [u8; 8],
+    pub volume: AudioVolumeConfig,
 }
 
 pub enum EmuCommand {
@@ -42,16 +52,29 @@ pub enum EmuCommand {
     },
     FlushFloppies,
     Reset(ResetKind),
-    /// Placeholder for P13 live settings application (clock/volume/etc.).
-    #[allow(dead_code)]
-    ApplySettings,
+    ApplySettings(LiveSettingsUpdate),
     Shutdown,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct EmuStatusSnapshot {
     pub fdd: [FddDriveStatus; 2],
+    pub dipsw: [u8; 3],
+    pub memsw: [u8; 8],
+    pub clock_mhz: f64,
     pub last_error: Option<String>,
+}
+
+impl Default for EmuStatusSnapshot {
+    fn default() -> Self {
+        Self {
+            fdd: [FddDriveStatus::default(), FddDriveStatus::default()],
+            dipsw: PC98_DEFAULT_DIPSW,
+            memsw: PC98_DEFAULT_MEMSW,
+            clock_mhz: PC98_DEFAULT_SPEED,
+            last_error: None,
+        }
+    }
 }
 
 pub struct EmulatorRunner {
@@ -66,14 +89,13 @@ pub struct EmulatorRunner {
     pending_raw_events: Vec<EmuInputEvent>,
     audio: Option<CpalAudio>,
     input_processor: InputProcessor,
-    mouse_sensitivity: f32,
 }
 
 impl EmulatorRunner {
-    pub fn start(cli: &CliOptions, egui_ctx: egui::Context) -> Result<EmulatorRunner> {
-        let config_loader = ConfigLoader::load(cli.config_path.as_deref())?;
-        let (machine_config, mouse_sensitivity) = config_loader.into_parts();
-
+    pub fn start_with_config(
+        machine_config: MachineConfig,
+        egui_ctx: egui::Context,
+    ) -> Result<EmulatorRunner> {
         let mut machine = EmuCore::new();
         machine
             .init_machine(machine_config)
@@ -81,6 +103,9 @@ impl EmulatorRunner {
 
         let initial_status = EmuStatusSnapshot {
             fdd: machine.fdd_statuses(),
+            dipsw: machine.dipsw(),
+            memsw: machine.memsw(),
+            clock_mhz: machine.clock_mhz(),
             last_error: None,
         };
 
@@ -136,7 +161,6 @@ impl EmulatorRunner {
             pending_raw_events: Vec::new(),
             audio: Some(audio),
             input_processor,
-            mouse_sensitivity,
         })
     }
 
@@ -169,8 +193,16 @@ impl EmulatorRunner {
 
     pub fn reset(&mut self, kind: ResetKind) {
         self.pending_raw_events.clear();
+        self.input_processor.reset_cycle_counter();
         lock_unpoisoned(&self.input_events).clear();
         self.send_command(EmuCommand::Reset(kind));
+    }
+
+    pub fn apply_live_settings(&mut self, update: LiveSettingsUpdate) {
+        let clamped_mhz = clamp_clock_mhz(update.clock_mhz);
+        let cycles_per_sec = (clamped_mhz * 1_000_000.0).round() as u64;
+        self.input_processor.set_max_cycles_per_sec(cycles_per_sec);
+        self.send_command(EmuCommand::ApplySettings(update));
     }
 
     pub fn status_snapshot(&self) -> EmuStatusSnapshot {
@@ -255,10 +287,6 @@ impl EmulatorRunner {
         self.input_processor.quit_requested() || !self.running.load(Ordering::Relaxed)
     }
 
-    pub fn mouse_sensitivity(&self) -> f32 {
-        self.mouse_sensitivity
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn emulator_thread(
         mut machine: EmuCore,
@@ -279,9 +307,11 @@ impl EmulatorRunner {
         let mut local_events: VecDeque<EmuInputEvent> = VecDeque::new();
         let mut dirty_since: Option<Instant> = None;
         let mut last_dirty_flags = [false, false];
+        let mut last_dipsw = machine.dipsw();
+        let mut last_memsw = machine.memsw();
 
         while running.load(Ordering::Relaxed) {
-            // 1. Drain control commands from GUI without locking frame/input mutexes unnecessarily.
+            // 1. Drain control commands from GUI.
             let mut status_changed = false;
             let mut last_error: Option<String> = None;
             while let Ok(cmd) = cmd_rx.try_recv() {
@@ -346,7 +376,13 @@ impl EmulatorRunner {
                         }
                         status_changed = true;
                     }
-                    EmuCommand::ApplySettings => {}
+                    EmuCommand::ApplySettings(upd) => {
+                        machine.set_clock_mhz(upd.clock_mhz);
+                        machine.set_dipsw(upd.dipsw);
+                        machine.set_memsw(upd.memsw);
+                        machine.set_audio_volumes(upd.volume);
+                        status_changed = true;
+                    }
                     EmuCommand::Shutdown => {
                         running.store(false, Ordering::Relaxed);
                         break;
@@ -380,12 +416,25 @@ impl EmulatorRunner {
                 dirty_since = None;
             }
 
+            // 4. Publish status snapshot when FDD, DIPSW, Memory Switch, Clock, or errors change.
             let cur_statuses = machine.fdd_statuses();
             let cur_dirty = [cur_statuses[0].dirty, cur_statuses[1].dirty];
-            if status_changed || cur_dirty != last_dirty_flags || last_error.is_some() {
+            let cur_dipsw = machine.dipsw();
+            let cur_memsw = machine.memsw();
+            if status_changed
+                || cur_dirty != last_dirty_flags
+                || cur_dipsw != last_dipsw
+                || cur_memsw != last_memsw
+                || last_error.is_some()
+            {
                 last_dirty_flags = cur_dirty;
+                last_dipsw = cur_dipsw;
+                last_memsw = cur_memsw;
                 let mut snap = lock_unpoisoned(&status);
                 snap.fdd = cur_statuses;
+                snap.dipsw = cur_dipsw;
+                snap.memsw = cur_memsw;
+                snap.clock_mhz = machine.clock_mhz();
                 if let Some(err) = last_error {
                     snap.last_error = Some(err);
                 }

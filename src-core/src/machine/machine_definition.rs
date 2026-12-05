@@ -3,8 +3,14 @@
 // Ported to Rust and modified from XTulator (`XTulator/machine.c`, `machine.h`).
 // Original work: Copyright (C) 2020 Mike Chambers (GPL-2.0-or-later).
 
-use super::{chipset::pc98_sys::PC98_DEFAULT_DIPSW, cpu::Cpu, data_bus::DataBus};
-use crate::{speed_control::SpeedControl, types::PC98_DEFAULT_SPEED};
+use super::{
+    chipset::pc98_sys::PC98_DEFAULT_DIPSW, cpu::Cpu, data_bus::DataBus,
+    memory_map::PC98_DEFAULT_MEMSW,
+};
+use crate::{
+    speed_control::{clamp_clock_mhz, SpeedControl},
+    types::PC98_DEFAULT_SPEED,
+};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -18,6 +24,46 @@ pub enum ResetKind {
 pub struct Pc98FddImage {
     pub data: Vec<u8>,
     pub path: Option<PathBuf>,
+    pub write_protected: bool,
+}
+
+/// Output volume balance (each channel in `0.0..=1.0`).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+#[serde(default)]
+pub struct AudioVolumeConfig {
+    pub master: f32,
+    pub opna: f32,
+    pub pcm86: f32,
+    pub beep: f32,
+}
+
+impl Default for AudioVolumeConfig {
+    fn default() -> Self {
+        Self {
+            master: 1.0,
+            opna: 1.0,
+            pcm86: 1.0,
+            beep: 1.0,
+        }
+    }
+}
+
+impl AudioVolumeConfig {
+    pub fn clamped(self) -> Self {
+        let clamp = |v: f32| {
+            if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                1.0
+            }
+        };
+        Self {
+            master: clamp(self.master),
+            opna: clamp(self.opna),
+            pcm86: clamp(self.pcm86),
+            beep: clamp(self.beep),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -28,11 +74,16 @@ pub struct Pc98Config {
     pub font_rom: Option<String>,
     pub sound_rom: Option<String>,
     pub fd0: Option<String>,
+    pub fd0_write_protect: bool,
     pub fd1: Option<String>,
+    pub fd1_write_protect: bool,
     pub dipsw: [u8; 3],
+    /// Battery-backed Memory Switch (`0xA3FE2 + i * 4`, SW1..SW8).
+    pub memsw: [u8; 8],
     pub enable_sound86: bool,
     pub sound86_irq: u8,
     pub sound86_adpcm: bool,
+    pub volume: AudioVolumeConfig,
     #[serde(skip)]
     pub bios_data: Option<Vec<u8>>,
     #[serde(skip)]
@@ -57,11 +108,15 @@ impl Default for Pc98Config {
             font_rom: None,
             sound_rom: None,
             fd0: None,
+            fd0_write_protect: false,
             fd1: None,
+            fd1_write_protect: false,
             dipsw: PC98_DEFAULT_DIPSW,
+            memsw: PC98_DEFAULT_MEMSW,
             enable_sound86: true,
             sound86_irq: 12,
             sound86_adpcm: false,
+            volume: AudioVolumeConfig::default(),
             bios_data: None,
             itf_data: None,
             font_data: None,
@@ -76,16 +131,26 @@ impl Default for Pc98Config {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct MachineConfig {
-    pub speed: f64,
+    /// Emulated CPU clock in MHz (accepts legacy `speed` key in `config.toml`).
+    /// Clamped to fixed `[PC98_CLOCK_MIN_MHZ, PC98_CLOCK_MAX_MHZ]`.
+    #[serde(alias = "speed")]
+    pub clock_mhz: f64,
     pub pc98: Pc98Config,
 }
 
 impl Default for MachineConfig {
     fn default() -> Self {
         MachineConfig {
-            speed: PC98_DEFAULT_SPEED,
+            clock_mhz: PC98_DEFAULT_SPEED,
             pc98: Pc98Config::default(),
         }
+    }
+}
+
+impl MachineConfig {
+    /// Returns `clock_mhz` clamped into `[PC98_CLOCK_MIN_MHZ, PC98_CLOCK_MAX_MHZ]`.
+    pub fn normalized_clock(&self) -> f64 {
+        clamp_clock_mhz(self.clock_mhz)
     }
 }
 
@@ -112,7 +177,7 @@ impl Machine {
 
     pub fn init(&mut self, config: MachineConfig) {
         self.spd_ctrl
-            .set_speed(config.speed, self.data_bus.timing_mut());
+            .set_speed(config.clock_mhz, self.data_bus.timing_mut());
         self.cpu.reset();
         self.data_bus.init(&config);
     }

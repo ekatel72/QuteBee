@@ -3,12 +3,16 @@ mod config;
 mod cpal_audio;
 mod egui_console;
 mod emulator;
+mod settings_ui;
 
 use crate::cli::CliOptions;
+use crate::config::{ConfigStore, EditableConfig};
 use crate::egui_console::{EguiConsole, MenuAction};
-use crate::emulator::EmulatorRunner;
-use eframe::egui;
+use crate::emulator::{EmuStatusSnapshot, EmulatorRunner, LiveSettingsUpdate};
+use crate::settings_ui::{SettingsUiState, FDD_DIALOG_EXTENSIONS};
+use eframe::egui::{self, Color32};
 use qutebee_core::emu_api::ResetKind;
+use qutebee_core::speed_control::clamp_clock_mhz;
 use std::fs;
 use std::io::Cursor;
 use std::path::PathBuf;
@@ -23,44 +27,330 @@ const APP_ICON_PREFERRED_TYPES: &[icns::IconType] = &[
 ];
 const EXIT_FAILURE: i32 = 1;
 const EXIT_USAGE: i32 = 2;
-const INITIAL_WINDOW_SIZE: [f32; 2] = [680.0, 460.0];
+const INITIAL_WINDOW_SIZE: [f32; 2] = [720.0, 520.0];
 const MIN_WINDOW_SIZE: [f32; 2] = [320.0, 200.0];
 
-const FDD_DIALOG_EXTENSIONS: &[&str] = &[
-    "fdi", "FDI", "d88", "D88", "hdm", "HDM", "img", "IMG", "bin", "BIN", "flp", "FLP",
-];
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppMode {
+    Launcher,
+    Running,
+}
 
 struct QuteBeeApp {
+    mode: AppMode,
     console: EguiConsole,
-    runner: EmulatorRunner,
+    runner: Option<EmulatorRunner>,
+    config_path: PathBuf,
+    config_existed: bool,
+    initial_config: EditableConfig,
+    current_config: EditableConfig,
+    running_config: EditableConfig,
+    settings_ui: SettingsUiState,
+    settings_open: bool,
+    settings_draft: EditableConfig,
+    settings_error: Option<String>,
+    launcher_error: Option<String>,
+    show_exit_confirm: bool,
+    exit_save_error: Option<String>,
+    allow_close: bool,
+    pending_autostart: bool,
+    last_synced_fdd_paths: [Option<PathBuf>; 2],
+    last_synced_fdd_wp: [bool; 2],
+    last_synced_dipsw: [u8; 3],
+    last_synced_memsw: [u8; 8],
 }
 
 impl QuteBeeApp {
-    fn new(runner: EmulatorRunner) -> Self {
+    fn new(store: ConfigStore, autostart: bool) -> Self {
+        let normalized = store.config.normalized();
         let mut console = EguiConsole::new();
-        console.set_mouse_sensitivity(runner.mouse_sensitivity());
-        Self { console, runner }
+        console.set_mouse_sensitivity(normalized.ui.mouse_sensitivity);
+
+        let launcher_error = if !store.config_existed {
+            Some(format!(
+                "No existing config.toml found. Select your PC-98 ROM files and click Start \
+                 (will save to {}).",
+                store.config_path.display()
+            ))
+        } else {
+            None
+        };
+
+        Self {
+            mode: AppMode::Launcher,
+            console,
+            runner: None,
+            config_path: store.config_path,
+            config_existed: store.config_existed,
+            initial_config: normalized.clone(),
+            current_config: normalized.clone(),
+            running_config: normalized.clone(),
+            settings_ui: SettingsUiState::default(),
+            settings_open: false,
+            settings_draft: normalized.clone(),
+            settings_error: None,
+            launcher_error,
+            show_exit_confirm: false,
+            exit_save_error: None,
+            allow_close: false,
+            pending_autostart: autostart,
+            last_synced_fdd_paths: [None, None],
+            last_synced_fdd_wp: [
+                normalized.machine.pc98.fd0_write_protect,
+                normalized.machine.pc98.fd1_write_protect,
+            ],
+            last_synced_dipsw: normalized.machine.pc98.dipsw,
+            last_synced_memsw: normalized.machine.pc98.memsw,
+        }
+    }
+
+    fn is_config_dirty(&self) -> bool {
+        self.current_config.differs_from(&self.initial_config)
+    }
+
+    fn save_config_now(&mut self) -> Result<(), String> {
+        let normalized = self.current_config.normalized();
+        ConfigStore::save_atomic(&self.config_path, &normalized).map_err(|e| format!("{e:#}"))?;
+        self.current_config = normalized.clone();
+        self.initial_config = normalized;
+        self.config_existed = true;
+        Ok(())
+    }
+
+    fn start_emulator(&mut self, ctx: &egui::Context) -> Result<(), String> {
+        let normalized = self.current_config.normalized();
+        let machine_config =
+            ConfigStore::materialize_machine_config(&self.config_path, &normalized)
+                .map_err(|e| format!("{e:#}"))?;
+        let runner = EmulatorRunner::start_with_config(machine_config, ctx.clone())
+            .map_err(|e| format!("{e:#}"))?;
+
+        let status = runner.status_snapshot();
+        self.last_synced_fdd_paths = [status.fdd[0].path.clone(), status.fdd[1].path.clone()];
+        self.last_synced_fdd_wp = [status.fdd[0].write_protected, status.fdd[1].write_protected];
+        self.last_synced_dipsw = status.dipsw;
+        self.last_synced_memsw = status.memsw;
+
+        self.current_config = normalized.clone();
+        self.running_config = normalized;
+        self.console
+            .set_mouse_sensitivity(self.current_config.ui.mouse_sensitivity);
+        self.runner = Some(runner);
+        self.mode = AppMode::Running;
+        self.settings_open = false;
+        self.launcher_error = None;
+        self.settings_error = None;
+        Ok(())
+    }
+
+    fn restart_emulator(&mut self, ctx: &egui::Context) -> Result<(), String> {
+        self.console.release_grab(ctx);
+        if let Some(mut old_runner) = self.runner.take() {
+            old_runner.shutdown();
+        }
+        self.start_emulator(ctx)
+    }
+
+    fn sync_runtime_status(&mut self, status: &EmuStatusSnapshot) {
+        // Sync FDD swap / eject done via menu bar into current_config.
+        for drive in 0..2 {
+            if status.fdd[drive].path != self.last_synced_fdd_paths[drive] {
+                self.last_synced_fdd_paths[drive] = status.fdd[drive].path.clone();
+                let entry = status.fdd[drive]
+                    .path
+                    .as_deref()
+                    .map(|p| ConfigStore::path_to_config_string(&self.config_path, p));
+                if drive == 0 {
+                    self.current_config.machine.pc98.fd0 = entry;
+                } else {
+                    self.current_config.machine.pc98.fd1 = entry;
+                }
+            }
+            if status.fdd[drive].write_protected != self.last_synced_fdd_wp[drive] {
+                self.last_synced_fdd_wp[drive] = status.fdd[drive].write_protected;
+                if drive == 0 {
+                    self.current_config.machine.pc98.fd0_write_protect =
+                        status.fdd[drive].write_protected;
+                } else {
+                    self.current_config.machine.pc98.fd1_write_protect =
+                        status.fdd[drive].write_protected;
+                }
+            }
+        }
+
+        // Sync guest-side software DIPSW / Memory Switch modifications (e.g. End/HELP BIOS menu).
+        if status.dipsw != self.last_synced_dipsw {
+            self.last_synced_dipsw = status.dipsw;
+            self.current_config.machine.pc98.dipsw = status.dipsw;
+        }
+        if status.memsw != self.last_synced_memsw {
+            self.last_synced_memsw = status.memsw;
+            self.current_config.machine.pc98.memsw = status.memsw;
+        }
+    }
+
+    fn apply_draft_live(&mut self) -> Result<(), String> {
+        let draft = self.settings_draft.normalized();
+        let prev_fd = [
+            (
+                self.current_config.machine.pc98.fd0.clone(),
+                self.current_config.machine.pc98.fd0_write_protect,
+            ),
+            (
+                self.current_config.machine.pc98.fd1.clone(),
+                self.current_config.machine.pc98.fd1_write_protect,
+            ),
+        ];
+        let next_fd = [
+            (
+                draft.machine.pc98.fd0.clone(),
+                draft.machine.pc98.fd0_write_protect,
+            ),
+            (
+                draft.machine.pc98.fd1.clone(),
+                draft.machine.pc98.fd1_write_protect,
+            ),
+        ];
+
+        // Hot-swap FDD0/FDD1 or update write-protect if edited in the running Settings window.
+        let mut pending_swaps: Vec<(usize, Option<PathBuf>, Option<Vec<u8>>, bool)> = Vec::new();
+        let mut pending_wp: Vec<(usize, bool)> = Vec::new();
+        for drive in 0..2 {
+            let (prev_path, prev_wp) = &prev_fd[drive];
+            let (next_path, next_wp) = &next_fd[drive];
+            if prev_path != next_path {
+                match next_path {
+                    Some(entry) => {
+                        let path = ConfigStore::resolve_entry_path(&self.config_path, entry);
+                        let data = fs::read(&path)
+                            .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+                        let readonly = fs::metadata(&path)
+                            .map(|m| m.permissions().readonly())
+                            .unwrap_or(false);
+                        pending_swaps.push((drive, Some(path), Some(data), *next_wp || readonly));
+                    }
+                    None => {
+                        pending_swaps.push((drive, None, None, false));
+                    }
+                }
+            } else if next_path.is_some() && prev_wp != next_wp {
+                pending_wp.push((drive, *next_wp));
+            }
+        }
+
+        if let Some(runner) = self.runner.as_mut() {
+            for (drive, path, data, wp) in pending_swaps {
+                match (path, data) {
+                    (Some(p), Some(d)) => {
+                        self.last_synced_fdd_paths[drive] = Some(p.clone());
+                        self.last_synced_fdd_wp[drive] = wp;
+                        runner.insert_floppy(drive, p, d, wp);
+                    }
+                    _ => {
+                        self.last_synced_fdd_paths[drive] = None;
+                        self.last_synced_fdd_wp[drive] = false;
+                        runner.eject_floppy(drive);
+                    }
+                }
+            }
+            for (drive, wp) in pending_wp {
+                self.last_synced_fdd_wp[drive] = wp;
+                runner.set_floppy_write_protect(drive, wp);
+            }
+
+            self.last_synced_dipsw = draft.machine.pc98.dipsw;
+            self.last_synced_memsw = draft.machine.pc98.memsw;
+            runner.apply_live_settings(LiveSettingsUpdate {
+                clock_mhz: draft.machine.clock_mhz,
+                dipsw: draft.machine.pc98.dipsw,
+                memsw: draft.machine.pc98.memsw,
+                volume: draft.machine.pc98.volume,
+            });
+        }
+
+        self.console
+            .set_mouse_sensitivity(draft.ui.mouse_sensitivity);
+        self.current_config = draft;
+        Ok(())
     }
 
     fn handle_menu_action(&mut self, ctx: &egui::Context, action: MenuAction) {
         match action {
-            MenuAction::ResetSoft => self.runner.reset(ResetKind::Soft),
-            MenuAction::ResetHard => self.runner.reset(ResetKind::Hard),
+            MenuAction::OpenSettings => {
+                self.console.release_grab(ctx);
+                self.settings_draft = self.current_config.clone();
+                self.settings_error = None;
+                self.settings_open = true;
+            }
+            MenuAction::SaveConfig => {
+                if let Err(err) = self.save_config_now() {
+                    if let Some(runner) = self.runner.as_ref() {
+                        runner.set_last_error(format!("Failed to save config: {err}"));
+                    }
+                }
+            }
+            MenuAction::ResetSoft => {
+                if let Some(runner) = self.runner.as_mut() {
+                    runner.reset(ResetKind::Soft);
+                }
+            }
+            MenuAction::ResetHard => {
+                if let Some(runner) = self.runner.as_mut() {
+                    runner.reset(ResetKind::Hard);
+                }
+            }
+            MenuAction::SetClockMhz(mhz) => {
+                let clamped = clamp_clock_mhz(mhz);
+                self.current_config.machine.clock_mhz = clamped;
+                if let Some(runner) = self.runner.as_mut() {
+                    runner.apply_live_settings(LiveSettingsUpdate {
+                        clock_mhz: clamped,
+                        dipsw: self.current_config.machine.pc98.dipsw,
+                        memsw: self.current_config.machine.pc98.memsw,
+                        volume: self.current_config.machine.pc98.volume,
+                    });
+                }
+            }
             MenuAction::Exit => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             MenuAction::OpenFloppy(drive) => self.open_floppy_dialog(drive),
-            MenuAction::EjectFloppy(drive) => self.runner.eject_floppy(drive),
-            MenuAction::ToggleWriteProtect { drive, protected } => {
-                self.runner.set_floppy_write_protect(drive, protected);
+            MenuAction::EjectFloppy(drive) => {
+                if let Some(runner) = self.runner.as_ref() {
+                    runner.eject_floppy(drive);
+                }
             }
-            MenuAction::FlushFloppies => self.runner.flush_floppies(),
-            MenuAction::DismissError => self.runner.clear_last_error(),
+            MenuAction::ToggleWriteProtect { drive, protected } => {
+                if drive == 0 {
+                    self.current_config.machine.pc98.fd0_write_protect = protected;
+                } else if drive == 1 {
+                    self.current_config.machine.pc98.fd1_write_protect = protected;
+                }
+                if drive < 2 {
+                    self.last_synced_fdd_wp[drive] = protected;
+                }
+                if let Some(runner) = self.runner.as_ref() {
+                    runner.set_floppy_write_protect(drive, protected);
+                }
+            }
+            MenuAction::FlushFloppies => {
+                if let Some(runner) = self.runner.as_ref() {
+                    runner.flush_floppies();
+                }
+            }
+            MenuAction::DismissError => {
+                if let Some(runner) = self.runner.as_ref() {
+                    runner.clear_last_error();
+                }
+            }
         }
     }
 
     fn open_floppy_dialog(&self, drive: usize) {
-        let status = self.runner.status_snapshot();
+        let Some(runner) = self.runner.as_ref() else {
+            return;
+        };
+        let status = runner.status_snapshot();
         let initial_dir: Option<PathBuf> = status
             .fdd
             .get(drive)
@@ -91,45 +381,287 @@ impl QuteBeeApp {
             .unwrap_or(false);
         match fs::read(&path) {
             Ok(data) => {
-                self.runner.insert_floppy(drive, path, data, readonly);
+                runner.insert_floppy(drive, path, data, readonly);
             }
             Err(e) => {
                 let msg = format!("Failed to read {}: {e}", path.display());
                 log::error!("{msg}");
-                self.runner.set_last_error(msg);
+                runner.set_last_error(msg);
             }
+        }
+    }
+
+    fn draw_launcher_ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let dirty = self.is_config_dirty();
+        self.console.set_launcher_title(&ctx, dirty);
+
+        egui::Panel::top("launcher_header").show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.heading("QuteBee — PC-9801VX21 Settings");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.small(format!("Config: {}", self.config_path.display()));
+                });
+            });
+            ui.add_space(4.0);
+        });
+
+        egui::Panel::bottom("launcher_footer").show(ui, |ui| {
+            ui.add_space(4.0);
+            if let Some(ref err) = self.launcher_error {
+                ui.colored_label(Color32::from_rgb(235, 95, 85), err);
+                ui.add_space(4.0);
+            }
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        dirty || !self.config_existed,
+                        egui::Button::new("Save Config"),
+                    )
+                    .clicked()
+                {
+                    match self.save_config_now() {
+                        Ok(()) => self.launcher_error = None,
+                        Err(e) => self.launcher_error = Some(format!("Save failed: {e}")),
+                    }
+                }
+                if ui.add_enabled(dirty, egui::Button::new("Revert")).clicked() {
+                    self.current_config = self.initial_config.clone();
+                    self.launcher_error = None;
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let start_btn =
+                        egui::Button::new(egui::RichText::new("  Start Emulator  ").strong());
+                    if ui.add(start_btn).clicked() {
+                        if let Err(e) = self.start_emulator(&ctx) {
+                            self.launcher_error = Some(e);
+                        }
+                    }
+                    if ui.button("Exit").clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                });
+            });
+            ui.add_space(4.0);
+        });
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            self.settings_ui
+                .show(ui, &self.config_path, &mut self.current_config, false);
+        });
+    }
+
+    fn draw_running_settings_window(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+        let mut open = self.settings_open;
+        let mut do_apply = false;
+        let mut do_apply_restart = false;
+        let mut do_cancel = false;
+
+        egui::Window::new("Settings")
+            .open(&mut open)
+            .default_size([560.0, 420.0])
+            .resizable(true)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                self.settings_ui
+                    .show(ui, &self.config_path, &mut self.settings_draft, true);
+
+                ui.separator();
+                let needs_restart = self
+                    .settings_draft
+                    .requires_restart_vs(&self.running_config);
+                if needs_restart {
+                    ui.colored_label(
+                        Color32::from_rgb(230, 185, 90),
+                        "Some modified settings require restarting the emulator to take effect.",
+                    );
+                }
+                if let Some(ref err) = self.settings_error {
+                    ui.colored_label(Color32::from_rgb(235, 95, 85), err);
+                }
+
+                ui.horizontal(|ui| {
+                    if ui.button("Apply").clicked() {
+                        do_apply = true;
+                    }
+                    if ui.button("Apply & Restart").clicked() {
+                        do_apply_restart = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        do_cancel = true;
+                    }
+                });
+            });
+
+        self.settings_open = open;
+
+        if do_cancel {
+            self.settings_open = false;
+            self.settings_error = None;
+        } else if do_apply {
+            match self.apply_draft_live() {
+                Ok(()) => {
+                    self.settings_error = None;
+                    self.settings_open = false;
+                }
+                Err(e) => self.settings_error = Some(e),
+            }
+        } else if do_apply_restart {
+            self.current_config = self.settings_draft.normalized();
+            match self.restart_emulator(ctx) {
+                Ok(()) => {
+                    self.settings_error = None;
+                    self.settings_open = false;
+                }
+                Err(e) => self.settings_error = Some(e),
+            }
+        }
+    }
+
+    fn draw_exit_confirm_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_exit_confirm {
+            return;
+        }
+
+        let summary = self.current_config.change_summary(&self.initial_config);
+        let modal = egui::Modal::new(egui::Id::unique("exit_confirm_modal")).show(ctx, |ui| {
+            ui.set_min_width(360.0);
+            ui.heading("Save configuration changes?");
+            ui.add_space(6.0);
+            ui.label("The following settings were modified during this session:");
+            ui.add_space(4.0);
+            for item in &summary {
+                ui.label(format!("  • {item}"));
+            }
+            ui.add_space(6.0);
+            ui.small(format!("Target file: {}", self.config_path.display()));
+
+            if let Some(ref err) = self.exit_save_error {
+                ui.add_space(4.0);
+                ui.colored_label(Color32::from_rgb(235, 95, 85), err);
+            }
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .button(egui::RichText::new("Save & Exit").strong())
+                    .clicked()
+                {
+                    match self.save_config_now() {
+                        Ok(()) => {
+                            self.exit_save_error = None;
+                            self.show_exit_confirm = false;
+                            self.allow_close = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        Err(e) => {
+                            self.exit_save_error = Some(format!("Failed to save: {e}"));
+                        }
+                    }
+                }
+                if ui.button("Exit Without Saving").clicked() {
+                    self.exit_save_error = None;
+                    self.show_exit_confirm = false;
+                    self.allow_close = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                if ui.button("Cancel").clicked() {
+                    self.exit_save_error = None;
+                    self.show_exit_confirm = false;
+                }
+            });
+        });
+
+        if modal.should_close() {
+            self.exit_save_error = None;
+            self.show_exit_confirm = false;
         }
     }
 }
 
 impl eframe::App for QuteBeeApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ticks_ms = self.console.ticks_ms();
+        let ctx = ui.ctx().clone();
 
-        if let Some(fb) = self.runner.poll_latest_frame(ticks_ms) {
-            self.console.update_framebuffer(ui.ctx(), fb);
+        if self.pending_autostart {
+            self.pending_autostart = false;
+            if let Err(e) = self.start_emulator(&ctx) {
+                self.launcher_error = Some(format!("Autostart failed: {e}"));
+            }
         }
 
-        let events = self.console.collect_events(ui.ctx());
-        self.runner.push_inputs(events, ticks_ms);
-        if self.runner.quit_requested() {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        // Intercept window close requests when unsaved config changes exist.
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
+        if close_requested && !self.allow_close {
+            if self.is_config_dirty() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.console.release_grab(&ctx);
+                self.exit_save_error = None;
+                self.show_exit_confirm = true;
+            } else {
+                self.allow_close = true;
+            }
         }
 
-        self.console.update_title(ui.ctx());
-        let status = self.runner.status_snapshot();
-        let actions = self.console.draw_top_bar(ui, &status);
-        for action in actions {
-            self.handle_menu_action(ui.ctx(), action);
+        match self.mode {
+            AppMode::Launcher => {
+                self.draw_launcher_ui(ui);
+            }
+            AppMode::Running => {
+                let ui_modal_active = self.settings_open || self.show_exit_confirm;
+                if ui_modal_active {
+                    self.console.release_grab(&ctx);
+                }
+
+                let ticks_ms = self.console.ticks_ms();
+                let mut status = EmuStatusSnapshot::default();
+                let mut emu_quit = false;
+
+                if let Some(runner) = self.runner.as_mut() {
+                    if let Some(fb) = runner.poll_latest_frame(ticks_ms) {
+                        self.console.update_framebuffer(&ctx, fb);
+                    }
+                    if !ui_modal_active {
+                        let events = self.console.collect_events(&ctx);
+                        runner.push_inputs(events, ticks_ms);
+                    }
+                    emu_quit = runner.quit_requested();
+                    status = runner.status_snapshot();
+                }
+
+                self.sync_runtime_status(&status);
+
+                if emu_quit {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+
+                let dirty = self.is_config_dirty();
+                self.console.update_title(&ctx, dirty);
+                let actions = self.console.draw_top_bar(ui, &status, dirty);
+                for action in actions {
+                    self.handle_menu_action(&ctx, action);
+                }
+
+                egui::CentralPanel::default().show(ui, |ui| {
+                    self.console.draw_screen(ui, !ui_modal_active);
+                });
+
+                self.draw_running_settings_window(&ctx);
+            }
         }
 
-        egui::CentralPanel::default().show(ui, |ui| {
-            self.console.draw_screen(ui);
-        });
+        self.draw_exit_confirm_modal(&ctx);
     }
 
     fn on_exit(&mut self) {
-        self.runner.shutdown();
+        if let Some(mut runner) = self.runner.take() {
+            runner.shutdown();
+        }
     }
 }
 
@@ -172,6 +704,14 @@ fn main() {
         }
     };
 
+    let store = match ConfigStore::load(cli.config_path.as_deref()) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Error: {e:#}");
+            std::process::exit(EXIT_FAILURE);
+        }
+    };
+
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(APP_NAME)
         .with_inner_size(INITIAL_WINDOW_SIZE)
@@ -186,13 +726,11 @@ fn main() {
         ..Default::default()
     };
 
+    let autostart = cli.autostart;
     if let Err(e) = eframe::run_native(
         APP_NAME,
         options,
-        Box::new(move |cc| {
-            let runner = EmulatorRunner::start(&cli, cc.egui_ctx.clone())?;
-            Ok(Box::new(QuteBeeApp::new(runner)))
-        }),
+        Box::new(move |_cc| Ok(Box::new(QuteBeeApp::new(store, autostart)))),
     ) {
         eprintln!("Error: {e}");
         std::process::exit(EXIT_FAILURE);

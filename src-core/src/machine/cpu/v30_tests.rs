@@ -14,12 +14,13 @@ use crate::{
 
 fn setup_test_env() -> (Cpu, DataBus) {
     let config = MachineConfig {
-        speed: PC98_DEFAULT_SPEED,
+        clock_mhz: PC98_DEFAULT_SPEED,
         pc98: Pc98Config {
             bios_data: Some(vec![0x90; PC98_BIOS_ROM_SIZE]),
             itf_data: Some(vec![0x90; PC98_ITF_ROM_SIZE]),
             ..Pc98Config::default()
         },
+        ..MachineConfig::default()
     };
     let mut bus = DataBus::new();
     bus.init(&config);

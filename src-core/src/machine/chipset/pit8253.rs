@@ -579,6 +579,10 @@ impl Pit8253 {
         timing.add_timer(timer);
     }
 
+    pub fn set_cpu_freq(&mut self, cpu_freq: u64) {
+        self.cpu_freq = cpu_freq.max(1);
+    }
+
     fn advance_counters_to(&mut self, cpu_cycles: u64) {
         let elapsed_cpu = cpu_cycles.saturating_sub(self.last_cpu_cycles);
         self.last_cpu_cycles = cpu_cycles;

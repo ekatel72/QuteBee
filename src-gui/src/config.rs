@@ -1,40 +1,47 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
 use anyhow::{bail, Context, Result};
 use directories::ProjectDirs;
 use qutebee_core::machine::modules::audio::pc98_opna::RhythmGen;
-use qutebee_core::machine::{MachineConfig, Pc98FddImage};
+use qutebee_core::machine::{AudioVolumeConfig, MachineConfig, Pc98FddImage};
 use qutebee_core::types::{
-    PC98_BIOS_ROM_SIZE, PC98_FONT_ROM_SIZE, PC98_ITF_ROM_SIZE, PC98_SOUND_ROM_SIZE,
+    generate_temp_path_in, PC98_BIOS_ROM_SIZE, PC98_FONT_ROM_SIZE, PC98_ITF_ROM_SIZE,
+    PC98_SOUND_ROM_SIZE,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use toml_edit::{DocumentMut, Item, Table, Value};
 
 const CONFIG_FILE_NAME: &str = "config.toml";
 const APP_DIRS_QUALIFIER: &str = "";
 const APP_DIRS_ORGANIZATION: &str = "";
 const APP_DIRS_APPLICATION: &str = "qutebee";
 const CLI_HINT: &str = "Use -c/--config <PATH> to specify the config file explicitly.";
+const CONFIG_HEADER_COMMENT: &str =
+    "# QuteBee PC-9801VX configuration. Paths are relative to this config file.\n\n";
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
-struct DiskConfig {
+struct LegacyDiskConfig {
     fd0: Option<String>,
     fd1: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
-struct AppConfig {
+struct RawAppConfig {
     #[serde(default)]
-    disk: DiskConfig,
+    disk: LegacyDiskConfig,
+    #[serde(default)]
     machine: MachineConfig,
     #[serde(default, alias = "sdl")]
     ui: UiConfig,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 #[serde(default)]
-struct UiConfig {
-    mouse_sensitivity: f32,
+pub struct UiConfig {
+    pub mouse_sensitivity: f32,
 }
 
 impl Default for UiConfig {
@@ -49,37 +56,327 @@ fn default_mouse_sensitivity() -> f32 {
     0.55
 }
 
-#[derive(Clone)]
-pub struct ConfigLoader {
-    machine_config: MachineConfig,
-    ui_config: UiConfig,
+/// Serializable, editable application configuration tracked for dirty detection and saving.
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(default)]
+pub struct EditableConfig {
+    pub machine: MachineConfig,
+    pub ui: UiConfig,
 }
 
-impl ConfigLoader {
-    pub fn load(cli_config_path: Option<&Path>) -> Result<ConfigLoader> {
-        let config_path = Self::resolve_config_path(cli_config_path)?;
-        log::info!("Using config file: {}", config_path.display());
-        ConfigLoader::build(&config_path)
+fn round1_f64(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+fn round2_f64(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn round2_f32(v: f32) -> f32 {
+    (v * 100.0).round() / 100.0
+}
+
+fn approx_eq_f64(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-4
+}
+
+fn approx_eq_f32(a: f32, b: f32) -> bool {
+    (a - b).abs() < 1e-3
+}
+
+fn normalize_opt_path(opt: &Option<String>) -> Option<String> {
+    opt.as_ref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+impl EditableConfig {
+    /// Produces a clean normalized copy with clamped bounds, rounded floats, and trimmed paths.
+    pub fn normalized(&self) -> Self {
+        let mut out = self.clone();
+        let clk = out.machine.normalized_clock();
+        out.machine.clock_mhz = round1_f64(clk).clamp(
+            qutebee_core::types::PC98_CLOCK_MIN_MHZ,
+            qutebee_core::types::PC98_CLOCK_MAX_MHZ,
+        );
+
+        let p = &mut out.machine.pc98;
+        p.bios_rom = normalize_opt_path(&p.bios_rom);
+        p.itf_rom = normalize_opt_path(&p.itf_rom);
+        p.font_rom = normalize_opt_path(&p.font_rom);
+        p.sound_rom = normalize_opt_path(&p.sound_rom);
+        p.fd0 = normalize_opt_path(&p.fd0);
+        p.fd1 = normalize_opt_path(&p.fd1);
+        p.sound86_irq = match p.sound86_irq {
+            3 | 10 | 12 | 13 => p.sound86_irq,
+            _ => 12,
+        };
+        let vol = p.volume.clamped();
+        p.volume = AudioVolumeConfig {
+            master: round2_f32(vol.master),
+            opna: round2_f32(vol.opna),
+            pcm86: round2_f32(vol.pcm86),
+            beep: round2_f32(vol.beep),
+        };
+        // Strip transient runtime byte buffers so clones/comparisons remain light.
+        p.bios_data = None;
+        p.itf_data = None;
+        p.font_data = None;
+        p.sound_data = None;
+        p.rhythm_wavs = [None, None, None, None, None, None];
+        p.fd0_data = None;
+        p.fd1_data = None;
+
+        let sens = if out.ui.mouse_sensitivity.is_finite() {
+            out.ui.mouse_sensitivity.clamp(0.1, 3.0)
+        } else {
+            default_mouse_sensitivity()
+        };
+        out.ui.mouse_sensitivity = round2_f32(sens);
+        out
     }
 
-    pub fn into_parts(self) -> (MachineConfig, f32) {
-        (self.machine_config, self.ui_config.mouse_sensitivity)
+    pub fn differs_from(&self, other: &Self) -> bool {
+        !self.change_summary(other).is_empty()
     }
 
-    fn build(config_path: &Path) -> Result<ConfigLoader> {
-        let base_dir = config_path.parent().unwrap_or_else(|| Path::new(""));
+    /// Returns human-readable section labels that differ from `initial`.
+    pub fn change_summary(&self, initial: &Self) -> Vec<&'static str> {
+        let a = self.normalized();
+        let b = initial.normalized();
+        let mut changed = Vec::new();
+
+        if !approx_eq_f64(a.machine.clock_mhz, b.machine.clock_mhz) {
+            changed.push("CPU Clock");
+        }
+        if a.machine.pc98.bios_rom != b.machine.pc98.bios_rom
+            || a.machine.pc98.itf_rom != b.machine.pc98.itf_rom
+            || a.machine.pc98.font_rom != b.machine.pc98.font_rom
+            || a.machine.pc98.sound_rom != b.machine.pc98.sound_rom
+        {
+            changed.push("ROM Paths");
+        }
+        if a.machine.pc98.fd0 != b.machine.pc98.fd0 {
+            changed.push("FDD1 (A:) Image");
+        }
+        if a.machine.pc98.fd0_write_protect != b.machine.pc98.fd0_write_protect {
+            changed.push("FDD1 (A:) Write Protect");
+        }
+        if a.machine.pc98.fd1 != b.machine.pc98.fd1 {
+            changed.push("FDD2 (B:) Image");
+        }
+        if a.machine.pc98.fd1_write_protect != b.machine.pc98.fd1_write_protect {
+            changed.push("FDD2 (B:) Write Protect");
+        }
+        if a.machine.pc98.dipsw != b.machine.pc98.dipsw {
+            changed.push("DIP Switches (SW1-SW3)");
+        }
+        if a.machine.pc98.memsw != b.machine.pc98.memsw {
+            changed.push("Memory Switches (MSW1-MSW8)");
+        }
+        if a.machine.pc98.enable_sound86 != b.machine.pc98.enable_sound86
+            || a.machine.pc98.sound86_irq != b.machine.pc98.sound86_irq
+            || a.machine.pc98.sound86_adpcm != b.machine.pc98.sound86_adpcm
+        {
+            changed.push("PC-9801-86 Sound Board");
+        }
+        if !approx_eq_f32(a.machine.pc98.volume.master, b.machine.pc98.volume.master)
+            || !approx_eq_f32(a.machine.pc98.volume.opna, b.machine.pc98.volume.opna)
+            || !approx_eq_f32(a.machine.pc98.volume.pcm86, b.machine.pc98.volume.pcm86)
+            || !approx_eq_f32(a.machine.pc98.volume.beep, b.machine.pc98.volume.beep)
+        {
+            changed.push("Audio Volume Balance");
+        }
+        if !approx_eq_f32(a.ui.mouse_sensitivity, b.ui.mouse_sensitivity) {
+            changed.push("Mouse Sensitivity");
+        }
+
+        changed
+    }
+
+    /// Returns `true` if switching from `running` to `self` requires restarting the machine
+    /// (as opposed to live-applicable parameters like clock, volumes, mouse sensitivity, FDDs).
+    pub fn requires_restart_vs(&self, running: &Self) -> bool {
+        let a = self.normalized();
+        let b = running.normalized();
+        a.machine.pc98.bios_rom != b.machine.pc98.bios_rom
+            || a.machine.pc98.itf_rom != b.machine.pc98.itf_rom
+            || a.machine.pc98.font_rom != b.machine.pc98.font_rom
+            || a.machine.pc98.sound_rom != b.machine.pc98.sound_rom
+            || a.machine.pc98.enable_sound86 != b.machine.pc98.enable_sound86
+            || a.machine.pc98.sound86_irq != b.machine.pc98.sound86_irq
+            || a.machine.pc98.sound86_adpcm != b.machine.pc98.sound86_adpcm
+    }
+}
+
+pub struct ConfigStore {
+    pub config_path: PathBuf,
+    pub config_existed: bool,
+    pub config: EditableConfig,
+}
+
+impl ConfigStore {
+    /// Loads `config.toml` into `EditableConfig` without loading ROM/FDD binaries yet,
+    /// so the pre-launch settings window can open and let the user fix missing paths.
+    pub fn load(cli_config_path: Option<&Path>) -> Result<ConfigStore> {
+        if let Some(path) = cli_config_path {
+            if !path.is_file() {
+                bail!("Config file not found: {}\n{}", path.display(), CLI_HINT);
+            }
+            let config = Self::read_editable(path)?;
+            log::info!("Using config file: {}", path.display());
+            return Ok(ConfigStore {
+                config_path: path.to_path_buf(),
+                config_existed: true,
+                config,
+            });
+        }
+
+        let candidates = Self::config_search_paths();
+        for path in &candidates {
+            if path.is_file() {
+                let config = Self::read_editable(path)?;
+                log::info!("Using config file: {}", path.display());
+                return Ok(ConfigStore {
+                    config_path: path.clone(),
+                    config_existed: true,
+                    config,
+                });
+            }
+        }
+
+        // No config.toml found yet: open launcher with defaults targeting the first candidate.
+        let default_path = candidates
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| PathBuf::from(CONFIG_FILE_NAME));
+        log::warn!(
+            "No existing {} found; starting launcher with default settings (save target: {})",
+            CONFIG_FILE_NAME,
+            default_path.display()
+        );
+        Ok(ConfigStore {
+            config_path: default_path,
+            config_existed: false,
+            config: EditableConfig::default().normalized(),
+        })
+    }
+
+    pub fn read_editable(config_path: &Path) -> Result<EditableConfig> {
         let toml_str = fs::read_to_string(config_path)
             .with_context(|| format!("Failed to read config: {}", config_path.display()))?;
-        let mut app_config: AppConfig = toml::from_str(&toml_str)
+        let mut raw: RawAppConfig = toml::from_str(&toml_str)
             .with_context(|| format!("Failed to parse config: {}", config_path.display()))?;
 
-        Self::load_pc98_roms(base_dir, &mut app_config.machine)?;
-        Self::load_pc98_floppies(base_dir, &app_config.disk, &mut app_config.machine)?;
+        // Merge legacy [disk] fd0/fd1 into [machine.pc98]
+        if raw.machine.pc98.fd0.is_none() {
+            raw.machine.pc98.fd0 = raw.disk.fd0;
+        }
+        if raw.machine.pc98.fd1.is_none() {
+            raw.machine.pc98.fd1 = raw.disk.fd1;
+        }
 
-        Ok(ConfigLoader {
-            machine_config: app_config.machine,
-            ui_config: app_config.ui,
-        })
+        Ok(EditableConfig {
+            machine: raw.machine,
+            ui: raw.ui,
+        }
+        .normalized())
+    }
+
+    /// Atomically serializes `editable` to `config_path` via a temp file + rename.
+    /// When `config_path` already exists, preserves existing key order, blank lines,
+    /// section/inline comments, and hex byte array formatting via `toml_edit`.
+    pub fn save_atomic(config_path: &Path, editable: &EditableConfig) -> Result<()> {
+        let normalized = editable.normalized();
+        let mut doc = match fs::read_to_string(config_path) {
+            Ok(existing) => match existing.parse::<DocumentMut>() {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    log::warn!(
+                        "Existing {} could not be parsed for in-place edit ({err}); regenerating",
+                        config_path.display()
+                    );
+                    CONFIG_HEADER_COMMENT
+                        .parse::<DocumentMut>()
+                        .expect("valid header comment")
+                }
+            },
+            Err(_) => CONFIG_HEADER_COMMENT
+                .parse::<DocumentMut>()
+                .expect("valid header comment"),
+        };
+
+        apply_editable_to_doc(&mut doc, &normalized);
+        let content = doc.to_string();
+
+        let parent = config_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create config directory: {}", parent.display()))?;
+
+        let tmp = generate_temp_path_in(parent, "config");
+        fs::write(&tmp, content)
+            .with_context(|| format!("Failed to write temp config: {}", tmp.display()))?;
+        fs::rename(&tmp, config_path).with_context(|| {
+            let _ = fs::remove_file(&tmp);
+            format!("Failed to replace config file: {}", config_path.display())
+        })?;
+        log::info!("Saved configuration to {}", config_path.display());
+        Ok(())
+    }
+
+    /// Loads ROM binaries, rhythm WAVs, and initial FDD images referenced by `editable`.
+    pub fn materialize_machine_config(
+        config_path: &Path,
+        editable: &EditableConfig,
+    ) -> Result<MachineConfig> {
+        let base_dir = Self::config_base_dir(config_path);
+        let mut machine = editable.normalized().machine;
+        Self::load_pc98_roms(&base_dir, &mut machine)?;
+        Self::load_pc98_floppies(&base_dir, &mut machine)?;
+        Ok(machine)
+    }
+
+    pub fn config_base_dir(config_path: &Path) -> PathBuf {
+        config_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    /// Resolves a config path entry (`bios_rom`, `fd0`, etc.) relative to `config_path`.
+    pub fn resolve_entry_path(config_path: &Path, entry: &str) -> PathBuf {
+        let p = Path::new(entry);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            Self::config_base_dir(config_path).join(p)
+        }
+    }
+
+    /// Formats a picked host file path for storage in `config.toml`:
+    /// uses `./relative/path` if inside `config_path`'s directory, otherwise stores the full path.
+    pub fn path_to_config_string(config_path: &Path, picked: &Path) -> String {
+        let base_raw = Self::config_base_dir(config_path);
+        let base_canon = fs::canonicalize(&base_raw).unwrap_or(base_raw);
+        let picked_canon = fs::canonicalize(picked).unwrap_or_else(|_| picked.to_path_buf());
+        if let Ok(rel) = picked_canon.strip_prefix(&base_canon) {
+            let joined = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            if joined.is_empty() {
+                ".".to_string()
+            } else {
+                format!("./{joined}")
+            }
+        } else {
+            picked.to_string_lossy().into_owned()
+        }
     }
 
     fn load_pc98_roms(base_dir: &Path, machine: &mut MachineConfig) -> Result<()> {
@@ -87,7 +384,11 @@ impl ConfigLoader {
             let filename = rel.ok_or_else(|| {
                 anyhow::anyhow!("machine.pc98.{label} must be specified in config.toml")
             })?;
-            let path = base_dir.join(filename);
+            let path = if Path::new(filename).is_absolute() {
+                PathBuf::from(filename)
+            } else {
+                base_dir.join(filename)
+            };
             if !path.exists() {
                 bail!("PC-98 {label} file not found: {}", path.display());
             }
@@ -136,7 +437,13 @@ impl ConfigLoader {
             .sound_rom
             .as_ref()
             .or(machine.pc98.bios_rom.as_ref())
-            .map(|rel| base_dir.join(rel))
+            .map(|rel| {
+                if Path::new(rel).is_absolute() {
+                    PathBuf::from(rel)
+                } else {
+                    base_dir.join(rel)
+                }
+            })
             .and_then(|p| p.parent().map(|d| d.to_path_buf()));
 
         let mut rhythm_wavs: [Option<Vec<u8>>; 6] = [None, None, None, None, None, None];
@@ -172,66 +479,42 @@ impl ConfigLoader {
         Ok(())
     }
 
-    fn load_pc98_floppies(
-        base_dir: &Path,
-        disk: &DiskConfig,
-        machine: &mut MachineConfig,
-    ) -> Result<()> {
-        let load_fdd = |rel: Option<&String>| -> Result<Option<Pc98FddImage>> {
+    fn load_pc98_floppies(base_dir: &Path, machine: &mut MachineConfig) -> Result<()> {
+        let load_fdd = |rel: Option<&String>, config_wp: bool| -> Result<Option<Pc98FddImage>> {
             let Some(filename) = rel else {
                 return Ok(None);
             };
-            let path = base_dir.join(filename);
+            let path = if Path::new(filename).is_absolute() {
+                PathBuf::from(filename)
+            } else {
+                base_dir.join(filename)
+            };
             if !path.exists() {
                 bail!("PC-98 FDD image not found: {}", path.display());
             }
+            let readonly = fs::metadata(&path)
+                .map(|m| m.permissions().readonly())
+                .unwrap_or(false);
             let data = fs::read(&path)
                 .with_context(|| format!("Failed to read PC-98 FDD image: {}", path.display()))?;
             Ok(Some(Pc98FddImage {
                 data,
                 path: Some(path),
+                write_protected: config_wp || readonly,
             }))
         };
 
-        let fd0_rel = machine.pc98.fd0.as_ref().or(disk.fd0.as_ref()).cloned();
-        let fd1_rel = machine.pc98.fd1.as_ref().or(disk.fd1.as_ref()).cloned();
-        machine.pc98.fd0_data = load_fdd(fd0_rel.as_ref())?;
-        machine.pc98.fd1_data = load_fdd(fd1_rel.as_ref())?;
+        machine.pc98.fd0_data =
+            load_fdd(machine.pc98.fd0.as_ref(), machine.pc98.fd0_write_protect)?;
+        machine.pc98.fd1_data =
+            load_fdd(machine.pc98.fd1.as_ref(), machine.pc98.fd1_write_protect)?;
         Ok(())
-    }
-
-    fn resolve_config_path(cli_config_path: Option<&Path>) -> Result<PathBuf> {
-        if let Some(path) = cli_config_path {
-            if !path.is_file() {
-                bail!("Config file not found: {}\n{}", path.display(), CLI_HINT);
-            }
-            return Ok(path.to_path_buf());
-        }
-
-        let candidates = Self::config_search_paths();
-        for path in &candidates {
-            if path.is_file() {
-                return Ok(path.clone());
-            }
-        }
-
-        let searched = candidates
-            .iter()
-            .map(|p| format!("  - {}", p.display()))
-            .collect::<Vec<_>>()
-            .join("\n");
-        bail!(
-            "Config file '{}' not found. Searched:\n{}\n{}",
-            CONFIG_FILE_NAME,
-            searched,
-            CLI_HINT
-        );
     }
 
     fn config_search_paths() -> Vec<PathBuf> {
         let mut candidates = Vec::new();
 
-        // 1. Current working directory (cargo run, cd into a portable folder).
+        // 1. Current working directory (cargo run, portable layout).
         if let Ok(cwd) = std::env::current_dir() {
             candidates.push(cwd.join(CONFIG_FILE_NAME));
         }
@@ -241,10 +524,7 @@ impl ConfigLoader {
                 candidates.push(dir.join(CONFIG_FILE_NAME));
             }
         }
-        // 3. OS standard config dir:
-        //    Linux:   $XDG_CONFIG_HOME/qutebee (fallback: ~/.config/qutebee)
-        //    macOS:   ~/Library/Application Support/qutebee
-        //    Windows: %APPDATA%\qutebee
+        // 3. OS standard config dir.
         if let Some(dir) = ProjectDirs::from(
             APP_DIRS_QUALIFIER,
             APP_DIRS_ORGANIZATION,
@@ -254,5 +534,337 @@ impl ConfigLoader {
         }
 
         candidates
+    }
+}
+
+fn ensure_subtable<'a>(parent: &'a mut Table, key: &str) -> &'a mut Table {
+    if !parent.get(key).is_some_and(Item::is_table) {
+        parent.insert(key, Item::Table(Table::new()));
+    }
+    parent
+        .get_mut(key)
+        .and_then(Item::as_table_mut)
+        .expect("subtable must exist")
+}
+
+/// Updates an existing key's value in place (keeping key position, leading comments,
+/// and inline trailing comments), or appends a new key at the end of `table`.
+fn set_value_preserving_decor(table: &mut Table, key: &str, mut new_val: Value) {
+    if let Some(slot) = table.get_mut(key) {
+        if let Some(existing_val) = slot.as_value() {
+            *new_val.decor_mut() = existing_val.decor().clone();
+        }
+        *slot = Item::Value(new_val);
+    } else {
+        table.insert(key, Item::Value(new_val));
+    }
+}
+
+/// Removes `key` from `table` while rescuing any comment lines attached to `key`'s
+/// leading `leaf_decor` prefix so commented-out lines above `key` are not lost.
+fn remove_key_preserving_comments(table: &mut Table, key: &str) {
+    let keys: Vec<String> = table.iter().map(|(k, _)| k.to_string()).collect();
+    let Some(idx) = keys.iter().position(|k| k == key) else {
+        return;
+    };
+    let prev_key = idx.checked_sub(1).and_then(|i| keys.get(i)).cloned();
+    let next_key = keys.get(idx + 1).cloned();
+
+    let Some((removed_key, _)) = table.remove_entry(key) else {
+        return;
+    };
+    let Some(prefix) = removed_key
+        .leaf_decor()
+        .prefix()
+        .and_then(|raw| raw.as_str())
+        .map(str::to_string)
+    else {
+        return;
+    };
+    if !prefix.contains('#') {
+        return;
+    }
+
+    if let Some(nk) = next_key {
+        if let Some(mut next_key_mut) = table.key_mut(&nk) {
+            let existing = next_key_mut
+                .leaf_decor()
+                .prefix()
+                .and_then(|raw| raw.as_str())
+                .unwrap_or("");
+            let merged = format!("{prefix}{existing}");
+            next_key_mut.leaf_decor_mut().set_prefix(merged);
+        }
+    } else if let Some(pk) = prev_key {
+        if let Some(prev_val) = table.get_mut(&pk).and_then(Item::as_value_mut) {
+            let existing = prev_val
+                .decor()
+                .suffix()
+                .and_then(|raw| raw.as_str())
+                .unwrap_or("");
+            let trimmed = prefix.trim_end_matches('\n');
+            let merged = format!("{existing}\n{trimmed}");
+            prev_val.decor_mut().set_suffix(merged);
+        }
+    }
+}
+
+fn set_opt_string(table: &mut Table, key: &str, value: &Option<String>) {
+    match value {
+        Some(s) => set_value_preserving_decor(table, key, Value::from(s.as_str())),
+        None => remove_key_preserving_comments(table, key),
+    }
+}
+
+fn array_matches_bytes(val: &Value, expected: &[u8]) -> bool {
+    let Some(arr) = val.as_array() else {
+        return false;
+    };
+    if arr.len() != expected.len() {
+        return false;
+    }
+    arr.iter()
+        .zip(expected.iter())
+        .all(|(v, &b)| v.as_integer() == Some(i64::from(b)))
+}
+
+fn set_hex_byte_array(table: &mut Table, key: &str, bytes: &[u8]) {
+    if let Some(existing_val) = table.get(key).and_then(Item::as_value) {
+        if array_matches_bytes(existing_val, bytes) {
+            return;
+        }
+    }
+    let formatted = bytes
+        .iter()
+        .map(|b| format!("0x{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let val: Value = format!("[{formatted}]")
+        .parse()
+        .expect("valid TOML hex byte array");
+    set_value_preserving_decor(table, key, val);
+}
+
+fn apply_editable_to_doc(doc: &mut DocumentMut, cfg: &EditableConfig) {
+    // Remove stale legacy [disk] fd0/fd1 entries if present so ejecting does not resurrect them.
+    if let Some(disk_tbl) = doc.get_mut("disk").and_then(Item::as_table_mut) {
+        remove_key_preserving_comments(disk_tbl, "fd0");
+        remove_key_preserving_comments(disk_tbl, "fd1");
+    }
+
+    // [machine]
+    let machine_tbl = ensure_subtable(doc.as_table_mut(), "machine");
+    let clock_key = if machine_tbl.contains_key("clock_mhz") || !machine_tbl.contains_key("speed") {
+        "clock_mhz"
+    } else {
+        "speed"
+    };
+    set_value_preserving_decor(machine_tbl, clock_key, Value::from(cfg.machine.clock_mhz));
+    remove_key_preserving_comments(machine_tbl, "clock_min_mhz");
+    remove_key_preserving_comments(machine_tbl, "clock_max_mhz");
+
+    // [machine.pc98]
+    let pc98 = &cfg.machine.pc98;
+    let pc98_tbl = ensure_subtable(machine_tbl, "pc98");
+    set_opt_string(pc98_tbl, "bios_rom", &pc98.bios_rom);
+    set_opt_string(pc98_tbl, "itf_rom", &pc98.itf_rom);
+    set_opt_string(pc98_tbl, "font_rom", &pc98.font_rom);
+    set_opt_string(pc98_tbl, "sound_rom", &pc98.sound_rom);
+    set_opt_string(pc98_tbl, "fd0", &pc98.fd0);
+    set_value_preserving_decor(
+        pc98_tbl,
+        "fd0_write_protect",
+        Value::from(pc98.fd0_write_protect),
+    );
+    set_opt_string(pc98_tbl, "fd1", &pc98.fd1);
+    set_value_preserving_decor(
+        pc98_tbl,
+        "fd1_write_protect",
+        Value::from(pc98.fd1_write_protect),
+    );
+    set_hex_byte_array(pc98_tbl, "dipsw", &pc98.dipsw);
+    set_hex_byte_array(pc98_tbl, "memsw", &pc98.memsw);
+    set_value_preserving_decor(pc98_tbl, "enable_sound86", Value::from(pc98.enable_sound86));
+    set_value_preserving_decor(
+        pc98_tbl,
+        "sound86_irq",
+        Value::from(i64::from(pc98.sound86_irq)),
+    );
+    set_value_preserving_decor(pc98_tbl, "sound86_adpcm", Value::from(pc98.sound86_adpcm));
+
+    // [machine.pc98.volume]
+    let vol_tbl = ensure_subtable(pc98_tbl, "volume");
+    set_value_preserving_decor(
+        vol_tbl,
+        "master",
+        Value::from(round2_f64(f64::from(pc98.volume.master))),
+    );
+    set_value_preserving_decor(
+        vol_tbl,
+        "opna",
+        Value::from(round2_f64(f64::from(pc98.volume.opna))),
+    );
+    set_value_preserving_decor(
+        vol_tbl,
+        "pcm86",
+        Value::from(round2_f64(f64::from(pc98.volume.pcm86))),
+    );
+    set_value_preserving_decor(
+        vol_tbl,
+        "beep",
+        Value::from(round2_f64(f64::from(pc98.volume.beep))),
+    );
+
+    // [ui] (or preserve existing legacy [sdl] table if [ui] does not exist)
+    let ui_table_name = if doc.contains_key("ui") || !doc.contains_key("sdl") {
+        "ui"
+    } else {
+        "sdl"
+    };
+    let ui_tbl = ensure_subtable(doc.as_table_mut(), ui_table_name);
+    set_value_preserving_decor(
+        ui_tbl,
+        "mouse_sensitivity",
+        Value::from(round2_f64(f64::from(cfg.ui.mouse_sensitivity))),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_speed_alias_and_defaults_load() {
+        let tmp = generate_temp_path_in(&std::env::temp_dir(), "cfg_legacy");
+        let content = r#"
+[machine]
+speed = 12.0
+clock_min_mhz = 4.0
+clock_max_mhz = 20.0
+
+[machine.pc98]
+bios_rom = "./roms/bios.rom"
+itf_rom = "./roms/itf.rom"
+dipsw = [0x3E, 0xE3, 0x7B]
+"#;
+        fs::write(&tmp, content).unwrap();
+        let loaded = ConfigStore::read_editable(&tmp).unwrap();
+        let _ = fs::remove_file(&tmp);
+
+        assert_eq!(loaded.machine.clock_mhz, 12.0);
+        assert_eq!(
+            loaded.machine.pc98.memsw,
+            qutebee_core::emu_api::PC98_DEFAULT_MEMSW
+        );
+        assert_eq!(loaded.machine.pc98.volume, AudioVolumeConfig::default());
+    }
+
+    #[test]
+    fn save_atomic_and_reload_roundtrip() {
+        let tmp = generate_temp_path_in(&std::env::temp_dir(), "cfg_roundtrip");
+        let mut cfg = EditableConfig::default();
+        cfg.machine.clock_mhz = 40.0;
+        cfg.machine.pc98.fd0_write_protect = true;
+        cfg.machine.pc98.bios_rom = Some("./roms/bios.rom".to_string());
+        cfg.machine.pc98.dipsw = [0x3F, 0xE1, 0x7B];
+        cfg.machine.pc98.memsw[0] = 0x4A;
+        cfg.machine.pc98.volume.opna = 0.85;
+        cfg.ui.mouse_sensitivity = 0.90;
+
+        ConfigStore::save_atomic(&tmp, &cfg).unwrap();
+        let reloaded = ConfigStore::read_editable(&tmp).unwrap();
+        let _ = fs::remove_file(&tmp);
+
+        assert!(!reloaded.differs_from(&cfg));
+        assert_eq!(reloaded.machine.clock_mhz, 40.0);
+        assert_eq!(reloaded.machine.pc98.fd0_write_protect, true);
+        assert_eq!(reloaded.machine.pc98.memsw[0], 0x4A);
+    }
+
+    #[test]
+    fn differs_from_and_change_summary_detects_sections() {
+        let base = EditableConfig::default().normalized();
+        let mut edited = base.clone();
+        edited.machine.clock_mhz = 16.0;
+        edited.machine.pc98.memsw[4] = 0x05;
+        edited.machine.pc98.fd0 = Some("./disk_a.fdi".to_string());
+        edited.machine.pc98.fd0_write_protect = true;
+
+        let summary = edited.change_summary(&base);
+        assert!(summary.contains(&"CPU Clock"));
+        assert!(summary.contains(&"Memory Switches (MSW1-MSW8)"));
+        assert!(summary.contains(&"FDD1 (A:) Write Protect"));
+        assert!(!summary.contains(&"DIP Switches (SW1-SW3)"));
+    }
+
+    #[test]
+    fn save_atomic_preserves_comments_order_and_hex_format() {
+        let tmp = generate_temp_path_in(&std::env::temp_dir(), "cfg_preserve");
+        let original = r#"# Top header comment
+
+[machine]
+clock_mhz = 10.0 # inline clock comment
+clock_min_mhz = 4.0
+clock_max_mhz = 20.0
+
+[machine.pc98]
+# ROM section comment
+sound_rom = "./roms/sound.rom"
+bios_rom = "./roms/bios.rom"
+itf_rom = "./roms/itf.rom"
+
+# Floppy disk images (FDI / D88)
+# fd0 = "./bin98/msdos33/dos33-1.fdi"
+fd0 = "./bin98/games/game_a.fdi"
+fd1 = "./bin98/games/game_b.fdi"
+# fd0 = "./bin98/games/alt_a.fdi"
+
+dipsw = [0x3E, 0xE3, 0x7B]
+memsw = [0x48, 0x05, 0x04, 0x00, 0x01, 0x00, 0x00, 0x6E]
+enable_sound86 = true
+
+[ui]
+# UI comment
+mouse_sensitivity = 0.75
+"#;
+        fs::write(&tmp, original).unwrap();
+
+        let mut cfg = ConfigStore::read_editable(&tmp).unwrap();
+        cfg.machine.clock_mhz = 16.0;
+        cfg.machine.pc98.fd0 = None; // eject fd0 -> must keep `# fd0 = ...` comments above
+        cfg.machine.pc98.fd1_write_protect = true;
+        cfg.machine.pc98.dipsw[0] = 0x3F;
+        cfg.ui.mouse_sensitivity = 0.85;
+
+        ConfigStore::save_atomic(&tmp, &cfg).unwrap();
+        let saved = fs::read_to_string(&tmp).unwrap();
+        let reloaded = ConfigStore::read_editable(&tmp).unwrap();
+        let _ = fs::remove_file(&tmp);
+
+        // Comments preserved
+        assert!(saved.contains("# Top header comment"));
+        assert!(saved.contains("# inline clock comment"));
+        assert!(saved.contains("# ROM section comment"));
+        assert!(saved.contains("# Floppy disk images (FDI / D88)"));
+        assert!(saved.contains("# fd0 = \"./bin98/msdos33/dos33-1.fdi\""));
+        assert!(saved.contains("# fd0 = \"./bin98/games/alt_a.fdi\""));
+        assert!(saved.contains("# UI comment"));
+
+        // Original key order preserved (sound_rom remained before bios_rom)
+        assert!(saved.find("sound_rom").unwrap() < saved.find("bios_rom").unwrap());
+
+        // Hex format preserved for dipsw/memsw, obsolete min/max removed
+        assert!(saved.contains("dipsw = [0x3F, 0xE3, 0x7B]"));
+        assert!(saved.contains("memsw = [0x48, 0x05, 0x04, 0x00, 0x01, 0x00, 0x00, 0x6E]"));
+        assert!(!saved.contains("clock_min_mhz"));
+        assert!(!saved.contains("clock_max_mhz"));
+
+        // Clean float formatting (no f32->f64 noise like 0.8500000238418579)
+        assert!(saved.contains("mouse_sensitivity = 0.85"));
+
+        // Roundtrip equality
+        assert!(!reloaded.differs_from(&cfg));
+        assert!(reloaded.machine.pc98.fd0.is_none());
+        assert!(reloaded.machine.pc98.fd1_write_protect);
     }
 }
