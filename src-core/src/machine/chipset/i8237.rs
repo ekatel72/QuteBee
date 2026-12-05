@@ -227,9 +227,9 @@ impl I8237A {
             }
             0x08 => {
                 ret = 0u8;
-                for i in 0..4 {
-                    ret |= (self.chan[i].terminal & 1) << i;
-                    ret |= (self.chan[i].dreq & 1) << (i + 4);
+                for (i, ch) in self.chan.iter().enumerate() {
+                    ret |= (ch.terminal & 1) << i;
+                    ret |= (ch.dreq & 1) << (i + 4);
                 }
                 for ch in &mut self.chan {
                     ch.terminal = 0;

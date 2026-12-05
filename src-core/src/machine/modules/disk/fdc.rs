@@ -817,17 +817,11 @@ impl Pc98Fdc {
         self.status = FDCSTAT_RQM | FDCSTAT_CB | FDCSTAT_DIO;
 
         if self.intreq {
-            let mut found = None;
-            if self.stat[self.us] != 0 {
-                found = Some(self.us);
+            let found = if self.stat[self.us] != 0 {
+                Some(self.us)
             } else {
-                for i in 0..4 {
-                    if self.stat[i] != 0 {
-                        found = Some(i);
-                        break;
-                    }
-                }
-            }
+                self.stat.iter().position(|&s| s != 0)
+            };
             if let Some(drv) = found {
                 self.buf[0] = (self.stat[drv] & 0xFF) as u8;
                 self.buf[1] = self.treg[drv];

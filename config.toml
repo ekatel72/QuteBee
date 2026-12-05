@@ -8,8 +8,6 @@ bios_rom = "./roms98/mixed/bios_ux.rom"
 itf_rom = "./roms98/mixed/itf_ux.rom"
 font_rom = "./roms98/mixed/font_ux.rom"
 sound_rom = "./roms98/mixed/sound_ux.rom"
-fd0 = "./bin98/msdos33/dos33-1.fdi"
-fd1 = "./bin98/msdos33/dos33-2.fdi"
 # fd0 = "./bin98/games/TETRIS.FDI"
 # fd0 = "./bin98/games/ぷよぷよ_A.FDI"
 # fd1 = "./bin98/games/ぷよぷよ_B.FDI"
@@ -33,6 +31,7 @@ memsw = [
 enable_sound86 = true
 sound86_irq = 12
 sound86_adpcm = false
+hd0 = "./bin98/games/test_40mb.img"
 
 [machine.pc98.volume]
 master = 1.0

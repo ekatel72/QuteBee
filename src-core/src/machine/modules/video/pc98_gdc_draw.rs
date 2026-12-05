@@ -365,16 +365,7 @@ pub fn execute_op(
                 );
             }
             if (vope & 0x40) != 0 {
-                draw_vectr(
-                    gram,
-                    bank,
-                    grcg,
-                    egc.as_deref_mut(),
-                    csrw,
-                    &vect,
-                    pat16,
-                    write_cmd,
-                );
+                draw_vectr(gram, bank, grcg, egc, csrw, &vect, pat16, write_cmd);
             }
         }
         SlaveDrawOp::WDat {
@@ -510,7 +501,7 @@ fn draw_vectc(
 ) {
     let mut pset = GdcPset::new(gram, bank, grcg, egc, csrw, pat, write_cmd);
     let r = (read_le_u16(vect, 3) & 0x3FFF) as usize;
-    let m = (r * 10000 + 14141) / 14142;
+    let m = (r * 10000).div_ceil(14142);
     if m == 0 {
         let (x, y) = (pset.x, pset.y);
         pset.plot(x, y);

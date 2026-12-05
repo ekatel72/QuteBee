@@ -73,10 +73,13 @@ pub struct Pc98Config {
     pub itf_rom: Option<String>,
     pub font_rom: Option<String>,
     pub sound_rom: Option<String>,
+    pub sasi_rom: Option<String>,
     pub fd0: Option<String>,
     pub fd0_write_protect: bool,
     pub fd1: Option<String>,
     pub fd1_write_protect: bool,
+    pub hd0: Option<String>,
+    pub hd1: Option<String>,
     pub dipsw: [u8; 3],
     /// Battery-backed Memory Switch (`0xA3FE2 + i * 4`, SW1..SW8).
     pub memsw: [u8; 8],
@@ -93,11 +96,17 @@ pub struct Pc98Config {
     #[serde(skip)]
     pub sound_data: Option<Vec<u8>>,
     #[serde(skip)]
+    pub sasi_rom_data: Option<Vec<u8>>,
+    #[serde(skip)]
     pub rhythm_wavs: [Option<Vec<u8>>; 6],
     #[serde(skip)]
     pub fd0_data: Option<Pc98FddImage>,
     #[serde(skip)]
     pub fd1_data: Option<Pc98FddImage>,
+    #[serde(skip)]
+    pub hd0_path: Option<PathBuf>,
+    #[serde(skip)]
+    pub hd1_path: Option<PathBuf>,
 }
 
 impl Default for Pc98Config {
@@ -107,10 +116,13 @@ impl Default for Pc98Config {
             itf_rom: None,
             font_rom: None,
             sound_rom: None,
+            sasi_rom: None,
             fd0: None,
             fd0_write_protect: false,
             fd1: None,
             fd1_write_protect: false,
+            hd0: None,
+            hd1: None,
             dipsw: PC98_DEFAULT_DIPSW,
             memsw: PC98_DEFAULT_MEMSW,
             enable_sound86: true,
@@ -121,9 +133,12 @@ impl Default for Pc98Config {
             itf_data: None,
             font_data: None,
             sound_data: None,
+            sasi_rom_data: None,
             rhythm_wavs: [None, None, None, None, None, None],
             fd0_data: None,
             fd1_data: None,
+            hd0_path: None,
+            hd1_path: None,
         }
     }
 }

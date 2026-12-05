@@ -4,12 +4,20 @@ use crate::async_dialog::PendingFileDialog;
 use crate::config::{ConfigStore, EditableConfig};
 use crate::keymap::{KeyMapConfig, Pc98KeyCategory, PC98_KEY_CATALOG};
 use eframe::egui::{self, Color32};
-use qutebee_core::emu_api::{AudioVolumeConfig, PC98_DEFAULT_DIPSW, PC98_DEFAULT_MEMSW};
+use qutebee_core::emu_api::{
+    AudioVolumeConfig, HddGeometry, HddImage, PC98_DEFAULT_DIPSW, PC98_DEFAULT_MEMSW,
+};
 use qutebee_core::types::{PC98_CLOCK_MAX_MHZ, PC98_CLOCK_MIN_MHZ};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+/// PC-98 FDD image extensions.
 pub const FDD_DIALOG_EXTENSIONS: &[&str] = &[
-    "fdi", "FDI", "d88", "D88", "hdm", "HDM", "img", "IMG", "bin", "BIN", "flp", "FLP",
+    "fdi", "FDI", "d88", "D88", "hdm", "HDM", "flp", "FLP", "bin", "BIN", "img", "IMG", "nfd",
+    "NFD", "dcu", "DCU", "dcp", "DCP", "dip", "DIP",
+];
+/// SASI (<=40MB) PC-98 HDD image extensions.
+pub const HDD_DIALOG_EXTENSIONS: &[&str] = &[
+    "hdi", "HDI", "img", "IMG", "nhd", "NHD", "thd", "THD", "vhd", "VHD", "hdd", "HDD",
 ];
 const ROM_DIALOG_EXTENSIONS: &[&str] = &["rom", "ROM", "bin", "BIN"];
 pub const CLOCK_PRESETS_MHZ: &[f64] = &[5.0, 8.0, 10.0, 16.0, 20.0, 40.0, 100.0];
@@ -75,8 +83,11 @@ enum SettingsDialogTarget {
     ItfRom,
     FontRom,
     SoundRom,
+    SasiRom,
     Fd0,
     Fd1,
+    Hd0,
+    Hd1,
     LoadKeymap,
     SaveKeymap,
 }
@@ -88,6 +99,8 @@ pub struct SettingsUiState {
     keymap_category: Option<Pc98KeyCategory>,
     swap_on_conflict: bool,
     keymap_status: Option<(bool, String)>, // (is_error, message)
+    create_disk_requested: bool,
+    hdd_probe_cache: [Option<(PathBuf, std::result::Result<HddGeometry, String>)>; 2],
     pending_dialog: PendingFileDialog<SettingsDialogTarget>,
 }
 
@@ -100,6 +113,8 @@ impl Default for SettingsUiState {
             keymap_category: None,
             swap_on_conflict: true,
             keymap_status: None,
+            create_disk_requested: false,
+            hdd_probe_cache: [None, None],
             pending_dialog: PendingFileDialog::new(),
         }
     }
@@ -109,7 +124,13 @@ impl SettingsUiState {
     pub fn reset_transient_state(&mut self) {
         self.capturing_pc98_id = None;
         self.keymap_status = None;
+        self.create_disk_requested = false;
+        self.hdd_probe_cache = [None, None];
         self.pending_dialog.clear();
+    }
+
+    pub fn take_create_disk_request(&mut self) -> bool {
+        std::mem::take(&mut self.create_disk_requested)
     }
 
     fn poll_pending_dialog(
@@ -138,12 +159,24 @@ impl SettingsUiState {
                 cfg.machine.pc98.sound_rom =
                     Some(ConfigStore::path_to_config_string(config_path, &picked));
             }
+            SettingsDialogTarget::SasiRom => {
+                cfg.machine.pc98.sasi_rom =
+                    Some(ConfigStore::path_to_config_string(config_path, &picked));
+            }
             SettingsDialogTarget::Fd0 => {
                 cfg.machine.pc98.fd0 =
                     Some(ConfigStore::path_to_config_string(config_path, &picked));
             }
             SettingsDialogTarget::Fd1 => {
                 cfg.machine.pc98.fd1 =
+                    Some(ConfigStore::path_to_config_string(config_path, &picked));
+            }
+            SettingsDialogTarget::Hd0 => {
+                cfg.machine.pc98.hd0 =
+                    Some(ConfigStore::path_to_config_string(config_path, &picked));
+            }
+            SettingsDialogTarget::Hd1 => {
+                cfg.machine.pc98.hd1 =
                     Some(ConfigStore::path_to_config_string(config_path, &picked));
             }
             SettingsDialogTarget::LoadKeymap => match KeyMapConfig::load_from_file(&picked) {
@@ -334,10 +367,29 @@ impl SettingsUiState {
             ROM_DIALOG_EXTENSIONS,
             false,
         );
+        self.draw_path_row(
+            ui,
+            config_path,
+            "SASI BIOS ROM (4KB, optional — built-in stub used when omitted)",
+            &mut cfg.machine.pc98.sasi_rom,
+            SettingsDialogTarget::SasiRom,
+            "Select PC-98 SASI Extension BIOS ROM (4KB)",
+            "ROM Files",
+            ROM_DIALOG_EXTENSIONS,
+            false,
+        );
 
         ui.add_space(12.0);
         ui.separator();
-        ui.heading("Floppy Disk Images (FDD)");
+        ui.horizontal(|ui| {
+            ui.heading("Floppy Disk Images (FDD)");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Create Blank Disk Image (*.img)...").clicked() {
+                    self.create_disk_requested = true;
+                }
+            });
+        });
+        ui.small("Supported formats: FDI, D88, HDM, FLP, BIN, IMG, NFD (R0/R1), DCU, DIP.");
         if is_running {
             ui.small("FDD image and write-protect changes applied here take effect immediately.");
         }
@@ -360,6 +412,39 @@ impl SettingsUiState {
             &mut cfg.machine.pc98.fd1_write_protect,
             SettingsDialogTarget::Fd1,
             "Select FDD2 (B:) Image",
+        );
+
+        ui.add_space(12.0);
+        ui.separator();
+        ui.heading("Hard Disk Images (SASI HDD, up to 40MB)");
+        ui.small(
+            "Supported SASI (256B/sector, 5/10/15/20/30/40MB) formats: HDI, IMG, NHD, THD, VHD.",
+        );
+        if is_running {
+            ui.colored_label(
+                Color32::from_rgb(230, 185, 90),
+                "Changing HDD images requires restarting the emulator (use 'Apply & Restart').",
+            );
+        }
+        ui.add_space(4.0);
+
+        self.draw_hdd_row(
+            ui,
+            config_path,
+            0,
+            "HDD1 (SASI #0)",
+            &mut cfg.machine.pc98.hd0,
+            SettingsDialogTarget::Hd0,
+            "Select HDD1 (SASI #0) Image",
+        );
+        self.draw_hdd_row(
+            ui,
+            config_path,
+            1,
+            "HDD2 (SASI #1)",
+            &mut cfg.machine.pc98.hd1,
+            SettingsDialogTarget::Hd1,
+            "Select HDD2 (SASI #1) Image",
         );
     }
 
@@ -475,6 +560,74 @@ impl SettingsUiState {
                      Host read-only files and D88 header flags are also respected.",
                 );
         });
+        ui.add_space(4.0);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_hdd_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        config_path: &Path,
+        unit: usize,
+        label: &str,
+        slot: &mut Option<String>,
+        target: SettingsDialogTarget,
+        dialog_title: &str,
+    ) {
+        self.draw_path_row(
+            ui,
+            config_path,
+            label,
+            slot,
+            target,
+            dialog_title,
+            "PC-98 SASI HDD Images",
+            HDD_DIALOG_EXTENSIONS,
+            false,
+        );
+        if let Some(entry) = slot.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let resolved = ConfigStore::resolve_entry_path(config_path, entry);
+            if resolved.is_file() {
+                let needs_probe = self.hdd_probe_cache[unit]
+                    .as_ref()
+                    .is_none_or(|(cached_path, _)| cached_path != &resolved);
+                if needs_probe {
+                    let res = HddImage::probe_sasi(&resolved).map_err(|e| format!("{e}"));
+                    self.hdd_probe_cache[unit] = Some((resolved.clone(), res));
+                }
+                if let Some((_, ref probe_res)) = self.hdd_probe_cache[unit] {
+                    ui.horizontal(|ui| {
+                        ui.add_space(16.0);
+                        match probe_res {
+                            Ok(geom) => {
+                                ui.colored_label(
+                                    Color32::from_rgb(110, 200, 120),
+                                    format!(
+                                        "SASI OK: {} {} ({}C x {}H x {}S x {}B)",
+                                        geom.format.label(),
+                                        geom.sasi_label(),
+                                        geom.cylinders,
+                                        geom.surfaces,
+                                        geom.sectors,
+                                        geom.sector_size
+                                    ),
+                                );
+                            }
+                            Err(err) => {
+                                ui.colored_label(
+                                    Color32::from_rgb(235, 95, 85),
+                                    format!("SASI incompatible: {err}"),
+                                );
+                            }
+                        }
+                    });
+                }
+            } else {
+                self.hdd_probe_cache[unit] = None;
+            }
+        } else {
+            self.hdd_probe_cache[unit] = None;
+        }
         ui.add_space(4.0);
     }
 

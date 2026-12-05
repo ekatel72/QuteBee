@@ -6,7 +6,7 @@ use crate::settings_ui::CLOCK_PRESETS_MHZ;
 use eframe::egui::{
     self, Color32, ColorImage, PointerButton, Pos2, Rect, TextureHandle, TextureOptions, Vec2,
 };
-use qutebee_core::emu_api::FddDriveStatus;
+use qutebee_core::emu_api::{FddDriveStatus, SasiDriveStatus};
 use qutebee_core::sync_state::{EmuInputEvent, EmuInputKind, FrameBuffer};
 use qutebee_core::types::{PC98_CLOCK_MAX_MHZ, PC98_CLOCK_MIN_MHZ};
 use std::time::Instant;
@@ -23,6 +23,7 @@ const DEFAULT_MOUSE_SENSITIVITY: f32 = 0.55;
 #[derive(Debug, Clone, PartialEq)]
 pub enum MenuAction {
     OpenSettings,
+    OpenCreateDiskDialog,
     SaveConfig,
     ResetSoft,
     ResetHard,
@@ -102,7 +103,8 @@ impl EguiConsole {
             ui.add_enabled_ui(!self.grabbed(), |ui| {
                 egui::MenuBar::new().ui(ui, |ui| {
                     ui.menu_button("File", |ui| {
-                        let any_dirty = status.fdd.iter().any(|d| d.dirty);
+                        let any_dirty = status.fdd.iter().any(|d| d.dirty)
+                            || status.hdd.iter().any(|d| d.dirty);
                         if ui
                             .add_enabled(any_dirty, egui::Button::new("Save Disk Changes"))
                             .clicked()
@@ -116,8 +118,8 @@ impl EguiConsole {
                             actions.push(MenuAction::SaveConfig);
                         }
                         ui.separator();
-                        if ui.button("Settings...").clicked() {
-                            actions.push(MenuAction::OpenSettings);
+                        if ui.button("Create Disk Image...").clicked() {
+                            actions.push(MenuAction::OpenCreateDiskDialog);
                         }
                         ui.separator();
                         if ui.button("Exit").clicked() {
@@ -169,6 +171,7 @@ impl EguiConsole {
 
                     Self::draw_fdd_menu(ui, 0, "FDD1 (A:)", &status.fdd[0], &mut actions);
                     Self::draw_fdd_menu(ui, 1, "FDD2 (B:)", &status.fdd[1], &mut actions);
+                    Self::draw_hdd_menu(ui, &status.hdd, &mut actions);
 
                     ui.menu_button("Window", |ui| {
                         let mut kbd_open = soft_kbd_open;
@@ -538,6 +541,48 @@ impl EguiConsole {
                     drive,
                     protected: wp,
                 });
+            }
+        });
+    }
+
+    fn draw_hdd_menu(ui: &mut egui::Ui, hdd: &[SasiDriveStatus; 2], actions: &mut Vec<MenuAction>) {
+        ui.menu_button("HDD", |ui| {
+            for (unit, info) in hdd.iter().enumerate() {
+                let title = format!("HDD{} (SASI #{unit})", unit + 1);
+                let detail = match (info.path.as_ref(), info.geometry) {
+                    (Some(path), Some(geom)) => {
+                        let name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("(unnamed)");
+                        let dirty_mark = if info.dirty { " *" } else { "" };
+                        let ro_mark = if info.write_protected { " [RO]" } else { "" };
+                        format!(
+                            "{title}: {name}{dirty_mark}{ro_mark} ({} {})",
+                            geom.format.label(),
+                            geom.sasi_label()
+                        )
+                    }
+                    _ => format!("{title}: (Not mounted)"),
+                };
+                let lbl = ui.add(egui::Label::new(egui::RichText::new(detail).italics()));
+                if let Some(ref path) = info.path {
+                    lbl.on_hover_text(path.display().to_string());
+                }
+            }
+            ui.separator();
+            let any_hdd_dirty = hdd.iter().any(|d| d.dirty);
+            if ui
+                .add_enabled(any_hdd_dirty, egui::Button::new("Flush HDD Changes"))
+                .clicked()
+            {
+                actions.push(MenuAction::FlushFloppies);
+            }
+            if ui.button("Create Blank Disk Image...").clicked() {
+                actions.push(MenuAction::OpenCreateDiskDialog);
+            }
+            if ui.button("Configure HDD in Settings...").clicked() {
+                actions.push(MenuAction::OpenSettings);
             }
         });
     }

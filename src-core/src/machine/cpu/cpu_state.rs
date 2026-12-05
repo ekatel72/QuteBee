@@ -423,6 +423,10 @@ impl Cpu {
         self.seg_regs[reg]
     }
 
+    pub(crate) fn reg16(&self, reg: usize) -> u16 {
+        self.regs[reg]
+    }
+
     pub fn skip_intr(&mut self) -> bool {
         if self.skip_intr {
             self.skip_intr = false;

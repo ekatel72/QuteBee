@@ -615,7 +615,7 @@ mod tests {
     fn make_test_font() -> Vec<u8> {
         let mut raw = vec![0u8; PC98_FONT_ROM_SIZE];
         raw[0x0800 + 0x41 * 16..0x0800 + 0x42 * 16].fill(0xFF);
-        let kanji_off = 0x1800 + (0x60 * 32 * (0x10 - 1)) + (0x21 - 0x20) * 32;
+        let kanji_off = 0x1800 + (0x60 * 32 * (0x10 - 1)) + 32;
         raw[kanji_off..kanji_off + 16].fill(0xAA);
         raw[kanji_off + 16..kanji_off + 32].fill(0x55);
         raw

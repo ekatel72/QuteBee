@@ -20,7 +20,6 @@ fn setup_test_env() -> (Cpu, DataBus) {
             itf_data: Some(vec![0x90; PC98_ITF_ROM_SIZE]),
             ..Pc98Config::default()
         },
-        ..MachineConfig::default()
     };
     let mut bus = DataBus::new();
     bus.init(&config);

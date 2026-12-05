@@ -142,15 +142,14 @@ impl Pc98CgRom {
     fn update_window(&mut self) {
         self.writable = false;
         let mut low = BLANK_OFFSET;
-        let high;
 
-        if (self.code & 0xFF00) == 0 {
+        let high = if (self.code & 0xFF00) == 0 {
             // ANK
             let mut h = 0x80000 + ((self.code as usize) << 4);
             if !self.ank16_mode {
                 h += 0x2000;
             }
-            high = h;
+            h
         } else {
             let code_lo = (self.code & 0x007F) as usize;
             let mut h = ((self.code & 0x7F7F) as usize) << 4;
@@ -167,8 +166,8 @@ impl Pc98CgRom {
                 low = h;
                 h += 0x800;
             }
-            high = h;
-        }
+            h
+        };
 
         self.window_low = low;
         self.window_high = high;
@@ -189,14 +188,12 @@ impl Pc98CgRom {
                 self.lr = (((!value) & 0x20) as usize) << 6;
                 self.update_window();
             }
-            0xA9 => {
-                if (self.code & 0x007E) == 0x0056 {
-                    let off = (((self.code & 0x7F7F) as usize) << 4)
-                        + self.lr
-                        + ((self.line & 0x0F) as usize);
-                    if off < FONTROM_SIZE {
-                        self.fontrom[off] = value;
-                    }
+            0xA9 if (self.code & 0x007E) == 0x0056 => {
+                let off = (((self.code & 0x7F7F) as usize) << 4)
+                    + self.lr
+                    + ((self.line & 0x0F) as usize);
+                if off < FONTROM_SIZE {
+                    self.fontrom[off] = value;
                 }
             }
             _ => {}
@@ -257,7 +254,7 @@ mod tests {
         // ANK 'A' (0x41) row 3 = 0x18
         raw[0x0800 + 0x41 * 16 + 3] = 0x18;
         // Kanji i=0x10, j=0x21 (JIS 0x3021 '亜') row 1: left=0x3F, right=0xFE
-        let kanji_off = 0x1800 + (0x60 * 32 * (0x10 - 1)) + (0x21 - 0x20) * 32;
+        let kanji_off = 0x1800 + (0x60 * 32 * (0x10 - 1)) + 32;
         raw[kanji_off + 1] = 0x3F;
         raw[kanji_off + 16 + 1] = 0xFE;
 
@@ -276,8 +273,8 @@ mod tests {
         assert_eq!(cg.read_port(0xA9), 0x3F);
         cg.write_port(0xA5, 0x01); // bit5=0 (right), row=1
         assert_eq!(cg.read_port(0xA9), 0xFE);
-        assert_eq!(cg.read_window(0xA4000 + 1 * 2), 0x3F);
-        assert_eq!(cg.read_window(0xA4000 + 1 * 2 + 1), 0xFE);
+        assert_eq!(cg.read_window(0xA4000 + 2), 0x3F);
+        assert_eq!(cg.read_window(0xA4000 + 2 + 1), 0xFE);
 
         cg.write_port(0xA1, 0x21);
         cg.write_port(0xA3, 0x56);

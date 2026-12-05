@@ -3,7 +3,10 @@
 // Ported to Rust and modified from XTulator (`XTulator/memory.c`).
 // Original work: Copyright (C) 2020 Mike Chambers (GPL-2.0-or-later).
 
-use crate::types::{PC98_BIOS_ROM_SIZE, PC98_ITF_ROM_SIZE, PC98_SOUND_ROM_SIZE};
+use crate::machine::modules::disk::sasi::DEFAULT_SASI_BIOS_ROM;
+use crate::types::{
+    PC98_BIOS_ROM_SIZE, PC98_ITF_ROM_SIZE, PC98_SASI_ROM_SIZE, PC98_SOUND_ROM_SIZE,
+};
 use std::cmp::min;
 
 pub const MEMORY_RANGE: usize = 0x100000;
@@ -17,6 +20,7 @@ const PC98_TVRAM_END: usize = 0xA4000;
 const PC98_CGWIN_START: u32 = 0xA4000;
 const PC98_CGWIN_SIZE: u32 = 0x01000;
 const PC98_SOUND_ROM_START: usize = 0xCC000;
+const PC98_SASI_ROM_START: usize = 0xD0000;
 const PC98_GRAM_E_START: usize = 0xE0000;
 const PC98_GRAM_E_SIZE: usize = 0x08000;
 const PC98_BIOS_START: usize = 0xE8000;
@@ -45,6 +49,7 @@ pub struct MemoryMap {
     bios_rom: Vec<u8>,
     itf_rom: Vec<u8>,
     sound_rom: Option<Vec<u8>>,
+    sasi_rom: Option<Vec<u8>>,
 }
 
 impl Default for MemoryMap {
@@ -74,6 +79,7 @@ impl MemoryMap {
             bios_rom: Vec::new(),
             itf_rom: Vec::new(),
             sound_rom: None,
+            sasi_rom: None,
         }
     }
 
@@ -108,6 +114,7 @@ impl MemoryMap {
         self.analog_16color = false;
         self.msw_accessable = false;
         self.sound_rom = None;
+        self.sasi_rom = None;
     }
 
     /// Reset RAM/TVRAM and bank flags while keeping loaded BIOS/ITF/Sound ROMs.
@@ -186,6 +193,11 @@ impl MemoryMap {
         {
             return Err(MemoryError::InvalidAddress);
         }
+        if self.sasi_rom.is_some()
+            && (PC98_SASI_ROM_START..PC98_SASI_ROM_START + PC98_SASI_ROM_SIZE).contains(&addr)
+        {
+            return Err(MemoryError::InvalidAddress);
+        }
         if (PC98_GRAM_E_START..PC98_GRAM_E_START + PC98_GRAM_E_SIZE).contains(&addr) {
             if self.analog_16color {
                 return Ok(true);
@@ -240,6 +252,11 @@ impl MemoryMap {
                 return Ok((rom[addr - PC98_SOUND_ROM_START], false));
             }
         }
+        if (PC98_SASI_ROM_START..PC98_SASI_ROM_START + PC98_SASI_ROM_SIZE).contains(&addr) {
+            if let Some(ref rom) = self.sasi_rom {
+                return Ok((rom[addr - PC98_SASI_ROM_START], false));
+            }
+        }
         if (PC98_GRAM_E_START..PC98_GRAM_E_START + PC98_GRAM_E_SIZE).contains(&addr) {
             if self.analog_16color {
                 return Ok((0, true));
@@ -283,6 +300,27 @@ impl MemoryMap {
         let mut rom = vec![0u8; PC98_SOUND_ROM_SIZE];
         rom[0x2E00..0x2E00 + DEF_SOUND_ROM.len()].copy_from_slice(&DEF_SOUND_ROM);
         self.sound_rom = Some(rom);
+    }
+
+    pub fn has_sasi_rom(&self) -> bool {
+        self.sasi_rom.is_some()
+    }
+
+    pub fn set_pc98_sasi_rom(&mut self, sasi_rom: &[u8]) {
+        assert_eq!(
+            sasi_rom.len(),
+            PC98_SASI_ROM_SIZE,
+            "sasi.rom must be 4KB (0x1000 bytes)"
+        );
+        self.sasi_rom = Some(sasi_rom.to_vec());
+    }
+
+    /// Installs the built-in minimal SASI BIOS extension ROM stub at `0xD0000`
+    /// when SASI HDD images are mounted without an external `sasi.rom`.
+    pub fn set_pc98_default_sasi_rom(&mut self) {
+        let mut rom = vec![0xFFu8; PC98_SASI_ROM_SIZE];
+        rom[..DEFAULT_SASI_BIOS_ROM.len()].copy_from_slice(&DEFAULT_SASI_BIOS_ROM);
+        self.sasi_rom = Some(rom);
     }
 
     #[cfg(debug_assertions)]

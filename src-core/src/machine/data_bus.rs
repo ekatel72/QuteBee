@@ -23,7 +23,11 @@ use crate::{
                 pc98_sound86::{Pc98Sound86, Sound86Action, TimerUpdate},
                 pcspeaker::{PcSpeaker, PC_SPEAKER_GATE_TIMER2, PC_SPEAKER_USE_TIMER2},
             },
-            disk::fdc::{FddDriveStatus, Pc98Fdc},
+            disk::{
+                fdc::{FddDriveStatus, Pc98Fdc},
+                hdd::{HddError, HddImage, SasiDriveStatus, SASI_SECTOR_SIZE},
+                sasi::{Pc98Sasi, SASI_BIOS_TRAP_PORT, SASI_DMACH, SASI_IRQ},
+            },
             input::pc98_kbd::{Pc98KbdAction, Pc98Keyboard},
             input::pc98_mouse::Pc98Mouse,
             video::{
@@ -35,8 +39,8 @@ use crate::{
         timing::Timing,
     },
     types::{
-        Timer, TimerCalleeId, PC98_FDC_INT_DELAY_CYCLES, PC98_KBD_XFER_HZ, PC98_VSYNC_TICK_HZ,
-        SAMPLE_RATE,
+        Timer, TimerCalleeId, PC98_FDC_INT_DELAY_CYCLES, PC98_KBD_XFER_HZ,
+        PC98_SASI_INT_DELAY_CYCLES, PC98_VSYNC_TICK_HZ, SAMPLE_RATE,
     },
 };
 use anyhow::Result;
@@ -57,6 +61,8 @@ pub struct DataBus {
     pc98_video: Pc98Video,
     pc98_fdc: Pc98Fdc,
     pc98_fdc_timer_id: Option<u32>,
+    pc98_sasi: Pc98Sasi,
+    pc98_sasi_timer_id: Option<u32>,
     pc98_kbd: Pc98Keyboard,
     pc98_kbd_timer_id: Option<u32>,
     pc98_mouse: Pc98Mouse,
@@ -89,6 +95,8 @@ impl DataBus {
             pc98_video: Pc98Video::new(),
             pc98_fdc: Pc98Fdc::new(),
             pc98_fdc_timer_id: None,
+            pc98_sasi: Pc98Sasi::new(),
+            pc98_sasi_timer_id: None,
             pc98_kbd: Pc98Keyboard::new(),
             pc98_kbd_timer_id: None,
             pc98_mouse: Pc98Mouse::new(),
@@ -171,6 +179,222 @@ impl DataBus {
         self.pc98_fdc.flush_to_disk()
     }
 
+    pub fn pc98_sasi_int_tick(&mut self) {
+        if let Some(id) = self.pc98_sasi_timer_id {
+            self.timing.disable_timer(id);
+        }
+        if self.pc98_sasi.fire_delayed_irq() {
+            self.pic_pc98.doirq(SASI_IRQ);
+        }
+        self.sync_pc98_sasi_dreq_and_irq();
+    }
+
+    pub fn pc98_sasi_mount_image(&mut self, unit: usize, image: HddImage) -> Result<()> {
+        self.pc98_sasi.mount_image(unit, image)?;
+        if !self.mem_map.has_sasi_rom() {
+            self.mem_map.set_pc98_default_sasi_rom();
+        }
+        Ok(())
+    }
+
+    pub fn pc98_hdd_statuses(&self) -> [SasiDriveStatus; 2] {
+        self.pc98_sasi.drive_statuses()
+    }
+
+    pub fn has_dirty_pc98_sasi(&self) -> bool {
+        self.pc98_sasi.has_dirty_disk()
+    }
+
+    pub fn flush_pc98_sasi_to_disk(&mut self) -> Result<()> {
+        self.pc98_sasi.flush_to_disk()
+    }
+
+    pub fn take_pc98_sasi_bios_trap(&mut self) -> bool {
+        self.pc98_sasi.take_bios_trap()
+    }
+
+    /// Executes SASI `INT 1Bh` BIOS call trapped from `DEFAULT_SASI_BIOS_ROM` (`0x07EF`).
+    /// Stack layout at `SS:BP` matches PC-98 BIOS `INT 1Bh` (`bios_ux.rom` 0xFF282 / NP2 `B1BREG`).
+    pub fn exec_pc98_sasi_bios(&mut self, ss: u16, bp: u16) {
+        let stack_addr = |off: u16| ((ss as u32) << 4) + (bp.wrapping_add(off) as u32);
+        let ax = self.read16(stack_addr(0x00));
+        let bx = self.read16(stack_addr(0x02));
+        let cx = self.read16(stack_addr(0x04));
+        let dx = self.read16(stack_addr(0x06));
+        let caller_bp = self.read16(stack_addr(0x08));
+        let es = self.read16(stack_addr(0x0A));
+        let mut flags_lo = self.read8(stack_addr(0x16));
+
+        let al = ax as u8;
+        let ah = (ax >> 8) as u8;
+        let cmd = ah & 0x0F;
+
+        let ret: u8 = if cmd == 0x03 {
+            // SASI 3: Initialize — update MEMW_DISK_EQUIP (0x055C..0x055D) for both SASI #0 and #1,
+            // and unmask IRQ 9 on the Slave PIC (matching real SASI extension ROM initialization).
+            let mut equip = self.read16(0x0055C);
+            equip = (equip & 0xF0FF) | self.pc98_sasi.bios_disk_equip_bits();
+            self.write16(0x0055C, equip);
+            if self.pc98_sasi.has_any_drive() {
+                let slave_imr = self.pic_pc98.read(0x0A);
+                self.pic_pc98.write(0x0A, slave_imr & !0x02);
+            }
+            0x00
+        } else {
+            let unit = (al & 0x0F) as usize;
+            match self.pc98_sasi.drive_geometry(unit) {
+                None => 0x60, // Not Ready
+                Some(geom) => {
+                    let calc_pos = || -> std::result::Result<u32, u8> {
+                        let dl = dx as u8;
+                        let dh = (dx >> 8) as u8;
+                        if (al & 0x80) != 0 {
+                            if dl >= geom.sectors || dh >= geom.surfaces || cx >= geom.cylinders {
+                                return Err(0xD0);
+                            }
+                            let pos = (((cx as u32) * (geom.surfaces as u32)) + (dh as u32))
+                                * (geom.sectors as u32)
+                                + (dl as u32);
+                            Ok(pos)
+                        } else {
+                            let pos = (((dl as u32) << 16) | (cx as u32)) & 0x1F_FFFF;
+                            if pos >= geom.total_sectors {
+                                return Err(0xD0);
+                            }
+                            Ok(pos)
+                        }
+                    };
+
+                    match cmd {
+                        0x01 | 0x07 | 0x0F => 0x00,          // Verify / Retract
+                        0x04 => geom.sasi_media_type & 0x07, // Sense
+                        0x05 => {
+                            // Write Data
+                            match calc_pos() {
+                                Err(e) => e,
+                                Ok(mut pos) => {
+                                    let mut remain =
+                                        if bx == 0 { 0x1_0000usize } else { bx as usize };
+                                    let mut addr = ((es as u32) << 4) + (caller_bp as u32);
+                                    let mut status = 0x00u8;
+                                    let mut work = [0u8; SASI_SECTOR_SIZE];
+                                    while remain > 0 {
+                                        let r = remain.min(SASI_SECTOR_SIZE);
+                                        if r < SASI_SECTOR_SIZE {
+                                            let _ = self
+                                                .pc98_sasi
+                                                .read_sector_direct(unit, pos, &mut work);
+                                        }
+                                        for slot in work.iter_mut().take(r) {
+                                            *slot = self.read8(addr);
+                                            addr = addr.wrapping_add(1);
+                                        }
+                                        match self.pc98_sasi.write_sector_direct(unit, pos, &work) {
+                                            Ok(()) => {
+                                                remain -= r;
+                                                pos = pos.wrapping_add(1);
+                                            }
+                                            Err(HddError::WriteProtected) => {
+                                                status = 0x70;
+                                                break;
+                                            }
+                                            Err(HddError::OutOfRange) => {
+                                                status = 0x40;
+                                                break;
+                                            }
+                                            Err(HddError::NotReady) => {
+                                                status = 0x60;
+                                                break;
+                                            }
+                                            Err(HddError::IoError) => {
+                                                status = 0xD0;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    status
+                                }
+                            }
+                        }
+                        0x06 => {
+                            // Read Data
+                            match calc_pos() {
+                                Err(e) => e,
+                                Ok(mut pos) => {
+                                    let mut remain =
+                                        if bx == 0 { 0x1_0000usize } else { bx as usize };
+                                    let mut addr = ((es as u32) << 4) + (caller_bp as u32);
+                                    let mut status = 0x00u8;
+                                    let mut work = [0u8; SASI_SECTOR_SIZE];
+                                    while remain > 0 {
+                                        let r = remain.min(SASI_SECTOR_SIZE);
+                                        match self
+                                            .pc98_sasi
+                                            .read_sector_direct(unit, pos, &mut work)
+                                        {
+                                            Ok(()) => {
+                                                for &b in work.iter().take(r) {
+                                                    self.write8(addr, b);
+                                                    addr = addr.wrapping_add(1);
+                                                }
+                                                remain -= r;
+                                                pos = pos.wrapping_add(1);
+                                            }
+                                            Err(HddError::OutOfRange) => {
+                                                status = 0x40;
+                                                break;
+                                            }
+                                            Err(HddError::NotReady) => {
+                                                status = 0x60;
+                                                break;
+                                            }
+                                            Err(_) => {
+                                                status = 0xD0;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    status
+                                }
+                            }
+                        }
+                        0x0D => {
+                            // Format Track
+                            if (ah & 0x80) != 0 {
+                                0xD0
+                            } else if (dx as u8) != 0 {
+                                0x30
+                            } else {
+                                match calc_pos() {
+                                    Err(e) => e,
+                                    Ok(pos) => {
+                                        match self.pc98_sasi.format_track_direct(unit, pos) {
+                                            Ok(()) => 0x00,
+                                            Err(HddError::WriteProtected) => 0x70,
+                                            Err(HddError::OutOfRange) => 0x40,
+                                            Err(HddError::NotReady) => 0x60,
+                                            Err(HddError::IoError) => 0xD0,
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => 0x40,
+                    }
+                }
+            }
+        };
+
+        let new_ax = (ax & 0x00FF) | ((ret as u16) << 8);
+        self.write16(stack_addr(0x00), new_ax);
+        if ret >= 0x20 {
+            flags_lo |= 0x01; // CF = 1
+        } else {
+            flags_lo &= !0x01; // CF = 0
+        }
+        self.write8(stack_addr(0x16), flags_lo);
+    }
+
     pub fn on_cpu_freq_changed(&mut self, cpu_freq_hz: u64) {
         self.pit8253.set_cpu_freq(cpu_freq_hz);
         if self.pc98_sound86_enabled {
@@ -237,6 +461,7 @@ impl DataBus {
         self.pc98_kbd.reset();
         self.pc98_mouse.reset();
         self.reset_pcspeaker_state();
+        self.pc98_sasi.reset();
 
         if let Some(ref img) = config.pc98.fd0_data {
             self.pc98_fdc
@@ -257,6 +482,23 @@ impl DataBus {
                     img.write_protected || config.pc98.fd1_write_protect,
                 )
                 .expect("Failed to mount PC-98 fd1 image");
+        }
+        let _ = self.pc98_sasi.unmount(0);
+        let _ = self.pc98_sasi.unmount(1);
+        if let Some(ref hd0) = config.pc98.hd0_path {
+            self.pc98_sasi
+                .mount_file(0, hd0)
+                .expect("Failed to mount PC-98 hd0 (SASI #0) image");
+        }
+        if let Some(ref hd1) = config.pc98.hd1_path {
+            self.pc98_sasi
+                .mount_file(1, hd1)
+                .expect("Failed to mount PC-98 hd1 (SASI #1) image");
+        }
+        if let Some(sasi_rom) = config.pc98.sasi_rom_data.as_deref() {
+            self.mem_map.set_pc98_sasi_rom(sasi_rom);
+        } else if self.pc98_sasi.has_any_drive() {
+            self.mem_map.set_pc98_default_sasi_rom();
         }
 
         self.register_pc98_base_timers();
@@ -377,6 +619,17 @@ impl DataBus {
             Some(PortsCalleeId::Pc98FdcRead),
             Some(PortsCalleeId::Pc98FdcWrite),
         );
+        // --- PC-98 SASI HDD (0x80/0x82, DMA ch0, IRQ 9) + default SASI BIOS trap (0x07EF) ---
+        self.ports.register_ports(
+            Pc98Sasi::PC98_PORTS,
+            Some(PortsCalleeId::Pc98SasiRead),
+            Some(PortsCalleeId::Pc98SasiWrite),
+        );
+        self.ports.register_port(
+            SASI_BIOS_TRAP_PORT,
+            None,
+            Some(PortsCalleeId::Pc98SasiBiosTrapWrite),
+        );
 
         // --- PC-9801-86 Sound Board (YM2608 OPNA + 86PCM + Sound ROM) ---
         self.pc98_sound86_enabled = config.pc98.enable_sound86;
@@ -416,6 +669,7 @@ impl DataBus {
     /// Flushes dirty floppy writes before resetting hardware state.
     pub fn reset(&mut self, hard: bool) -> Result<()> {
         self.pc98_fdc.flush_to_disk()?;
+        self.pc98_sasi.flush_to_disk()?;
 
         let dipsw = if hard {
             self.initial_dipsw
@@ -436,6 +690,7 @@ impl DataBus {
         self.pc98_kbd.reset();
         self.pc98_mouse.reset();
         self.pc98_fdc.reset();
+        self.pc98_sasi.reset();
         self.reset_pcspeaker_state();
         self.register_pc98_base_timers();
 
@@ -675,6 +930,11 @@ impl DataBus {
                 PortsCalleeId::Pc98FdcRead => {
                     return self.pc98_fdc.read_port(portnum, self.pc98_sys.dipsw.sw[0]);
                 }
+                PortsCalleeId::Pc98SasiRead => {
+                    let val = self.pc98_sasi.read_port(portnum);
+                    self.sync_pc98_sasi_dreq_and_irq();
+                    return val;
+                }
                 PortsCalleeId::Pc98Sound86Read => {
                     return self.pc98_sound86.read_port(
                         portnum,
@@ -711,6 +971,7 @@ impl DataBus {
                 PortsCalleeId::Pc98DmacWritePort => {
                     self.i8237.write_port(portnum, value);
                     self.pump_pc98_fdc_dma();
+                    self.pump_pc98_sasi_dma();
                 }
                 PortsCalleeId::Pc98DmacWritePage => {
                     self.i8237.write_page(portnum, value);
@@ -798,6 +1059,13 @@ impl DataBus {
                 PortsCalleeId::Pc98FdcWrite => {
                     self.pc98_fdc.write_port(portnum, value);
                     self.pump_pc98_fdc_dma();
+                }
+                PortsCalleeId::Pc98SasiWrite => {
+                    self.pc98_sasi.write_port(portnum, value);
+                    self.pump_pc98_sasi_dma();
+                }
+                PortsCalleeId::Pc98SasiBiosTrapWrite => {
+                    self.pc98_sasi.write_bios_trap_port(value);
                 }
                 PortsCalleeId::Pc98Sound86Write => {
                     let action = self.pc98_sound86.write_port(
@@ -906,6 +1174,17 @@ impl DataBus {
         self.timing
             .update_interval(fdc_timer_id, PC98_FDC_INT_DELAY_CYCLES);
         self.pc98_fdc_timer_id = Some(fdc_timer_id);
+
+        let sasi_timer_id = self.timing.add_timer(Timer {
+            interval: 4000,
+            previous: 0,
+            callee_id: TimerCalleeId::Pc98SasiInt,
+            enabled: false,
+            hz: 0,
+        });
+        self.timing
+            .update_interval(sasi_timer_id, PC98_SASI_INT_DELAY_CYCLES);
+        self.pc98_sasi_timer_id = Some(sasi_timer_id);
 
         let kbd_timer_id = self.timing.add_timer(Timer {
             interval: 1920,
@@ -1029,6 +1308,46 @@ impl DataBus {
             transferred += 1;
         }
         self.sync_pc98_fdc_dreq_and_irq();
+    }
+
+    fn sync_pc98_sasi_dreq_and_irq(&mut self) {
+        self.i8237.set_dreq(SASI_DMACH, self.pc98_sasi.dma_ready());
+        if self.pc98_sasi.take_irq_schedule() {
+            if let Some(id) = self.pc98_sasi_timer_id {
+                self.timing.update_interval(id, PC98_SASI_INT_DELAY_CYCLES);
+                self.timing.enable_timer(id);
+            }
+        }
+    }
+
+    fn pump_pc98_sasi_dma(&mut self) {
+        self.sync_pc98_sasi_dreq_and_irq();
+        let mut transferred = 0usize;
+        while self.pc98_sasi.dma_ready()
+            && self.i8237.can_transfer(SASI_DMACH)
+            && transferred < 0x1_0000
+        {
+            let mode = self.i8237.channel_mode(SASI_DMACH) & 0x0C;
+            let (addr, _is_tc) = self.i8237.next_address(SASI_DMACH);
+            match mode {
+                0x00 => {
+                    // Verify
+                    let _ = self.pc98_sasi.dma_read_byte();
+                }
+                0x04 => {
+                    // Write to memory (SASI -> RAM)
+                    let byte = self.pc98_sasi.dma_read_byte();
+                    self.write8(addr, byte);
+                }
+                _ => {
+                    // Read from memory (RAM -> SASI)
+                    let byte = self.read8(addr);
+                    self.pc98_sasi.dma_write_byte(byte);
+                }
+            }
+            transferred += 1;
+        }
+        self.sync_pc98_sasi_dreq_and_irq();
     }
 
     fn segment_base(x: u16) -> u32 {

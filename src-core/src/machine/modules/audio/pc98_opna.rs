@@ -837,7 +837,7 @@ impl OpnGen {
         if env1 >= 0 {
             let op2 = Self::slot_out(tables, env1, ch.slot[1].freq_cnt.wrapping_add(fb2));
             match ch.algorithm {
-                0 | 1 | 2 => fb3 = fb3.wrapping_add(op2),
+                0..=2 => fb3 = fb3.wrapping_add(op2),
                 3 => fb4 = fb4.wrapping_add(op2),
                 _ => ch_out = ch_out.wrapping_add(op2),
             }
@@ -2124,7 +2124,7 @@ mod tests {
     fn peak_lr(buf: &[i32]) -> (i32, i32) {
         let mut pl = 0i32;
         let mut pr = 0i32;
-        for chunk in buf.chunks_exact(2) {
+        for chunk in buf.as_chunks::<2>().0 {
             pl = pl.max(chunk[0].abs());
             pr = pr.max(chunk[1].abs());
         }

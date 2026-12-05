@@ -4,8 +4,8 @@
 // Original work: Copyright (C) 2020 Mike Chambers (GPL-2.0-or-later).
 
 use super::{
-    cpu::{REG_CS, REG_DS},
-    modules::disk::fdc::FddDriveStatus,
+    cpu::{REG_BP, REG_CS, REG_DS, REG_SS},
+    modules::disk::{fdc::FddDriveStatus, hdd::SasiDriveStatus},
     AudioVolumeConfig, Machine, ResetKind,
 };
 use crate::{
@@ -57,8 +57,18 @@ impl Machine {
         self.data_bus.pc98_fdd_statuses()
     }
 
+    pub fn hdd_statuses(&self) -> [SasiDriveStatus; 2] {
+        self.data_bus.pc98_hdd_statuses()
+    }
+
     pub fn has_dirty_disk(&self) -> bool {
-        self.data_bus.has_dirty_pc98_fdc()
+        self.data_bus.has_dirty_pc98_fdc() || self.data_bus.has_dirty_pc98_sasi()
+    }
+
+    pub fn flush_to_disk(&mut self) -> Result<()> {
+        self.data_bus.flush_pc98_fdc_to_disk()?;
+        self.data_bus.flush_pc98_sasi_to_disk()?;
+        Ok(())
     }
 
     pub fn reset(&mut self, kind: ResetKind) -> Result<()> {
@@ -75,10 +85,6 @@ impl Machine {
             self.tick_machine(callees);
         }
         self.data_bus.pcspeaker_tick();
-    }
-
-    pub fn flush_to_disk(&mut self) -> Result<()> {
-        self.data_bus.flush_pc98_fdc_to_disk()
     }
 
     pub fn drain_audio_samples(&mut self) -> Vec<f32> {
@@ -131,7 +137,7 @@ impl Machine {
             if !self.cpu.skip_intr() && self.check_interruption() {
                 self.data_bus.update_timing(self.cpu.cycles());
             }
-            if loop_count % 2 == 0 {
+            if loop_count.is_multiple_of(2) {
                 while let Some(evt) = input_events.front() {
                     match evt.kind {
                         EmuInputKind::Key => {
@@ -439,6 +445,11 @@ impl Machine {
                     }
                 }
             }
+            if self.data_bus.take_pc98_sasi_bios_trap() {
+                let ss = self.cpu.seg_regs(REG_SS);
+                let bp = self.cpu.reg16(REG_BP);
+                self.data_bus.exec_pc98_sasi_bios(ss, bp);
+            }
             self.data_bus.update_timing(self.cpu.cycles());
             loop_count += 1;
         }
@@ -461,6 +472,9 @@ impl Machine {
                 }
                 TimerCalleeId::Pc98FdcInt => {
                     self.data_bus.pc98_fdc_int_tick();
+                }
+                TimerCalleeId::Pc98SasiInt => {
+                    self.data_bus.pc98_sasi_int_tick();
                 }
                 TimerCalleeId::Pc98Kbd => {
                     self.data_bus.pc98_kbd_tick();

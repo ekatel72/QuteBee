@@ -902,6 +902,7 @@ impl KeyMapConfig {
     /// - When `swap_on_conflict` is `true` and another PC-98 key already owns `host_key`,
     ///   swaps `target_id`'s previous binding(s) into that conflicting key.
     /// - When `swap_on_conflict` is `false`, removes `host_key` from any other PC-98 key.
+    ///
     /// Returns a human-readable status message describing the action taken.
     pub fn assign_primary(
         &mut self,

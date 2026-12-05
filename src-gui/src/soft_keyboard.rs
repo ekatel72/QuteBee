@@ -626,15 +626,16 @@ impl SoftKeyboardState {
             KeyCapKind::Normal => {
                 if resp.secondary_clicked() || (self.hold_normal_mode && resp.clicked()) {
                     self.toggle_locked_normal_key(cap.scan_code, now_ms, events);
-                } else if !self.hold_normal_mode && primary_down && resp.is_pointer_button_down_on()
+                } else if !self.hold_normal_mode
+                    && primary_down
+                    && resp.is_pointer_button_down_on()
+                    && self.pointer_held.map(|(c, _)| c) != Some(cap.scan_code)
                 {
-                    if self.pointer_held.map(|(c, _)| c) != Some(cap.scan_code) {
-                        // Release any previously pointer-held key before pressing the new one.
-                        if let Some((prev_code, prev_down)) = self.pointer_held.take() {
-                            self.finish_normal_key_press(prev_code, prev_down, now_ms, events);
-                        }
-                        self.press_normal_key(cap.scan_code, now_ms, events);
+                    // Release any previously pointer-held key before pressing the new one.
+                    if let Some((prev_code, prev_down)) = self.pointer_held.take() {
+                        self.finish_normal_key_press(prev_code, prev_down, now_ms, events);
                     }
+                    self.press_normal_key(cap.scan_code, now_ms, events);
                 }
             }
         }

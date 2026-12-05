@@ -14,7 +14,9 @@ pub const PC98_BIOS_ROM_SIZE: usize = 0x18000; // 96KB (0xE8000-0xFFFFF)
 pub const PC98_ITF_ROM_SIZE: usize = 0x08000; // 32KB (0xF8000-0xFFFFF overlay)
 pub const PC98_FONT_ROM_SIZE: usize = 0x46800; // 288,768 bytes
 pub const PC98_SOUND_ROM_SIZE: usize = 0x04000; // 16KB (0xCC000-0xCFFFF)
+pub const PC98_SASI_ROM_SIZE: usize = 0x01000; // 4KB (0xD0000-0xD0FFF)
 pub const PC98_FDC_INT_DELAY_CYCLES: u64 = 512;
+pub const PC98_SASI_INT_DELAY_CYCLES: u64 = 4000;
 pub const PC98_KBD_XFER_HZ: f64 = 1920.0; // 19,200 bps / 10 bits = 1,920 bytes/sec
 pub const SAMPLE_RATE: f64 = 48000.0;
 pub const FPS: u64 = 60;
@@ -35,6 +37,7 @@ pub enum TimerCalleeId {
     I8253,
     Pc98Vsync,
     Pc98FdcInt,
+    Pc98SasiInt,
     Pc98Kbd,
     Pc98OpnaTimerA,
     Pc98OpnaTimerB,

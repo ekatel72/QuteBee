@@ -16,7 +16,6 @@ fn make_pc98_machine(bios: Vec<u8>, itf: Vec<u8>) -> Machine {
             itf_data: Some(itf),
             ..Pc98Config::default()
         },
-        ..MachineConfig::default()
     };
     let mut m = Machine::new();
     m.init(config);
@@ -184,7 +183,6 @@ fn pc98_p4_real_rom_renders_japanese_bios_text() {
             font_data: Some(std::fs::read(&font_path).expect("read font_ux.rom")),
             ..Pc98Config::default()
         },
-        ..MachineConfig::default()
     };
     let mut m = Machine::new();
     m.init(config);
@@ -244,7 +242,6 @@ fn verify_pc98_bios_reads_ipl_from_image(image_rel: &str) {
             }),
             ..Pc98Config::default()
         },
-        ..MachineConfig::default()
     };
 
     let mut m = Machine::new();
@@ -397,7 +394,6 @@ fn pc98_p6_msdos33_boots_to_prompt_and_executes_command() {
             }),
             ..Pc98Config::default()
         },
-        ..MachineConfig::default()
     };
 
     let mut m = Machine::new();
@@ -772,7 +768,6 @@ fn pc98_p9_sound86_id_rom_opna_fm_ssg_and_timer_irq12() {
             sound_data: Some(sound_rom),
             ..Pc98Config::default()
         },
-        ..MachineConfig::default()
     };
     let mut m = Machine::new();
     m.init(config);
@@ -826,7 +821,7 @@ fn pc98_p9_sound86_id_rom_opna_fm_ssg_and_timer_irq12() {
 
     let mut peak_l = 0.0f32;
     let mut peak_r = 0.0f32;
-    for chunk in samples.chunks_exact(2) {
+    for chunk in samples.as_chunks::<2>().0 {
         peak_l = peak_l.max(chunk[0].abs());
         peak_r = peak_r.max(chunk[1].abs());
     }
@@ -882,7 +877,7 @@ fn pc98_p9_pcm86_fifo_stereo_playback_and_irq12() {
 
     let mut max_l = 0.0f32;
     let mut min_r = 0.0f32;
-    for chunk in samples.chunks_exact(2) {
+    for chunk in samples.as_chunks::<2>().0 {
         max_l = max_l.max(chunk[0]);
         min_r = min_r.min(chunk[1]);
     }
@@ -932,7 +927,6 @@ fn pc98_p9_real_sound_ux_rom_and_rhythm_wavs_load_and_play() {
             ],
             ..Pc98Config::default()
         },
-        ..MachineConfig::default()
     };
     let mut m = Machine::new();
     m.init(config);
@@ -1003,7 +997,7 @@ fn pc98_beep_pwm_pcm_demodulates_cleanly_without_dc_drift() {
     // Measure frames 1..3 (1600 stereo frames after startup transient)
     let mut mono: Vec<f32> = Vec::new();
     for f in &frame_samples[1..] {
-        for ch in f.chunks_exact(2) {
+        for ch in f.as_chunks::<2>().0 {
             mono.push(ch[0]);
         }
     }
@@ -1274,5 +1268,251 @@ fn pc98_p13_audio_volume_balance() {
     assert!(
         muted.iter().all(|&s| s == 0.0),
         "master=0.0 must produce silence"
+    );
+}
+
+#[test]
+fn pc98_sasi_dma_ch0_read_write_and_irq9() {
+    use crate::machine::modules::disk::hdd::{HddImage, SASI_SPECS};
+    use crate::types::PC98_SASI_INT_DELAY_CYCLES;
+
+    let bios = vec![0x90; PC98_BIOS_ROM_SIZE];
+    let itf = vec![0x90; PC98_ITF_ROM_SIZE];
+    let mut m = make_pc98_machine(bios, itf);
+
+    // Mount synthetic 5MB SASI HDD with known pattern at LBA 2
+    let mut raw = vec![0u8; SASI_SPECS[0].body_bytes() as usize];
+    for i in 0..256 {
+        raw[2 * 256 + i] = (i as u8).wrapping_mul(3).wrapping_add(7);
+    }
+    let hdd = HddImage::from_bytes_sasi(raw, None).unwrap();
+    m.data_bus.pc98_sasi_mount_image(0, hdd).unwrap();
+
+    // Default SASI BIOS ROM is now mapped at 0xD0000 with 0x55 0xAA at +0x09
+    assert_eq!(m.data_bus.read8(0xD0009), 0x55);
+    assert_eq!(m.data_bus.read8(0xD000A), 0xAA);
+
+    // Program DMAC ch0 to write 256 bytes from SASI -> RAM 0x20000
+    m.data_bus.write_port_u8(0x19, 0x00); // clear flip-flop
+    m.data_bus.write_port_u8(0x27, 0x02); // ch0 page = 0x20000
+    m.data_bus.write_port_u8(0x01, 0x00); // ch0 addr lo
+    m.data_bus.write_port_u8(0x01, 0x00); // ch0 addr hi
+    m.data_bus.write_port_u8(0x03, 0xFF); // ch0 count lo (255 -> 256 bytes)
+    m.data_bus.write_port_u8(0x03, 0x00); // ch0 count hi
+    m.data_bus.write_port_u8(0x17, 0x44); // ch0 mode: single, inc, write-to-memory
+    m.data_bus.write_port_u8(0x15, 0x00); // unmask ch0
+
+    // Issue SASI Read Data (0x08) for LBA 2, 1 block with DMAE + INTE + NRDSW
+    m.data_bus.write_port_u8(0x82, 0x43); // NRDSW | DMAE | INTE
+    m.data_bus.write_port_u8(0x80, 0x01); // select
+    for b in [0x08u8, 0x00, 0x00, 0x02, 0x01, 0x00] {
+        m.data_bus.write_port_u8(0x80, b);
+    }
+
+    // Verify RAM received all 256 bytes via DMA ch0
+    for i in 0..256u32 {
+        assert_eq!(
+            m.data_bus.read8(0x20000 + i),
+            (i as u8).wrapping_mul(3).wrapping_add(7)
+        );
+    }
+
+    // Advance timing past 4000 cycles to fire SASI completion timer (IRQ 9)
+    let start_cyc = m.cpu.cycles();
+    m.data_bus
+        .update_timing(start_cyc + PC98_SASI_INT_DELAY_CYCLES + 10);
+    let callees = m.data_bus.take_callees();
+    assert!(callees
+        .iter()
+        .any(|c| matches!(c, crate::types::TimerCalleeId::Pc98SasiInt)));
+    m.data_bus.pc98_sasi_int_tick();
+    assert_eq!(m.data_bus.read_port_u8(0x80), 0x00); // STAT = OK
+    assert_eq!(m.data_bus.read_port_u8(0x80), 0x00); // MSG -> Free
+}
+
+#[test]
+fn pc98_sasi_bios_int1b_init_sense_read_write() {
+    use crate::machine::modules::disk::hdd::{HddImage, SASI_SPECS};
+
+    let bios = vec![0x90; PC98_BIOS_ROM_SIZE];
+    let itf = vec![0x90; PC98_ITF_ROM_SIZE];
+    let mut m = make_pc98_machine(bios, itf);
+
+    // Mount only SASI #1 (unit 1) to also verify unit-0-absent INIT works properly
+    let mut raw = vec![0u8; SASI_SPECS[0].body_bytes() as usize];
+    raw[0] = 0xDE;
+    raw[1] = 0xAD;
+    m.data_bus
+        .pc98_sasi_mount_image(1, HddImage::from_bytes_sasi(raw, None).unwrap())
+        .unwrap();
+
+    // Helper to invoke exec_pc98_sasi_bios with synthetic SS:BP B1BREG frame at 0x1000:0x0000
+    let call_sasi =
+        |m: &mut Machine, ax: u16, bx: u16, cx: u16, dx: u16, es: u16, cbp: u16| -> (u8, bool) {
+            let base = 0x10000u32;
+            m.data_bus.write16(base, ax);
+            m.data_bus.write16(base + 0x02, bx);
+            m.data_bus.write16(base + 0x04, cx);
+            m.data_bus.write16(base + 0x06, dx);
+            m.data_bus.write16(base + 0x08, cbp);
+            m.data_bus.write16(base + 0x0A, es);
+            m.data_bus.write8(base + 0x16, 0x02); // FLAGS_LO (CF=0)
+            m.data_bus.exec_pc98_sasi_bios(0x1000, 0x0000);
+            let out_ax = m.data_bus.read16(base);
+            let out_flags = m.data_bus.read8(base + 0x16);
+            ((out_ax >> 8) as u8, (out_flags & 1) != 0)
+        };
+
+    // AH=03h INIT (called with AL=00h even though only unit 1 is mounted)
+    let (ah, cf) = call_sasi(&mut m, 0x0300, 0, 0, 0, 0, 0);
+    assert_eq!(ah, 0x00);
+    assert!(!cf);
+    assert_eq!(m.data_bus.read16(0x0055C) & 0x0300, 0x0200); // bit 9 set (SASI #1)
+
+    // AH=04h SENSE on unit 1 (5MB -> media type 0)
+    let (ah, cf) = call_sasi(&mut m, 0x0401, 0, 0, 0, 0, 0);
+    assert_eq!(ah, 0x00);
+    assert!(!cf);
+
+    // AH=06h READ LBA 0 (256B) from unit 1 into 0x2000:0x0000
+    let (ah, cf) = call_sasi(&mut m, 0x0601, 256, 0, 0, 0x2000, 0);
+    assert_eq!(ah, 0x00);
+    assert!(!cf);
+    assert_eq!(m.data_bus.read8(0x20000), 0xDE);
+    assert_eq!(m.data_bus.read8(0x20001), 0xAD);
+
+    // AH=05h WRITE CHS (AL=0x81, cyl=0, head=0, sec=1 -> LBA 1) from 0x2000:0x0000
+    m.data_bus.write8(0x20000, 0xBE);
+    m.data_bus.write8(0x20001, 0xEF);
+    let (ah, cf) = call_sasi(&mut m, 0x0581, 256, 0, 0x0001, 0x2000, 0);
+    assert_eq!(ah, 0x00);
+    assert!(!cf);
+
+    // Read back LBA 1 via linear mode (AL=0x01) into 0x2100:0x0000
+    let (ah, cf) = call_sasi(&mut m, 0x0601, 256, 1, 0, 0x2100, 0);
+    assert_eq!(ah, 0x00);
+    assert!(!cf);
+    assert_eq!(m.data_bus.read8(0x21000), 0xBE);
+    assert_eq!(m.data_bus.read8(0x21001), 0xEF);
+}
+
+#[test]
+fn pc98_real_bios_detects_sasi_40mb_hdi_if_present() {
+    let bios_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../roms98/mixed/bios_ux.rom");
+    let itf_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../roms98/mixed/itf_ux.rom");
+    let hdi_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../bin98/games/new33d_HDDs/new40.hdi");
+    if !bios_path.exists() || !itf_path.exists() || !hdi_path.exists() {
+        return;
+    }
+
+    let config = MachineConfig {
+        clock_mhz: PC98_DEFAULT_SPEED,
+        pc98: Pc98Config {
+            bios_data: Some(std::fs::read(&bios_path).unwrap()),
+            itf_data: Some(std::fs::read(&itf_path).unwrap()),
+            hd0_path: Some(hdi_path),
+            ..Pc98Config::default()
+        },
+    };
+    let mut m = Machine::new();
+    m.init(config);
+
+    let mut events = VecDeque::new();
+    let mut sasi_detected = false;
+    let mut sasi_booted = false;
+    for _frame in 0..900 {
+        m.execute_frame(&mut events);
+        if !m.data_bus.is_itf_bank() {
+            if (m.data_bus.read8(0x0055D) & 0x01) != 0 {
+                sasi_detected = true;
+            }
+            if m.data_bus.read8(0x00584) == 0x80 {
+                sasi_booted = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        sasi_detected,
+        "Expected bios_ux.rom to initialize SASI BIOS at 0xD0000 and set 0x055D bit0 \
+         (CS:IP={:04X}:{:04X}, itf={}, [0x04D0]={:#04X}, [0x04B0]={:#04X}, [0x055C]={:#06X})",
+        m.cpu.seg_regs(REG_CS),
+        m.cpu.ip(),
+        m.data_bus.is_itf_bank(),
+        m.data_bus.read8(0x004D0),
+        m.data_bus.read8(0x004B0),
+        m.data_bus.read16(0x0055C),
+    );
+    assert!(
+        sasi_booted,
+        "Expected bios_ux.rom to boot IPL from SASI #0 (new40.hdi) and set DISK_BOOT [0x0584]=0x80 \
+         (got {:#04X}, CS:IP={:04X}:{:04X})",
+        m.data_bus.read8(0x00584),
+        m.cpu.seg_regs(REG_CS),
+        m.cpu.ip(),
+    );
+}
+
+#[test]
+fn pc98_real_fdd_boots_msdos33_with_blank_sasi_40mb_hdd() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let rom_dir = root.join("roms98/mixed");
+    let bios_path = rom_dir.join("bios_ux.rom");
+    let itf_path = rom_dir.join("itf_ux.rom");
+    let font_path = rom_dir.join("font_ux.rom");
+    let fdd_path = root.join("bin98/msdos33/dos33-1.fdi");
+    if !bios_path.exists() || !itf_path.exists() || !font_path.exists() || !fdd_path.exists() {
+        return;
+    }
+
+    let config = MachineConfig {
+        clock_mhz: 16.0,
+        pc98: Pc98Config {
+            bios_data: Some(std::fs::read(&bios_path).unwrap()),
+            itf_data: Some(std::fs::read(&itf_path).unwrap()),
+            font_data: Some(std::fs::read(&font_path).unwrap()),
+            fd0_data: Some(Pc98FddImage {
+                data: std::fs::read(&fdd_path).unwrap(),
+                write_protected: false,
+                path: None,
+            }),
+            ..Pc98Config::default()
+        },
+    };
+    let mut m = Machine::new();
+    m.init(config);
+    let blank_hdd = crate::machine::modules::disk::hdd::HddImage::from_bytes_sasi(
+        vec![0xE5u8; crate::machine::modules::disk::hdd::SASI_SPECS[6].body_bytes() as usize],
+        None,
+    )
+    .unwrap();
+    m.data_bus.pc98_sasi_mount_image(0, blank_hdd).unwrap();
+
+    let mut events = VecDeque::new();
+    let mut saw_instdos = false;
+    for frame in 0..720 {
+        m.execute_frame(&mut events);
+        if frame % 30 == 29 {
+            let tv = read_pc98_tvram_ascii(&mut m);
+            if tv.contains("NEC Corporation") {
+                saw_instdos = true;
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        m.data_bus.read8(0x00584),
+        0x90,
+        "Expected boot from FDD1 (0x90), not blank SASI HDD"
+    );
+    assert!(
+        saw_instdos,
+        "Expected MS-DOS 3.3 (INSTDOS) to boot from FDD1 with a blank 40MB SASI HDD attached \
+         (CS:IP={:04X}:{:04X}, PIC_S_IMR={:#04X})\n{}",
+        m.cpu.seg_regs(REG_CS),
+        m.cpu.ip(),
+        m.data_bus.read_port_u8(0x0A),
+        read_pc98_tvram_ascii(&mut m),
     );
 }

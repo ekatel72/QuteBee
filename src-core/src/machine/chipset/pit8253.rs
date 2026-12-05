@@ -515,12 +515,12 @@ impl Pit8253 {
         &[0x71, 0x73, 0x75, 0x77, 0x3FD9, 0x3FDB, 0x3FDD, 0x3FDF];
 
     pub fn new() -> Pit8253 {
-        let mut pit = Pit8253::default();
-        pit.base_freq = PIT_PC98_FREQUENCY_10MHZ;
-        pit.gate = [true, true, true];
-        pit.gate_prev = [true, true, true];
-        pit.last_pit2_event_cpu_cycles = 0;
-        pit
+        Pit8253 {
+            base_freq: PIT_PC98_FREQUENCY_10MHZ,
+            gate: [true, true, true],
+            gate_prev: [true, true, true],
+            ..Default::default()
+        }
     }
 
     #[cfg(test)]

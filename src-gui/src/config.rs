@@ -3,11 +3,12 @@
 use crate::keymap::{normalize_host_key_list, pc98_key_def, KeyMapConfig};
 use anyhow::{bail, Context, Result};
 use directories::ProjectDirs;
+use qutebee_core::emu_api::HddImage;
 use qutebee_core::machine::modules::audio::pc98_opna::RhythmGen;
 use qutebee_core::machine::{AudioVolumeConfig, MachineConfig, Pc98FddImage};
 use qutebee_core::types::{
     generate_temp_path_in, PC98_BIOS_ROM_SIZE, PC98_FONT_ROM_SIZE, PC98_ITF_ROM_SIZE,
-    PC98_SOUND_ROM_SIZE,
+    PC98_SASI_ROM_SIZE, PC98_SOUND_ROM_SIZE,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -114,8 +115,11 @@ impl EditableConfig {
         p.itf_rom = normalize_opt_path(&p.itf_rom);
         p.font_rom = normalize_opt_path(&p.font_rom);
         p.sound_rom = normalize_opt_path(&p.sound_rom);
+        p.sasi_rom = normalize_opt_path(&p.sasi_rom);
         p.fd0 = normalize_opt_path(&p.fd0);
         p.fd1 = normalize_opt_path(&p.fd1);
+        p.hd0 = normalize_opt_path(&p.hd0);
+        p.hd1 = normalize_opt_path(&p.hd1);
         p.sound86_irq = match p.sound86_irq {
             3 | 10 | 12 | 13 => p.sound86_irq,
             _ => 12,
@@ -127,14 +131,17 @@ impl EditableConfig {
             pcm86: round2_f32(vol.pcm86),
             beep: round2_f32(vol.beep),
         };
-        // Strip transient runtime byte buffers so clones/comparisons remain light.
+        // Strip transient runtime byte buffers / resolved paths so clones/comparisons remain light.
         p.bios_data = None;
         p.itf_data = None;
         p.font_data = None;
         p.sound_data = None;
+        p.sasi_rom_data = None;
         p.rhythm_wavs = [None, None, None, None, None, None];
         p.fd0_data = None;
         p.fd1_data = None;
+        p.hd0_path = None;
+        p.hd1_path = None;
 
         let sens = if out.ui.mouse_sensitivity.is_finite() {
             out.ui.mouse_sensitivity.clamp(0.1, 3.0)
@@ -170,6 +177,7 @@ impl EditableConfig {
             || a.machine.pc98.itf_rom != b.machine.pc98.itf_rom
             || a.machine.pc98.font_rom != b.machine.pc98.font_rom
             || a.machine.pc98.sound_rom != b.machine.pc98.sound_rom
+            || a.machine.pc98.sasi_rom != b.machine.pc98.sasi_rom
         {
             changed.push("ROM Paths");
         }
@@ -184,6 +192,12 @@ impl EditableConfig {
         }
         if a.machine.pc98.fd1_write_protect != b.machine.pc98.fd1_write_protect {
             changed.push("FDD2 (B:) Write Protect");
+        }
+        if a.machine.pc98.hd0 != b.machine.pc98.hd0 {
+            changed.push("HDD1 (SASI #0) Image");
+        }
+        if a.machine.pc98.hd1 != b.machine.pc98.hd1 {
+            changed.push("HDD2 (SASI #1) Image");
         }
         if a.machine.pc98.dipsw != b.machine.pc98.dipsw {
             changed.push("DIP Switches (SW1-SW3)");
@@ -223,6 +237,9 @@ impl EditableConfig {
             || a.machine.pc98.itf_rom != b.machine.pc98.itf_rom
             || a.machine.pc98.font_rom != b.machine.pc98.font_rom
             || a.machine.pc98.sound_rom != b.machine.pc98.sound_rom
+            || a.machine.pc98.sasi_rom != b.machine.pc98.sasi_rom
+            || a.machine.pc98.hd0 != b.machine.pc98.hd0
+            || a.machine.pc98.hd1 != b.machine.pc98.hd1
             || a.machine.pc98.enable_sound86 != b.machine.pc98.enable_sound86
             || a.machine.pc98.sound86_irq != b.machine.pc98.sound86_irq
             || a.machine.pc98.sound86_adpcm != b.machine.pc98.sound86_adpcm
@@ -380,6 +397,7 @@ impl ConfigStore {
         let mut machine = editable.normalized().machine;
         Self::load_pc98_roms(&base_dir, &mut machine)?;
         Self::load_pc98_floppies(&base_dir, &mut machine)?;
+        Self::load_pc98_hdds(&base_dir, &mut machine)?;
         Ok(machine)
     }
 
@@ -474,6 +492,15 @@ impl ConfigStore {
         } else {
             None
         };
+        let sasi_rom_data = if machine.pc98.sasi_rom.is_some() {
+            Some(load_exact(
+                "sasi_rom",
+                machine.pc98.sasi_rom.as_ref(),
+                PC98_SASI_ROM_SIZE,
+            )?)
+        } else {
+            None
+        };
 
         // Auto-discover OPNA rhythm WAV files (`2608_*.wav`) next to sound_rom (or bios_rom)
         let rhythm_search_dir = machine
@@ -519,6 +546,7 @@ impl ConfigStore {
         machine.pc98.itf_data = Some(itf_data);
         machine.pc98.font_data = font_data;
         machine.pc98.sound_data = sound_data;
+        machine.pc98.sasi_rom_data = sasi_rom_data;
         machine.pc98.rhythm_wavs = rhythm_wavs;
         Ok(())
     }
@@ -552,6 +580,39 @@ impl ConfigStore {
             load_fdd(machine.pc98.fd0.as_ref(), machine.pc98.fd0_write_protect)?;
         machine.pc98.fd1_data =
             load_fdd(machine.pc98.fd1.as_ref(), machine.pc98.fd1_write_protect)?;
+        Ok(())
+    }
+
+    fn load_pc98_hdds(base_dir: &Path, machine: &mut MachineConfig) -> Result<()> {
+        let resolve_and_validate = |label: &str, rel: Option<&String>| -> Result<Option<PathBuf>> {
+            let Some(filename) = rel else {
+                return Ok(None);
+            };
+            let path = if Path::new(filename).is_absolute() {
+                PathBuf::from(filename)
+            } else {
+                base_dir.join(filename)
+            };
+            if !path.is_file() {
+                bail!("PC-98 {label} image not found: {}", path.display());
+            }
+            let geom = HddImage::probe_sasi(&path)
+                .with_context(|| format!("Invalid PC-98 {label} SASI image: {}", path.display()))?;
+            log::info!(
+                "Validated {label}: {} ({} {}, C={} H={} S={} {}B/sec)",
+                path.display(),
+                geom.format.label(),
+                geom.sasi_label(),
+                geom.cylinders,
+                geom.surfaces,
+                geom.sectors,
+                geom.sector_size
+            );
+            Ok(Some(path))
+        };
+
+        machine.pc98.hd0_path = resolve_and_validate("hd0 (SASI #0)", machine.pc98.hd0.as_ref())?;
+        machine.pc98.hd1_path = resolve_and_validate("hd1 (SASI #1)", machine.pc98.hd1.as_ref())?;
         Ok(())
     }
 
@@ -714,6 +775,7 @@ fn apply_editable_to_doc(doc: &mut DocumentMut, cfg: &EditableConfig) {
     set_opt_string(pc98_tbl, "itf_rom", &pc98.itf_rom);
     set_opt_string(pc98_tbl, "font_rom", &pc98.font_rom);
     set_opt_string(pc98_tbl, "sound_rom", &pc98.sound_rom);
+    set_opt_string(pc98_tbl, "sasi_rom", &pc98.sasi_rom);
     set_opt_string(pc98_tbl, "fd0", &pc98.fd0);
     set_value_preserving_decor(
         pc98_tbl,
@@ -726,6 +788,8 @@ fn apply_editable_to_doc(doc: &mut DocumentMut, cfg: &EditableConfig) {
         "fd1_write_protect",
         Value::from(pc98.fd1_write_protect),
     );
+    set_opt_string(pc98_tbl, "hd0", &pc98.hd0);
+    set_opt_string(pc98_tbl, "hd1", &pc98.hd1);
     set_hex_byte_array(pc98_tbl, "dipsw", &pc98.dipsw);
     set_hex_byte_array(pc98_tbl, "memsw", &pc98.memsw);
     set_value_preserving_decor(pc98_tbl, "enable_sound86", Value::from(pc98.enable_sound86));
@@ -843,7 +907,7 @@ dipsw = [0x3E, 0xE3, 0x7B]
 
         assert!(!reloaded.differs_from(&cfg));
         assert_eq!(reloaded.machine.clock_mhz, 40.0);
-        assert_eq!(reloaded.machine.pc98.fd0_write_protect, true);
+        assert!(reloaded.machine.pc98.fd0_write_protect);
         assert_eq!(reloaded.machine.pc98.memsw[0], 0x4A);
     }
 
@@ -958,5 +1022,39 @@ mouse_sensitivity = 0.75
         let eff = reloaded.effective_keymap(&tmp);
         assert_eq!(eff.lookup_host_key(eframe::egui::Key::X), Some(0x29)); // PC-98 Z
         assert_eq!(eff.lookup_host_key(eframe::egui::Key::Z), Some(0x2A)); // PC-98 X
+    }
+
+    #[test]
+    fn hdd_and_sasi_rom_config_roundtrip_and_diff_detection() {
+        let base = EditableConfig::default();
+        let mut modified = base.clone();
+        modified.machine.pc98.sasi_rom = Some("./roms98/sasi.rom".to_string());
+        modified.machine.pc98.hd0 = Some("./bin98/new40.hdi".to_string());
+        modified.machine.pc98.hd1 = Some("./bin98/sasi_20mb.img".to_string());
+
+        let summary = modified.change_summary(&base);
+        assert!(summary.contains(&"ROM Paths"));
+        assert!(summary.contains(&"HDD1 (SASI #0) Image"));
+        assert!(summary.contains(&"HDD2 (SASI #1) Image"));
+        assert!(modified.requires_restart_vs(&base));
+
+        let tmp =
+            generate_temp_path_in(&std::env::temp_dir(), "cfg_hdd_test").with_extension("toml");
+        ConfigStore::save_atomic(&tmp, &modified).unwrap();
+        let loaded = ConfigStore::read_editable(&tmp).unwrap();
+        let _ = fs::remove_file(&tmp);
+
+        assert_eq!(
+            loaded.machine.pc98.sasi_rom.as_deref(),
+            Some("./roms98/sasi.rom")
+        );
+        assert_eq!(
+            loaded.machine.pc98.hd0.as_deref(),
+            Some("./bin98/new40.hdi")
+        );
+        assert_eq!(
+            loaded.machine.pc98.hd1.as_deref(),
+            Some("./bin98/sasi_20mb.img")
+        );
     }
 }

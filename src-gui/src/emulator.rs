@@ -4,7 +4,8 @@ use crate::cpal_audio::{AudioRingBuffer, CpalAudio};
 use anyhow::{anyhow, Result};
 use eframe::egui;
 use qutebee_core::emu_api::{
-    AudioVolumeConfig, EmuCore, FddDriveStatus, ResetKind, PC98_DEFAULT_DIPSW, PC98_DEFAULT_MEMSW,
+    AudioVolumeConfig, EmuCore, FddDriveStatus, ResetKind, SasiDriveStatus, PC98_DEFAULT_DIPSW,
+    PC98_DEFAULT_MEMSW,
 };
 use qutebee_core::input_adapter::InputProcessor;
 use qutebee_core::machine::MachineConfig;
@@ -62,6 +63,7 @@ pub enum EmuCommand {
 #[derive(Debug, Clone)]
 pub struct EmuStatusSnapshot {
     pub fdd: [FddDriveStatus; 2],
+    pub hdd: [SasiDriveStatus; 2],
     pub dipsw: [u8; 3],
     pub memsw: [u8; 8],
     pub clock_mhz: f64,
@@ -72,6 +74,7 @@ impl Default for EmuStatusSnapshot {
     fn default() -> Self {
         Self {
             fdd: [FddDriveStatus::default(), FddDriveStatus::default()],
+            hdd: [SasiDriveStatus::default(), SasiDriveStatus::default()],
             dipsw: PC98_DEFAULT_DIPSW,
             memsw: PC98_DEFAULT_MEMSW,
             clock_mhz: PC98_DEFAULT_SPEED,
@@ -106,6 +109,7 @@ impl EmulatorRunner {
 
         let initial_status = EmuStatusSnapshot {
             fdd: machine.fdd_statuses(),
+            hdd: machine.hdd_statuses(),
             dipsw: machine.dipsw(),
             memsw: machine.memsw(),
             clock_mhz: machine.clock_mhz(),
@@ -310,6 +314,7 @@ impl EmulatorRunner {
         let mut local_events: VecDeque<EmuInputEvent> = VecDeque::new();
         let mut dirty_since: Option<Instant> = None;
         let mut last_dirty_flags = [false, false];
+        let mut last_hdd_dirty_flags = [false, false];
         let mut last_dipsw = machine.dipsw();
         let mut last_memsw = machine.memsw();
 
@@ -430,22 +435,27 @@ impl EmulatorRunner {
                 dirty_since = None;
             }
 
-            // 4. Publish status snapshot when FDD, DIPSW, Memory Switch, Clock, or errors change.
+            // 4. Publish status snapshot when FDD, HDD, DIPSW, Memory Switch, Clock, or errors change.
             let cur_statuses = machine.fdd_statuses();
+            let cur_hdd_statuses = machine.hdd_statuses();
             let cur_dirty = [cur_statuses[0].dirty, cur_statuses[1].dirty];
+            let cur_hdd_dirty = [cur_hdd_statuses[0].dirty, cur_hdd_statuses[1].dirty];
             let cur_dipsw = machine.dipsw();
             let cur_memsw = machine.memsw();
             if status_changed
                 || cur_dirty != last_dirty_flags
+                || cur_hdd_dirty != last_hdd_dirty_flags
                 || cur_dipsw != last_dipsw
                 || cur_memsw != last_memsw
                 || last_error.is_some()
             {
                 last_dirty_flags = cur_dirty;
+                last_hdd_dirty_flags = cur_hdd_dirty;
                 last_dipsw = cur_dipsw;
                 last_memsw = cur_memsw;
                 let mut snap = lock_unpoisoned(&status);
                 snap.fdd = cur_statuses;
+                snap.hdd = cur_hdd_statuses;
                 snap.dipsw = cur_dipsw;
                 snap.memsw = cur_memsw;
                 snap.clock_mhz = machine.clock_mhz();

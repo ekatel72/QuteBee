@@ -2,6 +2,7 @@ mod async_dialog;
 mod cli;
 mod config;
 mod cpal_audio;
+mod disk_creator;
 mod egui_console;
 mod emulator;
 mod keymap;
@@ -11,6 +12,7 @@ mod soft_keyboard;
 use crate::async_dialog::PendingFileDialog;
 use crate::cli::CliOptions;
 use crate::config::{ConfigStore, EditableConfig};
+use crate::disk_creator::{CreatedDiskOutcome, DiskCreatorDialog, PostCreateMount};
 use crate::egui_console::{EguiConsole, MenuAction};
 use crate::emulator::{EmuStatusSnapshot, EmulatorRunner, LiveSettingsUpdate};
 use crate::settings_ui::{SettingsUiState, FDD_DIALOG_EXTENSIONS};
@@ -42,6 +44,9 @@ enum AppMode {
     Running,
 }
 
+/// Pending FDD hot-swap request: (drive index, image path, image bytes, write-protected).
+type PendingFddSwap = (usize, Option<PathBuf>, Option<Vec<u8>>, bool);
+
 struct QuteBeeApp {
     mode: AppMode,
     console: EguiConsole,
@@ -67,6 +72,7 @@ struct QuteBeeApp {
     soft_keyboard: SoftKeyboardState,
     pending_soft_events: Vec<EmuInputEvent>,
     pending_fdd_dialog: PendingFileDialog<usize>,
+    disk_creator: DiskCreatorDialog,
 }
 
 impl QuteBeeApp {
@@ -114,6 +120,7 @@ impl QuteBeeApp {
             soft_keyboard: SoftKeyboardState::new(),
             pending_soft_events: Vec::new(),
             pending_fdd_dialog: PendingFileDialog::new(),
+            disk_creator: DiskCreatorDialog::new(),
         }
     }
 
@@ -232,7 +239,7 @@ impl QuteBeeApp {
         ];
 
         // Hot-swap FDD0/FDD1 or update write-protect if edited in the running Settings window.
-        let mut pending_swaps: Vec<(usize, Option<PathBuf>, Option<Vec<u8>>, bool)> = Vec::new();
+        let mut pending_swaps: Vec<PendingFddSwap> = Vec::new();
         let mut pending_wp: Vec<(usize, bool)> = Vec::new();
         for drive in 0..2 {
             let (prev_path, prev_wp) = &prev_fd[drive];
@@ -303,6 +310,10 @@ impl QuteBeeApp {
                 self.settings_ui.reset_transient_state();
                 self.settings_error = None;
                 self.settings_open = true;
+            }
+            MenuAction::OpenCreateDiskDialog => {
+                self.console.release_grab(ctx);
+                self.disk_creator.open_dialog();
             }
             MenuAction::SaveConfig => {
                 if let Err(err) = self.save_config_now() {
@@ -432,6 +443,55 @@ impl QuteBeeApp {
         }
     }
 
+    fn apply_created_disk(&mut self, outcome: CreatedDiskOutcome) {
+        log::info!(
+            "Applying newly created {} image ({}) with target {:?}",
+            outcome.kind.label(),
+            outcome.path.display(),
+            outcome.mount
+        );
+        let rel = ConfigStore::path_to_config_string(&self.config_path, &outcome.path);
+        match outcome.mount {
+            PostCreateMount::None => {}
+            PostCreateMount::Fdd(drive) => {
+                if self.mode == AppMode::Running {
+                    self.finish_open_floppy(drive, outcome.path.clone());
+                } else {
+                    if drive == 0 {
+                        self.current_config.machine.pc98.fd0 = Some(rel.clone());
+                        self.current_config.machine.pc98.fd0_write_protect = false;
+                    } else if drive == 1 {
+                        self.current_config.machine.pc98.fd1 = Some(rel.clone());
+                        self.current_config.machine.pc98.fd1_write_protect = false;
+                    }
+                }
+                if self.settings_open {
+                    if drive == 0 {
+                        self.settings_draft.machine.pc98.fd0 = Some(rel);
+                        self.settings_draft.machine.pc98.fd0_write_protect = false;
+                    } else if drive == 1 {
+                        self.settings_draft.machine.pc98.fd1 = Some(rel);
+                        self.settings_draft.machine.pc98.fd1_write_protect = false;
+                    }
+                }
+            }
+            PostCreateMount::Hdd(unit) => {
+                if unit == 0 {
+                    self.current_config.machine.pc98.hd0 = Some(rel.clone());
+                } else if unit == 1 {
+                    self.current_config.machine.pc98.hd1 = Some(rel.clone());
+                }
+                if self.settings_open {
+                    if unit == 0 {
+                        self.settings_draft.machine.pc98.hd0 = Some(rel);
+                    } else if unit == 1 {
+                        self.settings_draft.machine.pc98.hd1 = Some(rel);
+                    }
+                }
+            }
+        }
+    }
+
     fn draw_launcher_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let dirty = self.is_config_dirty();
@@ -492,6 +552,9 @@ impl QuteBeeApp {
             self.settings_ui
                 .show(ui, &self.config_path, &mut self.current_config, false);
         });
+        if self.settings_ui.take_create_disk_request() {
+            self.disk_creator.open_dialog();
+        }
     }
 
     fn draw_running_settings_window(&mut self, ctx: &egui::Context) {
@@ -539,6 +602,9 @@ impl QuteBeeApp {
                     }
                 });
             });
+        if self.settings_ui.take_create_disk_request() {
+            self.disk_creator.open_dialog();
+        }
 
         self.settings_open = open;
         if !self.settings_open {
@@ -664,7 +730,8 @@ impl eframe::App for QuteBeeApp {
 
                 let ui_modal_active = self.settings_open
                     || self.show_exit_confirm
-                    || self.pending_fdd_dialog.is_open();
+                    || self.pending_fdd_dialog.is_open()
+                    || self.disk_creator.is_open();
                 if ui_modal_active {
                     self.console.release_grab(&ctx);
                 }
@@ -687,7 +754,7 @@ impl eframe::App for QuteBeeApp {
                     }
                     if !ui_modal_active {
                         let mut events = self.console.collect_events(&ctx);
-                        events.extend(self.pending_soft_events.drain(..));
+                        events.append(&mut self.pending_soft_events);
                         runner.push_inputs(events, ticks_ms);
                     }
                     emu_quit = runner.quit_requested();
@@ -716,12 +783,20 @@ impl eframe::App for QuteBeeApp {
                 self.draw_running_settings_window(&ctx);
             }
         }
+        let default_disk_dir = ConfigStore::config_base_dir(&self.config_path);
+        if let Some(outcome) =
+            self.disk_creator
+                .show(&ctx, &default_disk_dir, self.mode == AppMode::Running)
+        {
+            self.apply_created_disk(outcome);
+        }
 
         self.draw_exit_confirm_modal(&ctx);
     }
 
     fn on_exit(&mut self) {
         self.pending_fdd_dialog.clear();
+        self.disk_creator.clear_pending();
         if let Some(mut runner) = self.runner.take() {
             runner.shutdown();
         }

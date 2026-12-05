@@ -51,14 +51,12 @@ impl Pc98SysPort8255 {
                 self.port_c = value;
             }
             // 0x37: Control Word
-            3 => {
-                if (value & 0x80) == 0 {
-                    let bit = 1u8 << ((value >> 1) & 0x07);
-                    if (value & 0x01) != 0 {
-                        self.port_c |= bit;
-                    } else {
-                        self.port_c &= !bit;
-                    }
+            3 if (value & 0x80) == 0 => {
+                let bit = 1u8 << ((value >> 1) & 0x07);
+                if (value & 0x01) != 0 {
+                    self.port_c |= bit;
+                } else {
+                    self.port_c &= !bit;
                 }
             }
             _ => {}
@@ -128,14 +126,12 @@ impl Pc98Printer8255 {
         match (portnum >> 1) & 3 {
             0 => self.data_latch = value,
             2 => self.port_c = value,
-            3 => {
-                if (value & 0x80) == 0 {
-                    let bit = 1u8 << ((value >> 1) & 0x07);
-                    if (value & 0x01) != 0 {
-                        self.port_c |= bit;
-                    } else {
-                        self.port_c &= !bit;
-                    }
+            3 if (value & 0x80) == 0 => {
+                let bit = 1u8 << ((value >> 1) & 0x07);
+                if (value & 0x01) != 0 {
+                    self.port_c |= bit;
+                } else {
+                    self.port_c &= !bit;
                 }
             }
             _ => {}

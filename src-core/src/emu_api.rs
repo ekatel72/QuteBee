@@ -1,4 +1,10 @@
+pub use crate::machine::modules::disk::creator::{
+    create_raw_disk_image, DiskImageKind, DiskInitFill,
+};
 pub use crate::machine::modules::disk::fdc::FddDriveStatus;
+pub use crate::machine::modules::disk::hdd::{
+    HddGeometry, HddImage, HddImageFormat, SasiDriveStatus, SASI_MAX_BYTES,
+};
 pub use crate::machine::{AudioVolumeConfig, ResetKind, PC98_DEFAULT_DIPSW, PC98_DEFAULT_MEMSW};
 use crate::machine::{Machine, MachineConfig};
 use crate::sync_state::{EmuInputEvent, FrameBuffer};
@@ -59,6 +65,10 @@ impl EmuCore {
 
     pub fn fdd_statuses(&self) -> [FddDriveStatus; 2] {
         self.inner.fdd_statuses()
+    }
+
+    pub fn hdd_statuses(&self) -> [SasiDriveStatus; 2] {
+        self.inner.hdd_statuses()
     }
 
     /// Insert a floppy disk image into the given drive number (0=A:, 1=B:).

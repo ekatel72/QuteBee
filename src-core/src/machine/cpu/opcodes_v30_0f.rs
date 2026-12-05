@@ -320,7 +320,7 @@ impl Cpu {
     fn v30_add4s(&mut self, databus: &mut DataBus) {
         // ES:[DI] = ES:[DI] + DS:[SI] (packed BCD, CL digits => (CL+1)/2 bytes)
         // Note: SI and DI registers are NOT modified by ADD4S.
-        let count = (self.reg8(REG_CL) as usize + 1) / 2;
+        let count = (self.reg8(REG_CL) as usize).div_ceil(2);
         let mut si = self.regs[REG_SI];
         let mut di = self.regs[REG_DI];
         self.zf = 1;
@@ -349,7 +349,7 @@ impl Cpu {
     fn v30_sub4s(&mut self, databus: &mut DataBus, write_back: bool) {
         // SUB4S (write_back=true) / CMP4S (write_back=false):
         // ES:[DI] - DS:[SI] (packed BCD, (CL+1)/2 bytes). SI/DI are NOT modified.
-        let count = (self.reg8(REG_CL) as usize + 1) / 2;
+        let count = (self.reg8(REG_CL) as usize).div_ceil(2);
         let mut si = self.regs[REG_SI];
         let mut di = self.regs[REG_DI];
         self.zf = 1;
