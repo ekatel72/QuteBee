@@ -1,16 +1,13 @@
 # QuteBee PC-9801VX configuration. Paths are relative to this config file.
 
 [machine]
-clock_mhz = 16.0
+clock_mhz = 10.0
 
 [machine.pc98]
 bios_rom = "./roms98/mixed/bios_ux.rom"
 itf_rom = "./roms98/mixed/itf_ux.rom"
 font_rom = "./roms98/mixed/font_ux.rom"
 sound_rom = "./roms98/mixed/sound_ux.rom"
-# fd0 = "./bin98/games/TETRIS.FDI"
-# fd0 = "./bin98/games/ぷよぷよ_A.FDI"
-# fd1 = "./bin98/games/ぷよぷよ_B.FDI"
 fd0_write_protect = false
 fd1_write_protect = false
 dipsw = [
@@ -33,6 +30,10 @@ sound86_irq = 12
 sound86_adpcm = false
 hd0 = "./bin98/games/test_40mb.img"
 cpu = "v30"
+ext_mem_kb = 0
+mem_hole_15m = false
+fd0 = "./bin98/games/【PC98】天下統一/天下統一A.FDI"
+fd1 = "./bin98/games/【PC98】天下統一/天下統一B.FDI"
 
 [machine.pc98.volume]
 master = 1.0

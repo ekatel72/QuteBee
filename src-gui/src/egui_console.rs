@@ -8,7 +8,7 @@ use eframe::egui::{
 };
 use qutebee_core::emu_api::{FddDriveStatus, SasiDriveStatus};
 use qutebee_core::sync_state::{EmuInputEvent, EmuInputKind, FrameBuffer};
-use qutebee_core::types::{PC98_CLOCK_MAX_MHZ, PC98_CLOCK_MIN_MHZ};
+use qutebee_core::types::{format_ext_mem_label, PC98_CLOCK_MAX_MHZ, PC98_CLOCK_MIN_MHZ};
 use std::time::Instant;
 
 const TOP_BAR_ID: &str = "top_bar";
@@ -181,10 +181,16 @@ impl EguiConsole {
                     });
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let mem_suffix = if status.ext_mem_kb > 0 {
+                            format!(", +{}", format_ext_mem_label(status.ext_mem_kb))
+                        } else {
+                            String::new()
+                        };
                         ui.label(format!(
-                            "{} ({:.1} MHz)",
+                            "{} ({:.1} MHz{})",
                             status.cpu.label(),
-                            status.clock_mhz
+                            status.clock_mhz,
+                            mem_suffix
                         ));
                     });
                 });

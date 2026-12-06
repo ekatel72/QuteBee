@@ -180,10 +180,24 @@ impl Pc98DipSw {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Pc98NecIoAction {
+    pub itf_bank: Option<bool>,
+    pub dma_1mb_boundary: Option<bool>,
+    pub mem_hole_15m: Option<bool>,
+    pub bank_80000: Option<u8>,
+    pub bank_a0000: Option<u8>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Pc98NecIo {
     pub port0439: u8,
+    pub port043b: u8,
     pub itf_bank: bool,
+    pub bank_80000: u8,
+    pub bank_a0000: u8,
+    pub port0467: u8,
+    initial_mem_hole_15m: bool,
 }
 
 impl Default for Pc98NecIo {
@@ -193,46 +207,94 @@ impl Default for Pc98NecIo {
 }
 
 impl Pc98NecIo {
-    pub const PC98_PORTS: &'static [u16] = &[0x0439, 0x043D];
+    pub const PC98_PORTS: &'static [u16] = &[0x0439, 0x043B, 0x043D, 0x0461, 0x0463, 0x0467];
 
     pub fn new() -> Self {
         Self {
             port0439: 0xFF,
+            port043b: 0x00,
             itf_bank: true,
+            bank_80000: 0x08,
+            bank_a0000: 0x0A,
+            port0467: 0x00,
+            initial_mem_hole_15m: false,
         }
+    }
+
+    pub fn set_initial_mem_hole_15m(&mut self, enabled: bool) {
+        self.initial_mem_hole_15m = enabled;
+        self.port043b = if enabled { 0x04 } else { 0x00 };
     }
 
     pub fn reset(&mut self) {
         self.port0439 = 0xFF;
+        self.port043b = if self.initial_mem_hole_15m {
+            0x04
+        } else {
+            0x00
+        };
         self.itf_bank = true;
+        self.bank_80000 = 0x08;
+        self.bank_a0000 = 0x0A;
+        self.port0467 = 0x00;
+    }
+
+    pub fn dma_1mb_boundary(&self) -> bool {
+        (self.port0439 & 0x04) != 0
+    }
+
+    #[cfg(test)]
+    pub fn mem_hole_15m(&self) -> bool {
+        (self.port043b & 0x04) != 0
     }
 
     pub fn read(&self, portnum: u16) -> u8 {
         match portnum {
             0x0439 => self.port0439,
+            0x043B => self.port043b,
+            0x0461 => self.bank_80000,
+            0x0463 => self.bank_a0000,
+            0x0467 => self.port0467,
             _ => 0xFF,
         }
     }
 
-    pub fn write(&mut self, portnum: u16, value: u8) -> Option<bool> {
+    pub fn write(&mut self, portnum: u16, value: u8) -> Pc98NecIoAction {
+        let mut action = Pc98NecIoAction::default();
         match portnum {
             0x0439 => {
                 self.port0439 = value;
-                None
+                action.dma_1mb_boundary = Some((value & 0x04) != 0);
+            }
+            0x043B => {
+                self.port043b = value;
+                action.mem_hole_15m = Some((value & 0x04) != 0);
             }
             0x043D => match value {
                 0x10 => {
                     self.itf_bank = true;
-                    Some(true)
+                    action.itf_bank = Some(true);
                 }
                 0x12 => {
                     self.itf_bank = false;
-                    Some(false)
+                    action.itf_bank = Some(false);
                 }
-                _ => None,
+                _ => {}
             },
-            _ => None,
+            0x0461 => {
+                self.bank_80000 = value & 0xFE;
+                action.bank_80000 = Some(self.bank_80000);
+            }
+            0x0463 => {
+                self.bank_a0000 = value & 0xFE;
+                action.bank_a0000 = Some(self.bank_a0000);
+            }
+            0x0467 => {
+                self.port0467 = value;
+            }
+            _ => {}
         }
+        action
     }
 }
 
@@ -356,10 +418,22 @@ mod tests {
     fn pc98_necio_bank_switch_and_cpu_ctrl() {
         let mut nec = Pc98NecIo::new();
         assert!(nec.itf_bank);
-        assert_eq!(nec.write(0x043D, 0x12), Some(false));
+        assert!(nec.dma_1mb_boundary());
+        assert!(!nec.mem_hole_15m());
+        assert_eq!(nec.write(0x043D, 0x12).itf_bank, Some(false));
         assert!(!nec.itf_bank);
-        assert_eq!(nec.write(0x043D, 0x10), Some(true));
+        assert_eq!(nec.write(0x043D, 0x10).itf_bank, Some(true));
         assert!(nec.itf_bank);
+
+        assert_eq!(nec.write(0x0439, 0xFB).dma_1mb_boundary, Some(false));
+        assert!(!nec.dma_1mb_boundary());
+        assert_eq!(nec.write(0x043B, 0x04).mem_hole_15m, Some(true));
+        assert!(nec.mem_hole_15m());
+        assert_eq!(nec.read(0x043B), 0x04);
+        assert_eq!(nec.write(0x0461, 0x13).bank_80000, Some(0x12));
+        assert_eq!(nec.read(0x0461), 0x12);
+        assert_eq!(nec.write(0x0463, 0x14).bank_a0000, Some(0x14));
+        assert_eq!(nec.read(0x0463), 0x14);
 
         let mut cpu = Pc98CpuCtrl::default();
         assert_eq!(cpu.read(0xF2, false), 0xFF);

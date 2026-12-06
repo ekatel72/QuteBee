@@ -119,6 +119,10 @@ impl EmuCore {
         self.inner.cpu_model()
     }
 
+    pub fn ext_mem_kb(&self) -> u32 {
+        self.inner.ext_mem_kb()
+    }
+
     pub fn set_clock_mhz(&mut self, clock_mhz: f64) -> f64 {
         self.inner.set_clock_mhz(clock_mhz)
     }

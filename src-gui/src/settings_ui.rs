@@ -7,7 +7,10 @@ use eframe::egui::{self, Color32};
 use qutebee_core::emu_api::{
     AudioVolumeConfig, CpuModel, HddGeometry, HddImage, PC98_DEFAULT_DIPSW, PC98_DEFAULT_MEMSW,
 };
-use qutebee_core::types::{PC98_CLOCK_MAX_MHZ, PC98_CLOCK_MIN_MHZ};
+use qutebee_core::types::{
+    format_ext_mem_label, normalize_ext_mem_kb, PC98_CLOCK_MAX_MHZ, PC98_CLOCK_MIN_MHZ,
+    PC98_EXT_MEM_14M_KB, PC98_EXT_MEM_MAX_KB, PC98_EXT_MEM_PRESETS_KB,
+};
 use std::path::{Path, PathBuf};
 
 /// PC-98 FDD image extensions.
@@ -273,6 +276,56 @@ impl SettingsUiState {
 
         ui.add_space(12.0);
         ui.separator();
+        ui.heading("Extended Memory (Protected RAM)");
+        let is_i286 = cfg.machine.pc98.cpu == CpuModel::I286;
+        if is_running {
+            ui.colored_label(
+                Color32::from_rgb(230, 185, 90),
+                "Changing extended memory requires restarting the emulator (use 'Apply & Restart').",
+            );
+        }
+        if !is_i286 {
+            ui.colored_label(
+                Color32::from_rgb(175, 175, 175),
+                "Extended memory (>1MB) is only active when Intel 80286 is selected.",
+            );
+        }
+        ui.add_space(4.0);
+
+        cfg.machine.pc98.ext_mem_kb = normalize_ext_mem_kb(cfg.machine.pc98.ext_mem_kb);
+        ui.add_enabled_ui(is_i286, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Capacity:");
+                for &preset_kb in PC98_EXT_MEM_PRESETS_KB {
+                    let selected = cfg.machine.pc98.ext_mem_kb == preset_kb;
+                    let btn = egui::Button::new(format_ext_mem_label(preset_kb)).selected(selected);
+                    if ui.add(btn).clicked() {
+                        cfg.machine.pc98.ext_mem_kb = preset_kb;
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            ui.checkbox(
+                &mut cfg.machine.pc98.mem_hole_15m,
+                "Enable 15MB–16MB memory hole (port 0x043B bit2=1; caps extended RAM at 14.0 MB)",
+            );
+        });
+        let effective_kb = if !is_i286 {
+            0
+        } else if cfg.machine.pc98.mem_hole_15m {
+            cfg.machine.pc98.ext_mem_kb.min(PC98_EXT_MEM_14M_KB)
+        } else {
+            cfg.machine.pc98.ext_mem_kb.min(PC98_EXT_MEM_MAX_KB)
+        };
+        ui.small(format!(
+            "Effective extended RAM: {} ({} KB, BIOS 0000:0401h = 0x{:02X} × 128KB).",
+            format_ext_mem_label(effective_kb),
+            effective_kb,
+            effective_kb / 128
+        ));
+
+        ui.add_space(12.0);
+        ui.separator();
         ui.heading("CPU Clock");
         if is_running {
             ui.small("Clock changes can be applied live (range: 5.0–100.0 MHz).");
@@ -331,8 +384,14 @@ impl SettingsUiState {
         ui.add_space(12.0);
         ui.separator();
         let cpu_desc = match cfg.machine.pc98.cpu {
-            CpuModel::V30 => "NEC V30 (uPD70116), 640KB conventional RAM",
-            CpuModel::I286 => "Intel 80286 (6-byte PIQ + Protected Mode), 640KB conventional RAM",
+            CpuModel::V30 => "NEC V30 (uPD70116), 640KB conventional RAM".to_string(),
+            CpuModel::I286 if effective_kb > 0 => format!(
+                "Intel 80286 (6-byte PIQ + Protected Mode), 640KB + {} extended RAM",
+                format_ext_mem_label(effective_kb)
+            ),
+            CpuModel::I286 => {
+                "Intel 80286 (6-byte PIQ + Protected Mode), 640KB conventional RAM".to_string()
+            }
         };
         ui.small(format!(
             "Machine architecture: NEC PC-9801VX21 ({cpu_desc})."

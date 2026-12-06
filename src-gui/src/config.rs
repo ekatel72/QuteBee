@@ -7,8 +7,8 @@ use qutebee_core::emu_api::HddImage;
 use qutebee_core::machine::modules::audio::pc98_opna::RhythmGen;
 use qutebee_core::machine::{AudioVolumeConfig, MachineConfig, Pc98FddImage};
 use qutebee_core::types::{
-    generate_temp_path_in, PC98_BIOS_ROM_SIZE, PC98_FONT_ROM_SIZE, PC98_ITF_ROM_SIZE,
-    PC98_SASI_ROM_SIZE, PC98_SOUND_ROM_SIZE,
+    generate_temp_path_in, normalize_ext_mem_kb, PC98_BIOS_ROM_SIZE, PC98_FONT_ROM_SIZE,
+    PC98_ITF_ROM_SIZE, PC98_SASI_ROM_SIZE, PC98_SOUND_ROM_SIZE,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -111,6 +111,7 @@ impl EditableConfig {
         );
 
         let p = &mut out.machine.pc98;
+        p.ext_mem_kb = normalize_ext_mem_kb(p.ext_mem_kb);
         p.bios_rom = normalize_opt_path(&p.bios_rom);
         p.itf_rom = normalize_opt_path(&p.itf_rom);
         p.font_rom = normalize_opt_path(&p.font_rom);
@@ -170,6 +171,11 @@ impl EditableConfig {
         let b = initial.normalized();
         let mut changed = Vec::new();
 
+        if a.machine.pc98.ext_mem_kb != b.machine.pc98.ext_mem_kb
+            || a.machine.pc98.mem_hole_15m != b.machine.pc98.mem_hole_15m
+        {
+            changed.push("Extended Memory (RAM)");
+        }
         if a.machine.pc98.cpu != b.machine.pc98.cpu {
             changed.push("CPU Model (V30 / 80286)");
         }
@@ -237,6 +243,8 @@ impl EditableConfig {
         let a = self.normalized();
         let b = running.normalized();
         a.machine.pc98.cpu != b.machine.pc98.cpu
+            || a.machine.pc98.ext_mem_kb != b.machine.pc98.ext_mem_kb
+            || a.machine.pc98.mem_hole_15m != b.machine.pc98.mem_hole_15m
             || a.machine.pc98.bios_rom != b.machine.pc98.bios_rom
             || a.machine.pc98.itf_rom != b.machine.pc98.itf_rom
             || a.machine.pc98.font_rom != b.machine.pc98.font_rom
@@ -776,6 +784,12 @@ fn apply_editable_to_doc(doc: &mut DocumentMut, cfg: &EditableConfig) {
     let pc98 = &cfg.machine.pc98;
     let pc98_tbl = ensure_subtable(machine_tbl, "pc98");
     set_value_preserving_decor(pc98_tbl, "cpu", Value::from(pc98.cpu.config_str()));
+    set_value_preserving_decor(
+        pc98_tbl,
+        "ext_mem_kb",
+        Value::from(i64::from(pc98.ext_mem_kb)),
+    );
+    set_value_preserving_decor(pc98_tbl, "mem_hole_15m", Value::from(pc98.mem_hole_15m));
     set_opt_string(pc98_tbl, "bios_rom", &pc98.bios_rom);
     set_opt_string(pc98_tbl, "itf_rom", &pc98.itf_rom);
     set_opt_string(pc98_tbl, "font_rom", &pc98.font_rom);
@@ -1080,5 +1094,27 @@ mouse_sensitivity = 0.75
         assert!(loaded
             .change_summary(&EditableConfig::default())
             .contains(&"CPU Model (V30 / 80286)"));
+    }
+
+    #[test]
+    fn ext_mem_config_normalizes_roundtrips_and_requires_restart() {
+        let tmp = generate_temp_path_in(&std::env::temp_dir(), "cfg_extmem");
+        let mut cfg = EditableConfig::default();
+        cfg.machine.pc98.cpu = qutebee_core::emu_api::CpuModel::I286;
+        cfg.machine.pc98.ext_mem_kb = 20_000; // exceeds 14.6MB -> clamped to 14_976
+        cfg.machine.pc98.mem_hole_15m = true;
+        ConfigStore::save_atomic(&tmp, &cfg).unwrap();
+        let loaded = ConfigStore::read_editable(&tmp).unwrap();
+        let _ = fs::remove_file(&tmp);
+
+        assert_eq!(
+            loaded.machine.pc98.ext_mem_kb,
+            qutebee_core::types::PC98_EXT_MEM_MAX_KB
+        );
+        assert!(loaded.machine.pc98.mem_hole_15m);
+        assert!(loaded.requires_restart_vs(&EditableConfig::default()));
+        assert!(loaded
+            .change_summary(&EditableConfig::default())
+            .contains(&"Extended Memory (RAM)"));
     }
 }

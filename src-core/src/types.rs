@@ -22,6 +22,12 @@ pub const SAMPLE_RATE: f64 = 48000.0;
 pub const FPS: u64 = 60;
 pub const AUDIO_FRAMES_PER_VIDEO_FRAME: usize = (SAMPLE_RATE / FPS as f64) as usize; // 800
 pub const AUDIO_SAMPLES_PER_VIDEO_FRAME: usize = AUDIO_FRAMES_PER_VIDEO_FRAME * 2; // 1600
+pub const PC98_EXT_MEM_BLOCK_KB: u32 = 128;
+pub const PC98_EXT_MEM_BLOCK_SIZE: usize = (PC98_EXT_MEM_BLOCK_KB as usize) * 1024; // 0x20000
+pub const PC98_EXT_MEM_14M_KB: u32 = 14_336; // 14.0MB (0x100000..=0xEFFFFF, 112 * 128KB)
+pub const PC98_EXT_MEM_MAX_KB: u32 = 14_976; // 14.6MB (0x100000..=0xF9FFFF, 117 * 128KB)
+pub const PC98_EXT_MEM_MAX_BYTES: usize = (PC98_EXT_MEM_MAX_KB as usize) * 1024; // 0xEA0000
+pub const PC98_EXT_MEM_PRESETS_KB: &[u32] = &[0, 1024, 2048, 4096, 8192, 14_336, 14_976];
 
 #[cfg(debug_assertions)]
 use std::sync::atomic::AtomicBool;
@@ -61,4 +67,26 @@ pub fn generate_temp_path_in(dir: &Path, prefix: &str) -> PathBuf {
     let seq = TEMP_PATH_SEQ.fetch_add(1, Ordering::Relaxed);
     let file_name = format!("{}_{}_{}_{}.tmp", prefix, std::process::id(), nanos, seq);
     dir.join(file_name)
+}
+
+/// Clamps extended memory size into `[0, 14_976]` KB and aligns down to 128KB units.
+#[inline]
+pub const fn normalize_ext_mem_kb(kb: u32) -> u32 {
+    let clamped = if kb > PC98_EXT_MEM_MAX_KB {
+        PC98_EXT_MEM_MAX_KB
+    } else {
+        kb
+    };
+    (clamped / PC98_EXT_MEM_BLOCK_KB) * PC98_EXT_MEM_BLOCK_KB
+}
+
+/// Formats an extended memory size in KB for UI labels (e.g. `0 MB`, `4 MB`, `14.6 MB`).
+pub fn format_ext_mem_label(kb: u32) -> String {
+    let kb = normalize_ext_mem_kb(kb);
+    match kb {
+        0 => "0 MB".to_string(),
+        PC98_EXT_MEM_MAX_KB => "14.6 MB".to_string(),
+        v if v.is_multiple_of(1024) => format!("{} MB", v / 1024),
+        v => format!("{:.1} MB ({v} KB)", f64::from(v) / 1024.0),
+    }
 }

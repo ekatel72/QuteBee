@@ -83,6 +83,12 @@ pub struct Pc98Config {
     pub hd0: Option<String>,
     pub hd1: Option<String>,
     pub cpu: CpuModel,
+    /// Extended (protected) memory above 1MB in KB (128KB units, 0..=14_976 = 14.6MB).
+    /// Active when `cpu == CpuModel::I286`.
+    pub ext_mem_kb: u32,
+    /// Initial 15MB–16MB memory hole state (`0x043B` bit2). When true, `0xF00000..=0xF9FFFF`
+    /// is disconnected (capping extended RAM at 14.0MB / `0xEFFFFF`).
+    pub mem_hole_15m: bool,
     pub dipsw: [u8; 3],
     /// Battery-backed Memory Switch (`0xA3FE2 + i * 4`, SW1..SW8).
     pub memsw: [u8; 8],
@@ -127,6 +133,8 @@ impl Default for Pc98Config {
             hd0: None,
             hd1: None,
             cpu: CpuModel::V30,
+            ext_mem_kb: 0,
+            mem_hole_15m: false,
             dipsw: PC98_DEFAULT_DIPSW,
             memsw: PC98_DEFAULT_MEMSW,
             enable_sound86: true,
@@ -204,5 +212,13 @@ impl Machine {
 
     pub fn cpu_model(&self) -> CpuModel {
         self.cpu.cpu_model()
+    }
+
+    pub fn ext_mem_kb(&self) -> u32 {
+        self.data_bus.ext_mem_kb()
+    }
+
+    pub fn effective_ext_mem_128k_blocks(&self) -> u8 {
+        self.data_bus.effective_ext_mem_128k_blocks()
     }
 }

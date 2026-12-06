@@ -2,21 +2,32 @@
 //
 // Ported to Rust and modified from XTulator (`XTulator/memory.c`).
 // Original work: Copyright (C) 2020 Mike Chambers (GPL-2.0-or-later).
+// Extended to 24-bit (16MB) PC-9801 address space with up to 14.6MB extended RAM,
+// 15MB memory hole (port 0x043B), and 128KB memory bank windows (ports 0x0461/0x0463).
 
 use crate::machine::modules::disk::sasi::DEFAULT_SASI_BIOS_ROM;
 use crate::types::{
-    PC98_BIOS_ROM_SIZE, PC98_ITF_ROM_SIZE, PC98_SASI_ROM_SIZE, PC98_SOUND_ROM_SIZE,
+    PC98_BIOS_ROM_SIZE, PC98_EXT_MEM_14M_KB, PC98_EXT_MEM_BLOCK_SIZE, PC98_EXT_MEM_MAX_BYTES,
+    PC98_ITF_ROM_SIZE, PC98_SASI_ROM_SIZE, PC98_SOUND_ROM_SIZE,
 };
 use std::cmp::min;
 
 pub const MEMORY_RANGE: usize = 0x100000;
 pub const MEMORY_MASK: u32 = 0x0FFFFF;
-pub const PC98_DEFAULT_MEMSW: [u8; 8] = [0x48, 0x05, 0x04, 0x00, 0x01, 0x00, 0x00, 0x6E];
 pub const MEMORY_MASK_24: u32 = 0xFF_FFFF;
-const PC98_EXT_RAM_START: u32 = 0x10_0000;
-const PC98_HIGH_BIOS_MIRROR_START: u32 = 0xFE_8000;
-const PC98_MAX_EXT_RAM_SIZE: usize = (PC98_HIGH_BIOS_MIRROR_START - PC98_EXT_RAM_START) as usize;
+pub const PC98_DEFAULT_MEMSW: [u8; 8] = [0x48, 0x05, 0x04, 0x00, 0x01, 0x00, 0x00, 0x6E];
 
+const PC98_EXT_RAM_START: u32 = 0x10_0000;
+const PC98_HOLE_15M_START: u32 = 0xF0_0000;
+const PC98_HIGH_RESERVE_START: u32 = 0xFA_0000; // 0xFA0000..=0xFFFFFF (384KB top hardware reserve / mirror)
+const PC98_HIGH_BIOS_MIRROR_START: u32 = 0xFE_8000; // 0xFE8000..=0xFFFFFF (96KB BIOS/ITF mirror)
+
+const PC98_BANK_80000_START: u32 = 0x08_0000;
+const PC98_BANK_80000_END: u32 = 0x0A_0000;
+const PC98_BANK_A0000_START: u32 = 0x0A_0000;
+const PC98_BANK_A0000_END: u32 = 0x0C_0000;
+
+const PC98_BIOS_EXT_MEM_COUNT_ADDR: usize = 0x00401;
 const PC98_TVRAM_START: usize = 0xA0000;
 const PC98_TVRAM_ATTR_START: usize = 0xA2000;
 const PC98_MSW_START: usize = 0xA3FE0;
@@ -56,6 +67,10 @@ pub struct MemoryMap {
     sasi_rom: Option<Vec<u8>>,
     a20_enabled: bool,
     ext_ram: Vec<u8>,
+    initial_mem_hole_15m: bool,
+    mem_hole_15m: bool,
+    bank_80000: u8,
+    bank_a0000: u8,
 }
 
 impl Default for MemoryMap {
@@ -88,6 +103,10 @@ impl MemoryMap {
             sasi_rom: None,
             a20_enabled: false,
             ext_ram: Vec::new(),
+            initial_mem_hole_15m: false,
+            mem_hole_15m: false,
+            bank_80000: 0x08,
+            bank_a0000: 0x0A,
         }
     }
 
@@ -123,9 +142,14 @@ impl MemoryMap {
         self.msw_accessable = false;
         self.sound_rom = None;
         self.sasi_rom = None;
+        self.a20_enabled = false;
+        self.ext_ram.clear();
+        self.mem_hole_15m = self.initial_mem_hole_15m;
+        self.bank_80000 = 0x08;
+        self.bank_a0000 = 0x0A;
     }
 
-    /// Reset RAM/TVRAM and bank flags while keeping loaded BIOS/ITF/Sound ROMs.
+    /// Reset RAM/TVRAM and bank flags while keeping loaded BIOS/ITF/Sound/SASI ROMs.
     /// - `hard == false` (Soft Reset): preserves battery-backed Memory Switch (`0xA3FE0..0xA4000`).
     /// - `hard == true` (Hard Reset): restores configured `initial_memsw`.
     pub fn reset(&mut self, hard: bool) {
@@ -134,9 +158,12 @@ impl MemoryMap {
         if hard {
             self.memory[PC98_MSW_START..PC98_TVRAM_END].fill(0);
             self.write_memsw(self.initial_memsw);
-            self.a20_enabled = false;
-            self.ext_ram.fill(0);
         }
+        self.a20_enabled = false;
+        self.ext_ram.fill(0);
+        self.mem_hole_15m = self.initial_mem_hole_15m;
+        self.bank_80000 = 0x08;
+        self.bank_a0000 = 0x0A;
         self.itf_bank = true;
         self.analog_16color = false;
         self.msw_accessable = false;
@@ -193,12 +220,53 @@ impl MemoryMap {
         self.a20_enabled
     }
 
-    /// Configures extended RAM above 1MB (`0x100000..`).
-    /// Used by P17 protected-mode / INT 15h tests and expanded with UI/config in P18.
+    pub fn set_initial_mem_hole_15m(&mut self, enabled: bool) {
+        self.initial_mem_hole_15m = enabled;
+        self.mem_hole_15m = enabled;
+    }
+
+    pub fn set_mem_hole_15m(&mut self, enabled: bool) {
+        self.mem_hole_15m = enabled;
+    }
+
+    pub fn set_bank_80000(&mut self, bank: u8) {
+        self.bank_80000 = bank & 0xFE;
+    }
+
+    pub fn set_bank_a0000(&mut self, bank: u8) {
+        self.bank_a0000 = bank & 0xFE;
+    }
+
+    /// Configures extended RAM above 1MB (`0x100000..=0xF9FFFF`, up to 14.6MB = `0xEA0000` bytes).
+    /// Non-128KB-aligned lengths are permitted for low-level tests and clamped to `PC98_EXT_MEM_MAX_BYTES`.
     pub fn set_ext_ram_size(&mut self, bytes: usize) {
-        let clamped = bytes.min(PC98_MAX_EXT_RAM_SIZE);
+        let clamped = bytes.min(PC98_EXT_MEM_MAX_BYTES);
         self.ext_ram.clear();
         self.ext_ram.resize(clamped, 0);
+    }
+
+    pub fn ext_ram_kb(&self) -> u32 {
+        (self.ext_ram.len() / 1024) as u32
+    }
+
+    /// Returns the number of accessible 128KB extended memory blocks (`0000:0401h` format),
+    /// respecting the 15MB memory hole (`0x043B` bit2).
+    pub fn effective_ext_mem_128k_blocks(&self) -> u8 {
+        let max_bytes = if self.mem_hole_15m {
+            (PC98_EXT_MEM_14M_KB as usize) * 1024
+        } else {
+            PC98_EXT_MEM_MAX_BYTES
+        };
+        let effective = self.ext_ram.len().min(max_bytes);
+        (effective / PC98_EXT_MEM_BLOCK_SIZE) as u8
+    }
+
+    /// Writes `effective_ext_mem_128k_blocks()` into BIOS work area `0000:0401h`.
+    /// Real PC-9801 ITF writes this byte itself after probing extended memory; this helper
+    /// is useful for synthetic BIOS / unit test environments.
+    #[allow(unused)]
+    pub fn write_bios_ext_mem_count(&mut self) {
+        self.memory[PC98_BIOS_EXT_MEM_COUNT_ADDR] = self.effective_ext_mem_128k_blocks();
     }
 
     #[inline]
@@ -211,9 +279,45 @@ impl MemoryMap {
     }
 
     #[inline]
+    fn read_ext_ram(&self, addr24: u32) -> Result<u8, MemoryError> {
+        if !(PC98_EXT_RAM_START..PC98_HIGH_RESERVE_START).contains(&addr24) {
+            return Err(MemoryError::InvalidAddress);
+        }
+        if self.mem_hole_15m && addr24 >= PC98_HOLE_15M_START {
+            return Err(MemoryError::InvalidAddress);
+        }
+        let ext_off = (addr24 - PC98_EXT_RAM_START) as usize;
+        self.ext_ram
+            .get(ext_off)
+            .copied()
+            .ok_or(MemoryError::InvalidAddress)
+    }
+
+    #[inline]
+    fn write_ext_ram(&mut self, addr24: u32, value: u8) -> Result<(), MemoryError> {
+        if !(PC98_EXT_RAM_START..PC98_HIGH_RESERVE_START).contains(&addr24) {
+            return Err(MemoryError::InvalidAddress);
+        }
+        if self.mem_hole_15m && addr24 >= PC98_HOLE_15M_START {
+            return Err(MemoryError::InvalidAddress);
+        }
+        let ext_off = (addr24 - PC98_EXT_RAM_START) as usize;
+        if let Some(slot) = self.ext_ram.get_mut(ext_off) {
+            *slot = value;
+            Ok(())
+        } else {
+            Err(MemoryError::InvalidAddress)
+        }
+    }
+
+    #[inline]
     pub fn is_gram_mapped(&self, addr32: u32) -> bool {
         let addr24 = self.resolve_addr24(addr32);
         if addr24 >= PC98_EXT_RAM_START {
+            return false;
+        }
+        if self.bank_a0000 >= 0x10 && (PC98_BANK_A0000_START..PC98_BANK_A0000_END).contains(&addr24)
+        {
             return false;
         }
         let addr = addr24 as usize;
@@ -224,17 +328,37 @@ impl MemoryMap {
 
     pub fn write(&mut self, addr32: u32, value: u8) -> Result<bool, MemoryError> {
         let addr24 = self.resolve_addr24(addr32);
+        self.write_addr24(addr24, value)
+    }
+
+    /// Physical 24-bit write bypassing CPU A20 masking (used by 16MB DMA transfers).
+    pub fn write_phys(&mut self, addr32: u32, value: u8) -> Result<bool, MemoryError> {
+        self.write_addr24(addr32 & MEMORY_MASK_24, value)
+    }
+
+    fn write_addr24(&mut self, addr24: u32, value: u8) -> Result<bool, MemoryError> {
         if addr24 >= PC98_EXT_RAM_START {
-            if addr24 >= PC98_HIGH_BIOS_MIRROR_START {
+            if addr24 >= PC98_HIGH_RESERVE_START {
                 return Err(MemoryError::InvalidAddress);
             }
-            let ext_off = (addr24 - PC98_EXT_RAM_START) as usize;
-            if let Some(slot) = self.ext_ram.get_mut(ext_off) {
-                *slot = value;
-                return Ok(false);
-            }
-            return Err(MemoryError::InvalidAddress);
+            self.write_ext_ram(addr24, value)?;
+            return Ok(false);
         }
+        // Port 0x0461: 0x080000..=0x09FFFF (128KB) extended bank window
+        if self.bank_80000 >= 0x10 && (PC98_BANK_80000_START..PC98_BANK_80000_END).contains(&addr24)
+        {
+            let mapped = ((self.bank_80000 as u32) << 16) + (addr24 - PC98_BANK_80000_START);
+            self.write_ext_ram(mapped, value)?;
+            return Ok(false);
+        }
+        // Port 0x0463: 0x0A0000..=0x0BFFFF (128KB) extended bank window
+        if self.bank_a0000 >= 0x10 && (PC98_BANK_A0000_START..PC98_BANK_A0000_END).contains(&addr24)
+        {
+            let mapped = ((self.bank_a0000 as u32) << 16) + (addr24 - PC98_BANK_A0000_START);
+            self.write_ext_ram(mapped, value)?;
+            return Ok(false);
+        }
+
         let addr = addr24 as usize;
         if addr >= PC98_BIOS_START {
             return Err(MemoryError::InvalidAddress);
@@ -275,18 +399,40 @@ impl MemoryMap {
 
     pub fn read(&self, addr32: u32) -> Result<(u8, bool), MemoryError> {
         let addr24 = self.resolve_addr24(addr32);
+        self.read_addr24(addr24)
+    }
+
+    /// Physical 24-bit read bypassing CPU A20 masking (used by 16MB DMA transfers).
+    pub fn read_phys(&self, addr32: u32) -> Result<(u8, bool), MemoryError> {
+        self.read_addr24(addr32 & MEMORY_MASK_24)
+    }
+
+    fn read_addr24(&self, addr24: u32) -> Result<(u8, bool), MemoryError> {
         let addr = if addr24 >= PC98_EXT_RAM_START {
             if addr24 >= PC98_HIGH_BIOS_MIRROR_START {
                 // Top-of-16MB BIOS / ITF mirror (0xFE8000..=0xFFFFFF)
                 (addr24 & MEMORY_MASK) as usize
+            } else if addr24 >= PC98_HIGH_RESERVE_START {
+                // 0xFA0000..0xFE8000 hardware reserve (open bus)
+                return Err(MemoryError::InvalidAddress);
             } else {
-                let ext_off = (addr24 - PC98_EXT_RAM_START) as usize;
-                return match self.ext_ram.get(ext_off) {
-                    Some(&b) => Ok((b, false)),
-                    None => Err(MemoryError::InvalidAddress),
-                };
+                return Ok((self.read_ext_ram(addr24)?, false));
             }
         } else {
+            // Port 0x0461: 0x080000..=0x09FFFF (128KB) extended bank window
+            if self.bank_80000 >= 0x10
+                && (PC98_BANK_80000_START..PC98_BANK_80000_END).contains(&addr24)
+            {
+                let mapped = ((self.bank_80000 as u32) << 16) + (addr24 - PC98_BANK_80000_START);
+                return Ok((self.read_ext_ram(mapped)?, false));
+            }
+            // Port 0x0463: 0x0A0000..=0x0BFFFF (128KB) extended bank window
+            if self.bank_a0000 >= 0x10
+                && (PC98_BANK_A0000_START..PC98_BANK_A0000_END).contains(&addr24)
+            {
+                let mapped = ((self.bank_a0000 as u32) << 16) + (addr24 - PC98_BANK_A0000_START);
+                return Ok((self.read_ext_ram(mapped)?, false));
+            }
             addr24 as usize
         };
 

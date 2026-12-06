@@ -40,7 +40,7 @@ use crate::{
         timing::Timing,
     },
     types::{
-        Timer, TimerCalleeId, PC98_FDC_INT_DELAY_CYCLES, PC98_KBD_XFER_HZ,
+        normalize_ext_mem_kb, Timer, TimerCalleeId, PC98_FDC_INT_DELAY_CYCLES, PC98_KBD_XFER_HZ,
         PC98_SASI_INT_DELAY_CYCLES, PC98_VSYNC_TICK_HZ, SAMPLE_RATE,
     },
 };
@@ -133,6 +133,14 @@ impl DataBus {
 
     pub fn set_ext_ram_size(&mut self, bytes: usize) {
         self.mem_map.set_ext_ram_size(bytes);
+    }
+
+    pub fn ext_mem_kb(&self) -> u32 {
+        self.mem_map.ext_ram_kb()
+    }
+
+    pub fn effective_ext_mem_128k_blocks(&self) -> u8 {
+        self.mem_map.effective_ext_mem_128k_blocks()
     }
 
     pub fn pc98_vsync_tick(&mut self) {
@@ -473,9 +481,22 @@ impl DataBus {
         self.upd4990.reset();
         self.pc98_sys.reset(config.pc98.dipsw);
         let is_i286 = config.pc98.cpu == CpuModel::I286;
+        let ext_kb = if is_i286 {
+            normalize_ext_mem_kb(config.pc98.ext_mem_kb)
+        } else {
+            0
+        };
         self.printer_pc98.set_v30(!is_i286);
         self.pc98_sys.cpu_ctrl.set_i286(is_i286);
+        self.pc98_sys
+            .necio
+            .set_initial_mem_hole_15m(config.pc98.mem_hole_15m);
+        self.mem_map
+            .set_initial_mem_hole_15m(config.pc98.mem_hole_15m);
+        self.mem_map.set_ext_ram_size((ext_kb as usize) * 1024);
         self.mem_map.set_a20_enabled(false);
+        self.i8237
+            .set_1mb_boundary(self.pc98_sys.necio.dma_1mb_boundary());
         self.pc98_kbd.reset();
         self.pc98_mouse.reset();
         self.reset_pcspeaker_state();
@@ -1030,8 +1051,21 @@ impl DataBus {
                         .set_volume(Self::pc98_beep_volume(self.pc98_sys.dipsw.beep_vol));
                 }
                 PortsCalleeId::Pc98NecIoWrite => {
-                    if let Some(itf_bank) = self.pc98_sys.necio.write(portnum, value) {
+                    let action = self.pc98_sys.necio.write(portnum, value);
+                    if let Some(itf_bank) = action.itf_bank {
                         self.mem_map.set_itf_bank(itf_bank);
+                    }
+                    if let Some(dma_1mb) = action.dma_1mb_boundary {
+                        self.i8237.set_1mb_boundary(dma_1mb);
+                    }
+                    if let Some(hole) = action.mem_hole_15m {
+                        self.mem_map.set_mem_hole_15m(hole);
+                    }
+                    if let Some(bank) = action.bank_80000 {
+                        self.mem_map.set_bank_80000(bank);
+                    }
+                    if let Some(bank) = action.bank_a0000 {
+                        self.mem_map.set_bank_a0000(bank);
                     }
                 }
                 PortsCalleeId::Pc98ArticWrite => {
@@ -1166,6 +1200,33 @@ impl DataBus {
     pub fn pc98_key_event(&mut self, scan_code: u8, pressed: bool) {
         let action = self.pc98_kbd.key_event(scan_code, pressed);
         self.apply_pc98_kbd_action(action);
+    }
+
+    fn read_dma_u8(&mut self, addr24: u32) -> u8 {
+        match self.mem_map.read_phys(addr24) {
+            Ok((value, is_vram)) => {
+                if is_vram {
+                    let addr = addr24 & 0x0F_FFFF;
+                    if (0xA4000..0xA5000).contains(&addr) {
+                        return self.pc98_video.read_cg_window(addr24);
+                    }
+                    return self.pc98_video.read_gram_u8(addr24);
+                }
+                value
+            }
+            Err(_) => 0xFF,
+        }
+    }
+
+    fn write_dma_u8(&mut self, addr24: u32, value: u8) {
+        if let Ok(true) = self.mem_map.write_phys(addr24, value) {
+            let addr = addr24 & 0x0F_FFFF;
+            if (0xA4000..0xA5000).contains(&addr) {
+                self.pc98_video.write_cg_window(addr24, value);
+            } else {
+                self.pc98_video.write_gram_u8(addr24, value);
+            }
+        }
     }
 
     fn reset_pcspeaker_state(&mut self) {
@@ -1322,11 +1383,11 @@ impl DataBus {
                 0x04 => {
                     // Write to memory (FDC -> RAM)
                     let byte = self.pc98_fdc.dma_read_byte();
-                    self.write8(addr, byte);
+                    self.write_dma_u8(addr, byte);
                 }
                 _ => {
                     // Read from memory (RAM -> FDC)
-                    let byte = self.read8(addr);
+                    let byte = self.read_dma_u8(addr);
                     self.pc98_fdc.dma_write_byte(byte);
                 }
             }
@@ -1362,11 +1423,11 @@ impl DataBus {
                 0x04 => {
                     // Write to memory (SASI -> RAM)
                     let byte = self.pc98_sasi.dma_read_byte();
-                    self.write8(addr, byte);
+                    self.write_dma_u8(addr, byte);
                 }
                 _ => {
                     // Read from memory (RAM -> SASI)
-                    let byte = self.read8(addr);
+                    let byte = self.read_dma_u8(addr);
                     self.pc98_sasi.dma_write_byte(byte);
                 }
             }

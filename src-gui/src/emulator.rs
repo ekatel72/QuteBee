@@ -68,6 +68,7 @@ pub struct EmuStatusSnapshot {
     pub memsw: [u8; 8],
     pub clock_mhz: f64,
     pub cpu: CpuModel,
+    pub ext_mem_kb: u32,
     pub last_error: Option<String>,
 }
 
@@ -80,6 +81,7 @@ impl Default for EmuStatusSnapshot {
             memsw: PC98_DEFAULT_MEMSW,
             clock_mhz: PC98_DEFAULT_SPEED,
             cpu: CpuModel::V30,
+            ext_mem_kb: 0,
             last_error: None,
         }
     }
@@ -116,6 +118,7 @@ impl EmulatorRunner {
             memsw: machine.memsw(),
             clock_mhz: machine.clock_mhz(),
             cpu: machine.cpu_model(),
+            ext_mem_kb: machine.ext_mem_kb(),
             last_error: None,
         };
 

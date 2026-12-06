@@ -32,6 +32,7 @@ pub struct I8237A {
     chan: [I8237Channel; 4usize],
     flipflop: u8,
     bound: [u8; 4],
+    dma_1mb_boundary: bool,
 }
 
 impl I8237A {
@@ -47,13 +48,24 @@ impl I8237A {
             chan: std::array::from_fn(|_| I8237Channel::new()),
             flipflop: 0,
             bound: [0; 4],
+            dma_1mb_boundary: true,
         }
     }
 
     pub fn init(&mut self) {
         self.chan = std::array::from_fn(|_| I8237Channel::new());
         self.bound = [0; 4];
+        self.dma_1mb_boundary = true;
         self.reset();
+    }
+
+    pub fn set_1mb_boundary(&mut self, enable_1mb: bool) {
+        self.dma_1mb_boundary = enable_1mb;
+    }
+
+    #[cfg(test)]
+    pub fn is_1mb_boundary(&self) -> bool {
+        self.dma_1mb_boundary
     }
 
     pub fn next_address(&mut self, ch: u8) -> (u32, bool) {
@@ -61,7 +73,12 @@ impl I8237A {
         if ch >= self.chan.len() {
             panic!("Illegal DMA channel: {ch}");
         }
-        let byte_addr = self.chan[ch].page | (self.chan[ch].addr & 0xFFFF);
+        let page_mask = if self.dma_1mb_boundary {
+            0x0F_0000
+        } else {
+            0xFF_0000
+        };
+        let byte_addr = (self.chan[ch].page & page_mask) | (self.chan[ch].addr & 0xFFFF);
         let inc = self.chan[ch].addrinc as i32;
         self.chan[ch].addr = ((self.chan[ch].addr as i32).wrapping_add(inc) & 0xFFFF) as u32;
         self.chan[ch].count = self.chan[ch].count.wrapping_sub(1);
@@ -132,7 +149,7 @@ impl I8237A {
             0x27 => 0,
             _ => return,
         };
-        self.chan[ch].page = ((value & 0x0F) as u32) << 16;
+        self.chan[ch].page = (value as u32) << 16;
     }
 
     pub fn write_bound(&mut self, value: u8) {
@@ -276,5 +293,27 @@ mod tests {
         let (addr1, last1) = dma.next_address(2);
         assert_eq!(addr1, 0x21235);
         assert!(last1);
+    }
+
+    #[test]
+    fn pc98_dmac_24bit_page_mode_controlled_by_port_0439() {
+        let mut dma = I8237A::new();
+        dma.init();
+        dma.write_page(0x27, 0x15); // ch0 page = 0x15 (0x150000)
+        dma.write_port(0x19, 0x00);
+        dma.write_port(0x01, 0x34);
+        dma.write_port(0x01, 0x12);
+        dma.write_port(0x03, 0x03);
+        dma.write_port(0x03, 0x00);
+
+        // Default: 1MB boundary mode (0x0439 bit2 = 1) masks page to 0x05
+        assert!(dma.is_1mb_boundary());
+        let (addr_1m, _) = dma.next_address(0);
+        assert_eq!(addr_1m, 0x05_1234);
+
+        // 16MB 24-bit mode (0x0439 bit2 = 0) exposes full 0x15 page
+        dma.set_1mb_boundary(false);
+        let (addr_24, _) = dma.next_address(0);
+        assert_eq!(addr_24, 0x15_1235);
     }
 }
