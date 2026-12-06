@@ -4,8 +4,8 @@ use crate::cpal_audio::{AudioRingBuffer, CpalAudio};
 use anyhow::{anyhow, Result};
 use eframe::egui;
 use qutebee_core::emu_api::{
-    AudioVolumeConfig, EmuCore, FddDriveStatus, ResetKind, SasiDriveStatus, PC98_DEFAULT_DIPSW,
-    PC98_DEFAULT_MEMSW,
+    AudioVolumeConfig, CpuModel, EmuCore, FddDriveStatus, ResetKind, SasiDriveStatus,
+    PC98_DEFAULT_DIPSW, PC98_DEFAULT_MEMSW,
 };
 use qutebee_core::input_adapter::InputProcessor;
 use qutebee_core::machine::MachineConfig;
@@ -67,6 +67,7 @@ pub struct EmuStatusSnapshot {
     pub dipsw: [u8; 3],
     pub memsw: [u8; 8],
     pub clock_mhz: f64,
+    pub cpu: CpuModel,
     pub last_error: Option<String>,
 }
 
@@ -78,6 +79,7 @@ impl Default for EmuStatusSnapshot {
             dipsw: PC98_DEFAULT_DIPSW,
             memsw: PC98_DEFAULT_MEMSW,
             clock_mhz: PC98_DEFAULT_SPEED,
+            cpu: CpuModel::V30,
             last_error: None,
         }
     }
@@ -113,6 +115,7 @@ impl EmulatorRunner {
             dipsw: machine.dipsw(),
             memsw: machine.memsw(),
             clock_mhz: machine.clock_mhz(),
+            cpu: machine.cpu_model(),
             last_error: None,
         };
 

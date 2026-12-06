@@ -4,7 +4,9 @@
 // Original work: Copyright (C) 2020 Mike Chambers (GPL-2.0-or-later).
 
 use super::{
-    chipset::pc98_sys::PC98_DEFAULT_DIPSW, cpu::Cpu, data_bus::DataBus,
+    chipset::pc98_sys::PC98_DEFAULT_DIPSW,
+    cpu::{Cpu, CpuModel},
+    data_bus::DataBus,
     memory_map::PC98_DEFAULT_MEMSW,
 };
 use crate::{
@@ -80,6 +82,7 @@ pub struct Pc98Config {
     pub fd1_write_protect: bool,
     pub hd0: Option<String>,
     pub hd1: Option<String>,
+    pub cpu: CpuModel,
     pub dipsw: [u8; 3],
     /// Battery-backed Memory Switch (`0xA3FE2 + i * 4`, SW1..SW8).
     pub memsw: [u8; 8],
@@ -123,6 +126,7 @@ impl Default for Pc98Config {
             fd1_write_protect: false,
             hd0: None,
             hd1: None,
+            cpu: CpuModel::V30,
             dipsw: PC98_DEFAULT_DIPSW,
             memsw: PC98_DEFAULT_MEMSW,
             enable_sound86: true,
@@ -193,7 +197,12 @@ impl Machine {
     pub fn init(&mut self, config: MachineConfig) {
         self.spd_ctrl
             .set_speed(config.clock_mhz, self.data_bus.timing_mut());
-        self.cpu.reset();
+        self.cpu.set_cpu_model(config.pc98.cpu);
+        self.cpu.hard_reset();
         self.data_bus.init(&config);
+    }
+
+    pub fn cpu_model(&self) -> CpuModel {
+        self.cpu.cpu_model()
     }
 }

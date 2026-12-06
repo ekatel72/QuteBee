@@ -32,6 +32,7 @@ enable_sound86 = true
 sound86_irq = 12
 sound86_adpcm = false
 hd0 = "./bin98/games/test_40mb.img"
+cpu = "v30"
 
 [machine.pc98.volume]
 master = 1.0

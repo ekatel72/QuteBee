@@ -95,6 +95,10 @@ impl Pc98Printer8255 {
         self.port_c = 0;
     }
 
+    pub fn set_v30(&mut self, is_v30: bool) {
+        self.is_v30 = is_v30;
+    }
+
     pub fn read_port(&self, portnum: u16, dipsw: &[u8; 3]) -> u8 {
         match (portnum >> 1) & 3 {
             // 0x40: Port A

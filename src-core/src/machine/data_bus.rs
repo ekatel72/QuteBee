@@ -16,6 +16,7 @@ use crate::{
             pit8253::{Pit8253, Pit8253Response},
             upd4990::Upd4990,
         },
+        cpu::CpuModel,
         machine_definition::{AudioVolumeConfig, MachineConfig},
         memory_map::MemoryMap,
         modules::{
@@ -119,6 +120,19 @@ impl DataBus {
 
     pub fn take_cpu_reset_request(&mut self) -> bool {
         self.pc98_sys.cpu_ctrl.take_reset_request()
+    }
+
+    pub fn trigger_cpu_shutdown_reset(&mut self) {
+        self.pc98_sys.cpu_ctrl.disable_a20();
+        self.mem_map.set_a20_enabled(false);
+    }
+
+    pub fn a20_enabled(&self) -> bool {
+        self.mem_map.a20_enabled()
+    }
+
+    pub fn set_ext_ram_size(&mut self, bytes: usize) {
+        self.mem_map.set_ext_ram_size(bytes);
     }
 
     pub fn pc98_vsync_tick(&mut self) {
@@ -458,6 +472,10 @@ impl DataBus {
         self.printer_pc98.reset();
         self.upd4990.reset();
         self.pc98_sys.reset(config.pc98.dipsw);
+        let is_i286 = config.pc98.cpu == CpuModel::I286;
+        self.printer_pc98.set_v30(!is_i286);
+        self.pc98_sys.cpu_ctrl.set_i286(is_i286);
+        self.mem_map.set_a20_enabled(false);
         self.pc98_kbd.reset();
         self.pc98_mouse.reset();
         self.reset_pcspeaker_state();
@@ -890,7 +908,12 @@ impl DataBus {
                         .printer_pc98
                         .read_port(portnum, &self.pc98_sys.dipsw.sw);
                 }
-                PortsCalleeId::Pc98CpuCtrlRead => return self.pc98_sys.cpu_ctrl.read(portnum),
+                PortsCalleeId::Pc98CpuCtrlRead => {
+                    return self
+                        .pc98_sys
+                        .cpu_ctrl
+                        .read(portnum, self.pc98_sys.nmi.enabled);
+                }
                 PortsCalleeId::Pc98DipSwRead => return self.pc98_sys.dipsw.read(portnum),
                 PortsCalleeId::Pc98NecIoRead => return self.pc98_sys.necio.read(portnum),
                 PortsCalleeId::Pc98ArticRead => {
@@ -998,6 +1021,8 @@ impl DataBus {
                 }
                 PortsCalleeId::Pc98CpuCtrlWrite => {
                     self.pc98_sys.cpu_ctrl.write(portnum, value);
+                    self.mem_map
+                        .set_a20_enabled(self.pc98_sys.cpu_ctrl.a20_enabled);
                 }
                 PortsCalleeId::Pc98DipSwWrite => {
                     self.pc98_sys.dipsw.write(portnum, value);

@@ -35,32 +35,53 @@ impl Pc98Nmi {
 pub struct Pc98CpuCtrl {
     pub a20_enabled: bool,
     reset_requested: bool,
+    is_i286: bool,
 }
 
 impl Pc98CpuCtrl {
-    pub const PC98_PORTS: &'static [u16] = &[0xF0, 0xF2];
+    pub const PC98_PORTS: &'static [u16] = &[0xF0, 0xF2, 0xF6];
+
+    pub fn set_i286(&mut self, is_i286: bool) {
+        self.is_i286 = is_i286;
+    }
 
     pub fn reset(&mut self) {
         self.a20_enabled = false;
         self.reset_requested = false;
     }
 
-    pub fn read(&self, portnum: u16) -> u8 {
-        match portnum & 0x02 {
-            0x00 => 0x00,                                         // 0xF0
-            _ => 0xFFu8.wrapping_sub(u8::from(self.a20_enabled)), // 0xF2: A20 OFF=0xFF, ON=0xFE
+    pub fn disable_a20(&mut self) {
+        self.a20_enabled = false;
+    }
+
+    pub fn read(&self, portnum: u16, nmi_enabled: bool) -> u8 {
+        match portnum {
+            0xF0 => 0x00,
+            // 0xF2: bit0=0 when A20 enabled (0xFE), bit0=1 when A20 masked (0xFF)
+            0xF2 => 0xFFu8.wrapping_sub(u8::from(self.a20_enabled)),
+            // 0xF6 (80286+): bit0=!a20_enabled, bit1=nmi_enabled (V30: unmapped 0xFF)
+            0xF6 if self.is_i286 => u8::from(!self.a20_enabled) | (u8::from(nmi_enabled) << 1),
+            _ => 0xFF,
         }
     }
 
-    pub fn write(&mut self, portnum: u16, _value: u8) {
-        match portnum & 0x02 {
-            0x00 => {
+    pub fn write(&mut self, portnum: u16, value: u8) {
+        match portnum {
+            0xF0 => {
+                // CPU-only reset + mask A20 (preserves RAM, itf_bank, and 0x35 SHUT0/SHUT1)
                 self.a20_enabled = false;
                 self.reset_requested = true;
             }
-            _ => {
+            0xF2 => {
+                // Unmask A20 line (enable 24-bit addressing)
                 self.a20_enabled = true;
             }
+            0xF6 if self.is_i286 => match value {
+                0x02 => self.a20_enabled = true,
+                0x03 => self.a20_enabled = false,
+                _ => {}
+            },
+            _ => {}
         }
     }
 
@@ -341,11 +362,20 @@ mod tests {
         assert!(nec.itf_bank);
 
         let mut cpu = Pc98CpuCtrl::default();
-        assert_eq!(cpu.read(0xF2), 0xFF);
+        assert_eq!(cpu.read(0xF2, false), 0xFF);
+        assert_eq!(cpu.read(0xF6, false), 0xFF); // V30 mode: 0xF6 unmapped
+        cpu.set_i286(true);
+        assert_eq!(cpu.read(0xF6, false), 0x01); // A20 OFF, NMI OFF
+        assert_eq!(cpu.read(0xF6, true), 0x03); // A20 OFF, NMI ON
+        cpu.write(0xF6, 0x02);
+        assert_eq!(cpu.read(0xF6, false), 0x00); // A20 ON
+        assert_eq!(cpu.read(0xF2, false), 0xFE);
+        cpu.write(0xF6, 0x03);
+        assert_eq!(cpu.read(0xF6, false), 0x01); // A20 OFF
         cpu.write(0xF2, 0x00);
-        assert_eq!(cpu.read(0xF2), 0xFE);
+        assert_eq!(cpu.read(0xF2, false), 0xFE);
         cpu.write(0xF0, 0x00);
-        assert_eq!(cpu.read(0xF2), 0xFF);
+        assert_eq!(cpu.read(0xF2, false), 0xFF);
         assert!(cpu.take_reset_request());
         assert!(!cpu.take_reset_request());
     }

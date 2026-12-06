@@ -1516,3 +1516,66 @@ fn pc98_real_fdd_boots_msdos33_with_blank_sasi_40mb_hdd() {
         read_pc98_tvram_ascii(&mut m),
     );
 }
+
+#[test]
+fn pc98_p17_i286_ports_and_real_itf_ux_boot() {
+    let config_smoke = MachineConfig {
+        clock_mhz: PC98_DEFAULT_SPEED,
+        pc98: Pc98Config {
+            cpu: super::CpuModel::I286,
+            bios_data: Some(vec![0x90; PC98_BIOS_ROM_SIZE]),
+            itf_data: Some(vec![0x90; PC98_ITF_ROM_SIZE]),
+            ..Pc98Config::default()
+        },
+    };
+    let mut m_smoke = Machine::new();
+    m_smoke.init(config_smoke);
+
+    // Port 0x42 bit1 == 0 (80286)
+    assert_eq!(m_smoke.data_bus.read_port_u8(0x42), 0x94);
+    // Port 0xF6 A20 control
+    assert_eq!(m_smoke.data_bus.read_port_u8(0xF6) & 0x01, 0x01); // A20 OFF
+    m_smoke.data_bus.write_port_u8(0xF6, 0x02);
+    assert_eq!(m_smoke.data_bus.read_port_u8(0xF6) & 0x01, 0x00); // A20 ON
+    assert_eq!(m_smoke.data_bus.read_port_u8(0xF2), 0xFE);
+    m_smoke.data_bus.write_port_u8(0xF6, 0x03);
+    assert_eq!(m_smoke.data_bus.read_port_u8(0xF6) & 0x01, 0x01); // A20 OFF
+
+    // Real PC-9801UX ROM boot test in 80286 mode (executes UX ITF protected-mode self-test!)
+    let bios_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../roms98/mixed/bios_ux.rom");
+    let itf_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../roms98/mixed/itf_ux.rom");
+    if !bios_path.exists() || !itf_path.exists() {
+        return;
+    }
+
+    let config = MachineConfig {
+        clock_mhz: PC98_DEFAULT_SPEED,
+        pc98: Pc98Config {
+            cpu: super::CpuModel::I286,
+            bios_data: Some(std::fs::read(&bios_path).expect("read bios_ux.rom")),
+            itf_data: Some(std::fs::read(&itf_path).expect("read itf_ux.rom")),
+            ..Pc98Config::default()
+        },
+    };
+    let mut m = Machine::new();
+    m.init(config);
+    assert_eq!(m.cpu.seg_regs(REG_CS), 0xF000);
+    assert_eq!(m.cpu.ip(), 0xFFF0);
+
+    let mut events = VecDeque::new();
+    let mut reached_bios = false;
+    for _frame in 0..240 {
+        m.execute_frame(&mut events);
+        if !m.data_bus.is_itf_bank() {
+            reached_bios = true;
+            break;
+        }
+    }
+    assert!(
+        reached_bios,
+        "PC-9801UX ITF did not finish 80286 POST and switch to BIOS bank (CS:IP={:04X}:{:04X}, PM={})",
+        m.cpu.seg_regs(REG_CS),
+        m.cpu.ip(),
+        m.cpu.is_protected_mode()
+    );
+}

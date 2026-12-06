@@ -4,6 +4,11 @@
 // Original work: Copyright (C) 2020 Mike Chambers (GPL-2.0-or-later).
 // NEC V30 (uPD70116) cycle timings referenced from MAME (`devices/cpu/nec/necinstr.hxx`).
 
+use super::i286_types::{
+    CpuModel, DescriptorTableReg, PrefetchQueue, RepResumeState, SegmentCache, CYCLES_286,
+    MSW_UPPER_ONES,
+};
+
 pub(super) const CYCLES_V30: [u64; 212] = [
     50, 39, /* exception, IRET */
     0, 0, 3, 2, /* INT3 (+50=50), INT imm (+50=50), INTO nt (3), INTO t (+50=52) */
@@ -323,6 +328,7 @@ pub(crate) const REG_BL: usize = 6;
 pub(crate) const REG_BH: usize = 7;
 
 pub struct Cpu {
+    pub(super) cpu_model: CpuModel,
     pub(super) regs: [u16; 8],
     pub(super) seg_override: bool,
     pub(super) rep_type: u8,
@@ -330,6 +336,7 @@ pub struct Cpu {
     pub(super) seg_regs: [u16; 4usize],
     pub(super) ip: u16,
     pub(super) use_seg: u16,
+    pub(super) use_seg_id: usize,
     pub(super) cf: u8,
     pub(super) pf: u8,
     pub(super) af: u8,
@@ -339,12 +346,29 @@ pub struct Cpu {
     pub(super) ifl: u8,
     pub(super) df: u8,
     pub(super) of: u8,
-    pub(super) md: u8, // NEC V30 Mode Flag (bit 15): 1 = Native V30 mode, 0 = 8080 emulation
+    pub(super) md: u8,   // NEC V30 Mode Flag (bit 15): 1 = Native V30 mode
+    pub(super) iopl: u8, // 80286 FLAGS bits 12..13 (Protected Mode only)
+    pub(super) nt: u8,   // 80286 FLAGS bit 14 Nested Task (Protected Mode only)
+    pub(super) cpl: u8,  // 80286 Current Privilege Level (0..=3)
+    pub(super) msw: u16, // 80286 Machine Status Word (0xFFF0 | PE/MP/EM/TS)
+    pub(super) seg_cache: [SegmentCache; 4],
+    pub(super) gdtr: DescriptorTableReg,
+    pub(super) idtr: DescriptorTableReg,
+    pub(super) ldtr: u16,
+    pub(super) ldtr_cache: SegmentCache,
+    pub(super) tr: u16,
+    pub(super) tr_cache: SegmentCache,
+    pub(super) prefetch: PrefetchQueue,
+    pub(super) rep_resume: Option<RepResumeState>,
+    pub(super) current_opcode: u8,
+    pub(super) faulted: bool,
+    pub(super) exc_depth: u8,
+    pub(super) fault_restore_sp: u16,
+    pub(super) inst_len: u8,
     pub(super) mode: u8,
     pub(super) reg: u8,
     pub(super) rm: u8,
     pub(super) disp_16: u16,
-    pub(super) ea: u32,
     pub(super) trap_toggle: bool,
     pub(super) first_ip: u16,
     pub(super) cycles: u64,
@@ -353,7 +377,8 @@ pub struct Cpu {
 
 impl Cpu {
     pub fn new() -> Cpu {
-        Cpu {
+        let mut cpu = Cpu {
+            cpu_model: CpuModel::V30,
             regs: [0; 8],
             seg_override: false,
             rep_type: REP_NONE,
@@ -361,6 +386,7 @@ impl Cpu {
             seg_regs: [0; 4usize],
             ip: 0,
             use_seg: 0,
+            use_seg_id: REG_DS,
             cf: 0,
             pf: 0,
             af: 0,
@@ -371,16 +397,67 @@ impl Cpu {
             df: 0,
             of: 0,
             md: 1,
+            iopl: 0,
+            nt: 0,
+            cpl: 0,
+            msw: MSW_UPPER_ONES,
+            seg_cache: [SegmentCache::default(); 4],
+            gdtr: DescriptorTableReg::default(),
+            idtr: DescriptorTableReg {
+                base: 0,
+                limit: 0x03FF,
+            },
+            ldtr: 0,
+            ldtr_cache: SegmentCache::invalid(),
+            tr: 0,
+            tr_cache: SegmentCache::invalid(),
+            prefetch: PrefetchQueue::new(),
+            rep_resume: None,
+            current_opcode: 0,
+            faulted: false,
+            exc_depth: 0,
+            fault_restore_sp: 0,
+            inst_len: 0,
             mode: 0,
             reg: 0,
             rm: 0,
             disp_16: 0,
-            ea: 0,
             trap_toggle: false,
             first_ip: 0,
             cycles: 0,
             skip_intr: false,
-        }
+        };
+        cpu.reset();
+        cpu
+    }
+
+    pub fn set_cpu_model(&mut self, model: CpuModel) {
+        self.cpu_model = model;
+    }
+
+    #[inline]
+    pub fn cpu_model(&self) -> CpuModel {
+        self.cpu_model
+    }
+
+    #[inline]
+    pub fn is_i286(&self) -> bool {
+        self.cpu_model == CpuModel::I286
+    }
+
+    #[inline]
+    pub fn msw(&self) -> u16 {
+        self.msw
+    }
+
+    #[inline]
+    pub fn cpl(&self) -> u8 {
+        self.cpl
+    }
+
+    #[inline]
+    pub fn prefetch_len(&self) -> usize {
+        self.prefetch.len()
     }
 
     #[inline]
@@ -401,10 +478,6 @@ impl Cpu {
         } else {
             *w = (*w & 0x00FF) | ((value as u16) << 8);
         }
-    }
-
-    pub(super) fn segbase(x: u16) -> u32 {
-        (x as u32) << 4
     }
 
     pub fn ip(&self) -> u16 {
@@ -437,6 +510,10 @@ impl Cpu {
 
     pub(crate) fn set_seg_regs(&mut self, reg: usize, value: u16) {
         self.seg_regs[reg] = value;
+        self.seg_cache[reg] = SegmentCache::real_mode(value);
+        if reg == REG_CS {
+            self.prefetch.flush();
+        }
     }
 
     pub fn set_hlt_state(&mut self, value: bool) {
@@ -445,6 +522,7 @@ impl Cpu {
 
     pub(crate) fn set_ip(&mut self, value: u16) {
         self.ip = value;
+        self.prefetch.flush();
     }
 
     pub(super) fn set_ifl(&mut self, value: u8) {
@@ -483,17 +561,59 @@ impl Cpu {
         self.use_seg = value;
     }
 
+    pub(crate) fn set_use_seg_id(&mut self, seg_id: usize) {
+        self.use_seg_id = seg_id;
+        self.use_seg = self.seg_regs[seg_id];
+    }
+
     pub fn set_first_ip(&mut self, value: u16) {
         self.first_ip = value;
     }
 
+    /// Initializes per-instruction transient state before prefix/opcode fetch.
+    #[inline]
+    pub(crate) fn begin_instruction(&mut self) {
+        self.faulted = false;
+        self.inst_len = 0;
+        self.fault_restore_sp = self.regs[REG_SP];
+        self.rep_type = REP_NONE;
+        self.seg_override = false;
+        self.use_seg_id = REG_DS;
+        self.use_seg = self.seg_regs[REG_DS];
+        self.first_ip = self.ip;
+    }
+
+    #[inline]
+    pub(crate) fn begin_rep_continuation(&mut self, resume: RepResumeState) {
+        self.faulted = false;
+        self.inst_len = 0;
+        self.fault_restore_sp = self.regs[REG_SP];
+        self.rep_type = resume.rep_type;
+        self.seg_override = resume.seg_override;
+        self.use_seg_id = resume.use_seg_id;
+        self.use_seg = self.seg_regs[resume.use_seg_id];
+        self.first_ip = resume.first_ip;
+        self.ip = resume.next_ip;
+        self.current_opcode = resume.opcode;
+    }
+
+    #[inline]
+    pub(crate) fn take_rep_resume(&mut self) -> Option<RepResumeState> {
+        self.rep_resume.take()
+    }
+
+    #[inline]
+    pub(crate) fn set_current_opcode(&mut self, opcode: u8) {
+        self.current_opcode = opcode;
+    }
+
+    #[inline]
+    pub(crate) fn is_faulted(&self) -> bool {
+        self.faulted
+    }
+
     pub fn reset(&mut self) {
         self.regs = [0; 8];
-        // V30 (uPD70116) reset state: PS(CS)=0xFFFF, PC(IP)=0x0000, DS0/DS1/SS=0x0000, MD=1
-        self.seg_regs = [0, 0xFFFF, 0, 0]; // [ES, CS, SS, DS]
-        self.ip = 0x0000;
-        self.first_ip = 0x0000;
-        self.use_seg = 0x0000;
         self.seg_override = false;
         self.rep_type = REP_NONE;
         self.cf = 0;
@@ -506,9 +626,60 @@ impl Cpu {
         self.df = 0;
         self.of = 0;
         self.md = 1;
+        self.iopl = 0;
+        self.nt = 0;
+        self.cpl = 0;
+        self.msw = MSW_UPPER_ONES;
+        self.gdtr = DescriptorTableReg {
+            base: 0,
+            limit: 0xFFFF,
+        };
+        self.idtr = DescriptorTableReg {
+            base: 0,
+            limit: 0x03FF,
+        };
+        self.ldtr = 0;
+        self.ldtr_cache = SegmentCache::invalid();
+        self.tr = 0;
+        self.tr_cache = SegmentCache::invalid();
+        self.prefetch.flush();
+        self.rep_resume = None;
+        self.current_opcode = 0;
+        self.faulted = false;
+        self.exc_depth = 0;
+        self.fault_restore_sp = 0;
+        self.inst_len = 0;
         self.hlt_state = false;
         self.trap_toggle = false;
         self.skip_intr = false;
+
+        match self.cpu_model {
+            CpuModel::V30 => {
+                // NEC V30 reset: CS=0xFFFF, IP=0x0000, DS/ES/SS=0x0000, MD=1
+                self.seg_regs = [0, 0xFFFF, 0, 0]; // [ES, CS, SS, DS]
+                self.seg_cache = [
+                    SegmentCache::real_mode(0),
+                    SegmentCache::real_mode(0xFFFF),
+                    SegmentCache::real_mode(0),
+                    SegmentCache::real_mode(0),
+                ];
+                self.ip = 0x0000;
+            }
+            CpuModel::I286 => {
+                // Intel 80286 reset: CS=0xF000 (hidden base 0xFF0000), IP=0xFFF0 -> phys 0xFFFFF0
+                self.seg_regs = [0, 0xF000, 0, 0]; // [ES, CS, SS, DS]
+                self.seg_cache = [
+                    SegmentCache::real_mode(0),
+                    SegmentCache::reset_cs_286(),
+                    SegmentCache::real_mode(0),
+                    SegmentCache::real_mode(0),
+                ];
+                self.ip = 0xFFF0;
+            }
+        }
+        self.first_ip = self.ip;
+        self.use_seg_id = REG_DS;
+        self.use_seg = 0x0000;
     }
 
     pub fn hard_reset(&mut self) {
@@ -521,22 +692,34 @@ impl Cpu {
     }
 
     pub(super) fn build_flags_word(&self) -> u16 {
-        // NEC V30 (uPD70116) PSW:
-        // - bit 1 is always 1; bits 3, 5 are always 0
-        // - bits 12..14 are always 1 (0x7000)
-        // - bit 15 is MD (Mode Flag: 1 = Native V30 mode, 0 = 8080 emulation mode)
-        // In Native mode, PUSHF/INT always yields 0xF002 | flags.
-        0x7002
-            | ((self.md as u16) << 15)
-            | self.cf as u16
-            | (self.pf as u16) << 2
-            | (self.af as u16) << 4
-            | (self.zf as u16) << 6
-            | (self.sf as u16) << 7
-            | (self.tf as u16) << 8
-            | (self.ifl as u16) << 9
-            | (self.df as u16) << 10
-            | (self.of as u16) << 11
+        let base_flags = 0x0002
+            | (self.cf as u16)
+            | ((self.pf as u16) << 2)
+            | ((self.af as u16) << 4)
+            | ((self.zf as u16) << 6)
+            | ((self.sf as u16) << 7)
+            | ((self.tf as u16) << 8)
+            | ((self.ifl as u16) << 9)
+            | ((self.df as u16) << 10)
+            | ((self.of as u16) << 11);
+
+        match self.cpu_model {
+            CpuModel::V30 => {
+                // NEC V30 PSW: bits 12..14 always 1 (0x7000), bit 15 = MD (1 in Native mode)
+                0x7000 | ((self.md as u16) << 15) | base_flags
+            }
+            CpuModel::I286 => {
+                if self.is_protected_mode() {
+                    // 80286 Protected Mode: bits 12..13 = IOPL, bit 14 = NT, bit 15 = 0
+                    base_flags
+                        | (((self.iopl & 0x03) as u16) << 12)
+                        | (((self.nt & 0x01) as u16) << 14)
+                } else {
+                    // 80286 Real Mode: bits 12..15 always pushed as 0 (0x0000)
+                    base_flags
+                }
+            }
+        }
     }
 
     pub fn cycles(&self) -> u64 {
@@ -545,6 +728,25 @@ impl Cpu {
 
     pub fn add_cycles(&mut self, cycles: u64) {
         self.cycles += cycles;
+    }
+
+    #[inline]
+    pub(super) fn cycle_cost(&self, t: TimingType) -> u64 {
+        match self.cpu_model {
+            CpuModel::V30 => CYCLES_V30[t as usize],
+            CpuModel::I286 => CYCLES_286[t as usize],
+        }
+    }
+
+    #[inline]
+    pub(super) fn add_cycles_type(&mut self, t: TimingType) {
+        self.cycles += self.cycle_cost(t);
+    }
+
+    #[inline]
+    pub(super) fn add_cycles_type_m(&mut self, reg_t: TimingType, mem_t: TimingType) {
+        let t = if self.mode == 0b11 { reg_t } else { mem_t };
+        self.cycles += self.cycle_cost(t);
     }
 
     pub(super) fn add_cycles_m(&mut self, reg_cyl: u64, mem_cyl: u64) {

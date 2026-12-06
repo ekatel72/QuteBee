@@ -5,7 +5,9 @@ pub use crate::machine::modules::disk::fdc::FddDriveStatus;
 pub use crate::machine::modules::disk::hdd::{
     HddGeometry, HddImage, HddImageFormat, SasiDriveStatus, SASI_MAX_BYTES,
 };
-pub use crate::machine::{AudioVolumeConfig, ResetKind, PC98_DEFAULT_DIPSW, PC98_DEFAULT_MEMSW};
+pub use crate::machine::{
+    AudioVolumeConfig, CpuModel, ResetKind, PC98_DEFAULT_DIPSW, PC98_DEFAULT_MEMSW,
+};
 use crate::machine::{Machine, MachineConfig};
 use crate::sync_state::{EmuInputEvent, FrameBuffer};
 use std::collections::VecDeque;
@@ -111,6 +113,10 @@ impl EmuCore {
 
     pub fn drain_audio_samples(&mut self) -> Vec<f32> {
         self.inner.drain_audio_samples()
+    }
+
+    pub fn cpu_model(&self) -> CpuModel {
+        self.inner.cpu_model()
     }
 
     pub fn set_clock_mhz(&mut self, clock_mhz: f64) -> f64 {

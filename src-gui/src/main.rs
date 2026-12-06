@@ -591,10 +591,20 @@ impl QuteBeeApp {
                 }
 
                 ui.horizontal(|ui| {
-                    if ui.button("Apply").clicked() {
+                    let apply_resp = ui
+                        .add_enabled(!needs_restart, egui::Button::new("Apply"))
+                        .on_disabled_hover_text(
+                            "Some modified settings require restarting the emulator. Use 'Apply & Restart'.",
+                        );
+                    if apply_resp.clicked() {
                         do_apply = true;
                     }
-                    if ui.button("Apply & Restart").clicked() {
+                    let restart_label = if needs_restart {
+                        egui::RichText::new("Apply & Restart").strong()
+                    } else {
+                        egui::RichText::new("Apply & Restart")
+                    };
+                    if ui.button(restart_label).clicked() {
                         do_apply_restart = true;
                     }
                     if ui.button("Cancel").clicked() {

@@ -5,7 +5,7 @@ use crate::config::{ConfigStore, EditableConfig};
 use crate::keymap::{KeyMapConfig, Pc98KeyCategory, PC98_KEY_CATALOG};
 use eframe::egui::{self, Color32};
 use qutebee_core::emu_api::{
-    AudioVolumeConfig, HddGeometry, HddImage, PC98_DEFAULT_DIPSW, PC98_DEFAULT_MEMSW,
+    AudioVolumeConfig, CpuModel, HddGeometry, HddImage, PC98_DEFAULT_DIPSW, PC98_DEFAULT_MEMSW,
 };
 use qutebee_core::types::{PC98_CLOCK_MAX_MHZ, PC98_CLOCK_MIN_MHZ};
 use std::path::{Path, PathBuf};
@@ -247,6 +247,32 @@ impl SettingsUiState {
     }
 
     fn draw_system_tab(ui: &mut egui::Ui, cfg: &mut EditableConfig, is_running: bool) {
+        ui.heading("CPU Model");
+        if is_running {
+            ui.colored_label(
+                Color32::from_rgb(230, 185, 90),
+                "Changing the CPU model requires restarting the emulator (use 'Apply & Restart').",
+            );
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.radio_value(
+                &mut cfg.machine.pc98.cpu,
+                CpuModel::V30,
+                "NEC V30 (uPD70116 — 16-bit Real Mode)",
+            );
+            ui.radio_value(
+                &mut cfg.machine.pc98.cpu,
+                CpuModel::I286,
+                "Intel 80286 (6-byte Prefetch Queue, Protected Mode)",
+            );
+        });
+        ui.small(
+            "Port 0x42 bit1 (V30=1 / 80286=0) and A20 control port 0xF6 follow this selection.",
+        );
+
+        ui.add_space(12.0);
+        ui.separator();
         ui.heading("CPU Clock");
         if is_running {
             ui.small("Clock changes can be applied live (range: 5.0–100.0 MHz).");
@@ -304,7 +330,13 @@ impl SettingsUiState {
 
         ui.add_space(12.0);
         ui.separator();
-        ui.small("Machine architecture: NEC PC-9801VX21 (NEC V30, 640KB conventional RAM).");
+        let cpu_desc = match cfg.machine.pc98.cpu {
+            CpuModel::V30 => "NEC V30 (uPD70116), 640KB conventional RAM",
+            CpuModel::I286 => "Intel 80286 (6-byte PIQ + Protected Mode), 640KB conventional RAM",
+        };
+        ui.small(format!(
+            "Machine architecture: NEC PC-9801VX21 ({cpu_desc})."
+        ));
     }
 
     fn draw_rom_disks_tab(

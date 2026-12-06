@@ -11,6 +11,7 @@ mod ports;
 mod timing;
 
 pub use chipset::pc98_sys::PC98_DEFAULT_DIPSW;
+pub use cpu::CpuModel;
 pub use machine_definition::{
     AudioVolumeConfig, Machine, MachineConfig, Pc98Config, Pc98FddImage, ResetKind,
 };

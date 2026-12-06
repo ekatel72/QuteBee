@@ -170,6 +170,9 @@ impl EditableConfig {
         let b = initial.normalized();
         let mut changed = Vec::new();
 
+        if a.machine.pc98.cpu != b.machine.pc98.cpu {
+            changed.push("CPU Model (V30 / 80286)");
+        }
         if !approx_eq_f64(a.machine.clock_mhz, b.machine.clock_mhz) {
             changed.push("CPU Clock");
         }
@@ -233,7 +236,8 @@ impl EditableConfig {
     pub fn requires_restart_vs(&self, running: &Self) -> bool {
         let a = self.normalized();
         let b = running.normalized();
-        a.machine.pc98.bios_rom != b.machine.pc98.bios_rom
+        a.machine.pc98.cpu != b.machine.pc98.cpu
+            || a.machine.pc98.bios_rom != b.machine.pc98.bios_rom
             || a.machine.pc98.itf_rom != b.machine.pc98.itf_rom
             || a.machine.pc98.font_rom != b.machine.pc98.font_rom
             || a.machine.pc98.sound_rom != b.machine.pc98.sound_rom
@@ -771,6 +775,7 @@ fn apply_editable_to_doc(doc: &mut DocumentMut, cfg: &EditableConfig) {
     // [machine.pc98]
     let pc98 = &cfg.machine.pc98;
     let pc98_tbl = ensure_subtable(machine_tbl, "pc98");
+    set_value_preserving_decor(pc98_tbl, "cpu", Value::from(pc98.cpu.config_str()));
     set_opt_string(pc98_tbl, "bios_rom", &pc98.bios_rom);
     set_opt_string(pc98_tbl, "itf_rom", &pc98.itf_rom);
     set_opt_string(pc98_tbl, "font_rom", &pc98.font_rom);
@@ -1056,5 +1061,24 @@ mouse_sensitivity = 0.75
             loaded.machine.pc98.hd1.as_deref(),
             Some("./bin98/sasi_20mb.img")
         );
+    }
+
+    #[test]
+    fn cpu_model_roundtrip_and_restart_detection() {
+        let tmp = generate_temp_path_in(&std::env::temp_dir(), "cfg_cpu");
+        let mut cfg = EditableConfig::default();
+        cfg.machine.pc98.cpu = qutebee_core::emu_api::CpuModel::I286;
+        ConfigStore::save_atomic(&tmp, &cfg).unwrap();
+        let loaded = ConfigStore::read_editable(&tmp).unwrap();
+        let _ = fs::remove_file(&tmp);
+
+        assert_eq!(
+            loaded.machine.pc98.cpu,
+            qutebee_core::emu_api::CpuModel::I286
+        );
+        assert!(loaded.requires_restart_vs(&EditableConfig::default()));
+        assert!(loaded
+            .change_summary(&EditableConfig::default())
+            .contains(&"CPU Model (V30 / 80286)"));
     }
 }

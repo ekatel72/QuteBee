@@ -12,6 +12,10 @@ use std::cmp::min;
 pub const MEMORY_RANGE: usize = 0x100000;
 pub const MEMORY_MASK: u32 = 0x0FFFFF;
 pub const PC98_DEFAULT_MEMSW: [u8; 8] = [0x48, 0x05, 0x04, 0x00, 0x01, 0x00, 0x00, 0x6E];
+pub const MEMORY_MASK_24: u32 = 0xFF_FFFF;
+const PC98_EXT_RAM_START: u32 = 0x10_0000;
+const PC98_HIGH_BIOS_MIRROR_START: u32 = 0xFE_8000;
+const PC98_MAX_EXT_RAM_SIZE: usize = (PC98_HIGH_BIOS_MIRROR_START - PC98_EXT_RAM_START) as usize;
 
 const PC98_TVRAM_START: usize = 0xA0000;
 const PC98_TVRAM_ATTR_START: usize = 0xA2000;
@@ -50,6 +54,8 @@ pub struct MemoryMap {
     itf_rom: Vec<u8>,
     sound_rom: Option<Vec<u8>>,
     sasi_rom: Option<Vec<u8>>,
+    a20_enabled: bool,
+    ext_ram: Vec<u8>,
 }
 
 impl Default for MemoryMap {
@@ -80,6 +86,8 @@ impl MemoryMap {
             itf_rom: Vec::new(),
             sound_rom: None,
             sasi_rom: None,
+            a20_enabled: false,
+            ext_ram: Vec::new(),
         }
     }
 
@@ -126,6 +134,8 @@ impl MemoryMap {
         if hard {
             self.memory[PC98_MSW_START..PC98_TVRAM_END].fill(0);
             self.write_memsw(self.initial_memsw);
+            self.a20_enabled = false;
+            self.ext_ram.fill(0);
         }
         self.itf_bank = true;
         self.analog_16color = false;
@@ -175,16 +185,57 @@ impl MemoryMap {
         &self.memory[PC98_TVRAM_START..PC98_TVRAM_END]
     }
 
+    pub fn set_a20_enabled(&mut self, enabled: bool) {
+        self.a20_enabled = enabled;
+    }
+
+    pub fn a20_enabled(&self) -> bool {
+        self.a20_enabled
+    }
+
+    /// Configures extended RAM above 1MB (`0x100000..`).
+    /// Used by P17 protected-mode / INT 15h tests and expanded with UI/config in P18.
+    pub fn set_ext_ram_size(&mut self, bytes: usize) {
+        let clamped = bytes.min(PC98_MAX_EXT_RAM_SIZE);
+        self.ext_ram.clear();
+        self.ext_ram.resize(clamped, 0);
+    }
+
+    #[inline]
+    fn resolve_addr24(&self, addr32: u32) -> u32 {
+        if self.a20_enabled {
+            addr32 & MEMORY_MASK_24
+        } else {
+            addr32 & MEMORY_MASK
+        }
+    }
+
     #[inline]
     pub fn is_gram_mapped(&self, addr32: u32) -> bool {
-        let addr = (addr32 & MEMORY_MASK) as usize;
+        let addr24 = self.resolve_addr24(addr32);
+        if addr24 >= PC98_EXT_RAM_START {
+            return false;
+        }
+        let addr = addr24 as usize;
         (0xA8000..0xC0000).contains(&addr)
             || (self.analog_16color
                 && (PC98_GRAM_E_START..PC98_GRAM_E_START + PC98_GRAM_E_SIZE).contains(&addr))
     }
 
     pub fn write(&mut self, addr32: u32, value: u8) -> Result<bool, MemoryError> {
-        let addr = (addr32 & MEMORY_MASK) as usize;
+        let addr24 = self.resolve_addr24(addr32);
+        if addr24 >= PC98_EXT_RAM_START {
+            if addr24 >= PC98_HIGH_BIOS_MIRROR_START {
+                return Err(MemoryError::InvalidAddress);
+            }
+            let ext_off = (addr24 - PC98_EXT_RAM_START) as usize;
+            if let Some(slot) = self.ext_ram.get_mut(ext_off) {
+                *slot = value;
+                return Ok(false);
+            }
+            return Err(MemoryError::InvalidAddress);
+        }
+        let addr = addr24 as usize;
         if addr >= PC98_BIOS_START {
             return Err(MemoryError::InvalidAddress);
         }
@@ -223,7 +274,22 @@ impl MemoryMap {
     }
 
     pub fn read(&self, addr32: u32) -> Result<(u8, bool), MemoryError> {
-        let addr = (addr32 & MEMORY_MASK) as usize;
+        let addr24 = self.resolve_addr24(addr32);
+        let addr = if addr24 >= PC98_EXT_RAM_START {
+            if addr24 >= PC98_HIGH_BIOS_MIRROR_START {
+                // Top-of-16MB BIOS / ITF mirror (0xFE8000..=0xFFFFFF)
+                (addr24 & MEMORY_MASK) as usize
+            } else {
+                let ext_off = (addr24 - PC98_EXT_RAM_START) as usize;
+                return match self.ext_ram.get(ext_off) {
+                    Some(&b) => Ok((b, false)),
+                    None => Err(MemoryError::InvalidAddress),
+                };
+            }
+        } else {
+            addr24 as usize
+        };
+
         if addr >= PC98_ITF_START {
             let val = if self.itf_bank {
                 self.itf_rom

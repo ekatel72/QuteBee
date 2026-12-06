@@ -181,7 +181,11 @@ impl EguiConsole {
                     });
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(self.status_text());
+                        ui.label(format!(
+                            "{} ({:.1} MHz)",
+                            status.cpu.label(),
+                            status.clock_mhz
+                        ));
                     });
                 });
             });
@@ -418,7 +422,7 @@ impl EguiConsole {
         self.fps.map(|fps| format!("{fps:.2} FPS"))
     }
 
-    /// Menu bar status text (mouse capture state only; FPS removed, size moved to window title bar).
+    /// Mouse capture status text shown in the window title bar.
     pub fn status_text(&self) -> &'static str {
         if self.grabbed {
             "mouse: captured (Ctrl+Alt / middle-click releases)"
@@ -447,9 +451,10 @@ impl EguiConsole {
             self.base_title.clone()
         };
         let size = self.size_text();
+        let mouse = self.status_text();
         let title = match self.fps_text() {
-            Some(fps_text) => format!("{prefix} - {size} - {fps_text}"),
-            None => format!("{prefix} - {size}"),
+            Some(fps_text) => format!("{prefix} - {size} - {mouse} - {fps_text}"),
+            None => format!("{prefix} - {size} - {mouse}"),
         };
         if title != self.last_title {
             self.last_title = title.clone();

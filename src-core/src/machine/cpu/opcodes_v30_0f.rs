@@ -14,6 +14,10 @@ use crate::machine::data_bus::DataBus;
 #[allow(non_snake_case)]
 impl Cpu {
     pub fn x0F(&mut self, databus: &mut DataBus) {
+        if self.is_i286() {
+            self.x0f_i286(databus);
+            return;
+        }
         let sub = databus.read_segment_u8(self.seg_regs[REG_CS], self.ip);
         self.step_ip(1);
 

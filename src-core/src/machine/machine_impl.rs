@@ -4,7 +4,7 @@
 // Original work: Copyright (C) 2020 Mike Chambers (GPL-2.0-or-later).
 
 use super::{
-    cpu::{REG_BP, REG_CS, REG_DS, REG_SS},
+    cpu::{CpuFault, REG_BP, REG_CS, REG_SS},
     modules::disk::{fdc::FddDriveStatus, hdd::SasiDriveStatus},
     AudioVolumeConfig, Machine, ResetKind,
 };
@@ -131,7 +131,7 @@ impl Machine {
                 self.cpu.reset();
             }
             if !self.cpu.hltstate() && self.cpu.trap_toggle() {
-                self.cpu.int_call(&mut self.data_bus, 1);
+                self.cpu.deliver_hardware_int(&mut self.data_bus, 1, false);
                 self.data_bus.update_timing(self.cpu.cycles());
             }
             if !self.cpu.skip_intr() && self.check_interruption() {
@@ -178,48 +178,59 @@ impl Machine {
                 loop_count += 1;
                 continue;
             }
-            self.cpu.set_rep_type(0);
-            self.cpu.set_seg_override(false);
-            self.cpu.set_use_seg(self.cpu.seg_regs(REG_DS));
-            self.cpu.set_first_ip(self.cpu.ip());
 
-            const MAX_PREFIXES: u8 = 16;
-            let mut opcode = 0;
-            let mut prefix_count: u8 = 0;
-            let mut do_continue = false;
-            while !do_continue {
-                opcode = self
-                    .data_bus
-                    .read_segment_u8(self.cpu.seg_regs(REG_CS), self.cpu.ip());
+            let opcode = if let Some(resume) = self.cpu.take_rep_resume() {
+                // 80286 REP continuation: execute next string iteration without
+                // re-fetching from or disturbing the 6-byte prefetch queue.
+                self.cpu.begin_rep_continuation(resume);
+                resume.opcode
+            } else {
+                self.cpu.begin_instruction();
+                self.cpu.refill_prefetch(&mut self.data_bus);
 
-                self.cpu.step_ip(1);
-
-                match opcode {
-                    /* segment prefix check */
-                    0x2E => self.cpu.x2E(),
-                    0x3E => self.cpu.x3E(),
-                    0x26 => self.cpu.x26(),
-                    0x36 => self.cpu.x36(),
-                    /* repetition prefix check */
-                    0xF3 => self.cpu.xF3(),
-                    0xF2 => self.cpu.xF2(),
-                    0x64 => self.cpu.x64(), // V30 REPNC
-                    0x65 => self.cpu.x65(), // V30 REPC
-                    /* bus lock prefix */
-                    0xF0 => self.cpu.xF0(),
-                    _ => {
-                        do_continue = true;
-                        continue;
+                const MAX_PREFIXES_V30: u8 = 16;
+                let mut fetched_op = 0u8;
+                let mut prefix_count: u8 = 0;
+                loop {
+                    let b = self.cpu.fetch_code_u8(&mut self.data_bus);
+                    if self.cpu.is_faulted() {
+                        break;
+                    }
+                    match b {
+                        /* segment prefix check */
+                        0x2E => self.cpu.x2E(),
+                        0x3E => self.cpu.x3E(),
+                        0x26 => self.cpu.x26(),
+                        0x36 => self.cpu.x36(),
+                        /* repetition prefix check */
+                        0xF3 => self.cpu.xF3(),
+                        0xF2 => self.cpu.xF2(),
+                        0x64 if !self.cpu.is_i286() => self.cpu.x64(), // V30 REPNC
+                        0x65 if !self.cpu.is_i286() => self.cpu.x65(), // V30 REPC
+                        /* bus lock prefix */
+                        0xF0 => {
+                            self.cpu.xF0(&mut self.data_bus);
+                            if self.cpu.is_faulted() {
+                                break;
+                            }
+                        }
+                        _ => {
+                            fetched_op = b;
+                            break;
+                        }
+                    }
+                    prefix_count += 1;
+                    if !self.cpu.is_i286() && prefix_count >= MAX_PREFIXES_V30 {
+                        // Guard against pathological all-prefix memory regions on V30
+                        fetched_op = 0x90;
+                        break;
                     }
                 }
-                prefix_count += 1;
-                if prefix_count >= MAX_PREFIXES {
-                    // Guard against pathological all-prefix memory regions without raising #UD
-                    opcode = 0x90;
-                    do_continue = true;
-                }
-            }
-            {
+                self.cpu.set_current_opcode(fetched_op);
+                fetched_op
+            };
+
+            if !self.cpu.is_faulted() {
                 match opcode {
                     0x0 => self.cpu.x00(&mut self.data_bus),
                     0x1 => self.cpu.x01(&mut self.data_bus),
@@ -301,18 +312,28 @@ impl Machine {
                     0x60 => self.cpu.x60(&mut self.data_bus),
                     0x61 => self.cpu.x61(&mut self.data_bus),
                     0x62 => self.cpu.x62(&mut self.data_bus),
-                    0x63 | 0x66 | 0x67 | 0xF1 => {
-                        // NEC V30: reserved / undefined opcodes act as NOP (no INT 6 / #UD)
-                        #[cfg(debug_assertions)]
-                        if LOGGING_ENABLED.load(Ordering::Relaxed) {
-                            log::warn!(
-                                "V30 undefined opcode {:02X}h at {:04X}:{:04X}",
-                                opcode,
-                                self.cpu.seg_regs(REG_CS),
-                                self.cpu.first_ip()
-                            );
+                    0x63 => {
+                        if self.cpu.is_i286() {
+                            self.cpu.x63_arpl(&mut self.data_bus);
+                        } else {
+                            self.cpu.add_cycles(2);
                         }
-                        self.cpu.add_cycles(2);
+                    }
+                    0x64 | 0x65 | 0x66 | 0x67 | 0xF1 => {
+                        if self.cpu.is_i286() {
+                            self.cpu.raise_fault(&mut self.data_bus, CpuFault::ud());
+                        } else {
+                            #[cfg(debug_assertions)]
+                            if LOGGING_ENABLED.load(Ordering::Relaxed) {
+                                log::warn!(
+                                    "V30 undefined opcode {:02X}h at {:04X}:{:04X}",
+                                    opcode,
+                                    self.cpu.seg_regs(REG_CS),
+                                    self.cpu.first_ip()
+                                );
+                            }
+                            self.cpu.add_cycles(2);
+                        }
                     }
                     0x68 => self.cpu.x68(&mut self.data_bus),
                     0x69 => self.cpu.x69(&mut self.data_bus),
@@ -357,7 +378,7 @@ impl Machine {
                     0x98 => self.cpu.x98(),
                     0x99 => self.cpu.x99(),
                     0x9A => self.cpu.x9A(&mut self.data_bus),
-                    0x9B => self.cpu.x9B(),
+                    0x9B => self.cpu.x9B(&mut self.data_bus),
                     0x9C => self.cpu.x9C(&mut self.data_bus),
                     0x9D => self.cpu.x9D(&mut self.data_bus),
                     0x9E => self.cpu.x9E(),
@@ -419,28 +440,32 @@ impl Machine {
                     0xED => self.cpu.xED(&mut self.data_bus),
                     0xEE => self.cpu.xEE(&mut self.data_bus),
                     0xEF => self.cpu.xEF(&mut self.data_bus),
-                    0xF4 => self.cpu.xF4(),
+                    0xF4 => self.cpu.xF4(&mut self.data_bus),
                     0xF5 => self.cpu.xF5(),
                     0xF6 => self.cpu.xF6(&mut self.data_bus),
                     0xF7 => self.cpu.xF7(&mut self.data_bus),
                     0xF8 => self.cpu.xF8(),
                     0xF9 => self.cpu.xF9(),
-                    0xFA => self.cpu.xFA(),
-                    0xFB => self.cpu.xFB(),
+                    0xFA => self.cpu.xFA(&mut self.data_bus),
+                    0xFB => self.cpu.xFB(&mut self.data_bus),
                     0xFC => self.cpu.xFC(),
                     0xFD => self.cpu.xFD(),
                     0xFE => self.cpu.xFE(&mut self.data_bus),
                     0xFF => self.cpu.xFF(&mut self.data_bus),
                     _ => {
-                        self.cpu.add_cycles(2);
-                        #[cfg(debug_assertions)]
-                        if LOGGING_ENABLED.load(Ordering::Relaxed) {
-                            log::warn!(
-                                "V30 unhandled opcode {:02X}h at {:04X}:{:04X}",
-                                opcode,
-                                self.cpu.seg_regs(REG_CS),
-                                self.cpu.first_ip()
-                            );
+                        if self.cpu.is_i286() {
+                            self.cpu.raise_fault(&mut self.data_bus, CpuFault::ud());
+                        } else {
+                            self.cpu.add_cycles(2);
+                            #[cfg(debug_assertions)]
+                            if LOGGING_ENABLED.load(Ordering::Relaxed) {
+                                log::warn!(
+                                    "V30 unhandled opcode {:02X}h at {:04X}:{:04X}",
+                                    opcode,
+                                    self.cpu.seg_regs(REG_CS),
+                                    self.cpu.first_ip()
+                                );
+                            }
                         }
                     }
                 }
@@ -499,8 +524,8 @@ impl Machine {
         /* get next interrupt from the i8259, if any */
         if !self.cpu.trap_toggle() && self.cpu.ifl() != 0 {
             if let Some(nextintr) = self.data_bus.pic8259_nextintr() {
-                self.cpu.set_hlt_state(false);
-                self.cpu.int_call(&mut self.data_bus, nextintr);
+                self.cpu
+                    .deliver_hardware_int(&mut self.data_bus, nextintr, true);
                 return true;
             }
         }
