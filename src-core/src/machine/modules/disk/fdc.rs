@@ -488,6 +488,36 @@ impl Pc98Fdc {
         self.lastdata
     }
 
+    #[cfg(debug_assertions)]
+    pub fn debug_summary(&self) -> String {
+        format!(
+            "event={:?} msr={:02X} cmd={:02X} us={} media={:?} CHRN=({:02X},{:02X},{:02X},{:02X}) \
+             intreq={} tc={} dma_ready={} irq_sched={:?} ctrl={:02X} chg={:02X} \
+             buf=({}/{}) stat0..1=[{:08X},{:08X}] treg0..1=[{:02X},{:02X}]",
+            self.event,
+            self.status,
+            self.cmd,
+            self.us,
+            self.ctrl_media,
+            self.c,
+            self.h,
+            self.r,
+            self.n,
+            self.intreq,
+            self.tc,
+            self.dma_ready,
+            self.irq_schedule_req,
+            self.ctrlreg,
+            self.chgreg,
+            self.bufp,
+            self.bufcnt,
+            self.stat[0],
+            self.stat[1],
+            self.treg[0],
+            self.treg[1],
+        )
+    }
+
     fn current_sector_id(&self) -> SectorId {
         SectorId {
             c: self.c,

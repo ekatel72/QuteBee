@@ -2115,6 +2115,14 @@ impl Pc98Opna {
             self.adpcm.mix_pcm(pcm, frames);
         }
     }
+
+    #[cfg(debug_assertions)]
+    pub fn debug_summary(&self) -> String {
+        format!(
+            "stat={:02X} reg27={:02X} tA={} tB={} intr_bits={:02X}",
+            self.status, self.reg[0x27], self.timer_a_running, self.timer_b_running, self.intr_bits,
+        )
+    }
 }
 
 #[cfg(test)]

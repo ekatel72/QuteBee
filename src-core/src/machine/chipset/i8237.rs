@@ -256,6 +256,18 @@ impl I8237A {
         }
         ret
     }
+
+    #[cfg(debug_assertions)]
+    pub fn debug_summary(&self) -> String {
+        let mut s = format!("1mb_bound={} ff={}", self.dma_1mb_boundary, self.flipflop);
+        for (i, ch) in self.chan.iter().enumerate() {
+            s.push_str(&format!(
+                " | ch{}(pg={:06X} addr={:04X} cnt={:04X} mode={:02X} mask={} dreq={} tc={})",
+                i, ch.page, ch.addr, ch.count, ch.mode, ch.masked, ch.dreq, ch.terminal
+            ));
+        }
+        s
+    }
 }
 
 #[cfg(test)]

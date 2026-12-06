@@ -3,6 +3,8 @@
 // Ported to Rust and modified from XTulator (`XTulator/machine.c`, `machine.h`).
 // Original work: Copyright (C) 2020 Mike Chambers (GPL-2.0-or-later).
 
+#[cfg(debug_assertions)]
+use super::debug_probe::DebugProbe;
 use super::{
     chipset::pc98_sys::PC98_DEFAULT_DIPSW,
     cpu::{Cpu, CpuModel},
@@ -185,6 +187,8 @@ pub struct Machine {
     pub data_bus: DataBus,
     pub spd_ctrl: SpeedControl,
     pub cpu: Cpu,
+    #[cfg(debug_assertions)]
+    pub(super) debug_probe: DebugProbe,
 }
 
 impl Default for Machine {
@@ -199,6 +203,8 @@ impl Machine {
             data_bus: DataBus::new(),
             spd_ctrl: SpeedControl::new(),
             cpu: Cpu::new(),
+            #[cfg(debug_assertions)]
+            debug_probe: DebugProbe::new(),
         }
     }
 

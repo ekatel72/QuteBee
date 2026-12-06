@@ -174,6 +174,25 @@ impl Pc98Mouse {
         action
     }
 
+    #[cfg(debug_assertions)]
+    pub fn debug_summary(&self) -> String {
+        format!(
+            "portA={:02X} portB={:02X} portC={:02X}(mask={}) mode={:02X} timing={} irq_armed={} btn={:02X} xy=({},{}) latch=({},{})",
+            self.porta,
+            self.portb,
+            self.portc,
+            (self.portc & 0x10) != 0,
+            self.mode,
+            self.timing,
+            self.irq_armed,
+            self.btn,
+            self.x,
+            self.y,
+            self.latch_x,
+            self.latch_y,
+        )
+    }
+
     // --- NP2 `setportc` ---
     fn set_port_c(&mut self, value: u8, cycles: u64, freq: u64) -> bool {
         let mut raise_irq = false;

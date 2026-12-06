@@ -18,7 +18,7 @@ use std::{collections::VecDeque, path::PathBuf};
 
 #[cfg(debug_assertions)]
 #[allow(unused)]
-use crate::types::LOGGING_ENABLED;
+use crate::types::{DEBUG2_FIRED, LOGGING_ENABLED};
 #[cfg(debug_assertions)]
 #[allow(unused)]
 use std::sync::atomic::Ordering;
@@ -72,11 +72,18 @@ impl Machine {
     }
 
     pub fn reset(&mut self, kind: ResetKind) -> Result<()> {
+        #[cfg(debug_assertions)]
+        self.debug_probe.cancel(&mut self.data_bus);
         self.cpu.hard_reset();
         self.data_bus.reset(kind == ResetKind::Hard)
     }
 
     pub fn execute_frame(&mut self, input_events: &mut VecDeque<EmuInputEvent>) {
+        #[cfg(debug_assertions)]
+        if DEBUG2_FIRED.swap(false, Ordering::Relaxed) {
+            self.debug_probe.start(&self.cpu, &mut self.data_bus);
+        }
+
         let cycles = self.cpu.cycles();
         self.data_bus.reset_cycles(cycles);
         while self.data_bus.remaining_cycles() > 0 {
@@ -85,6 +92,11 @@ impl Machine {
             self.tick_machine(callees);
         }
         self.data_bus.pcspeaker_tick();
+
+        #[cfg(debug_assertions)]
+        if self.debug_probe.is_active() {
+            self.debug_probe.on_frame_end(&self.cpu, &mut self.data_bus);
+        }
     }
 
     pub fn drain_audio_samples(&mut self) -> Vec<f32> {
@@ -174,6 +186,10 @@ impl Machine {
                     .saturating_sub(self.cpu.cycles());
                 let skip_cycles = remaining.min(next_fire_diff).max(1);
                 self.cpu.add_cycles(skip_cycles);
+                #[cfg(debug_assertions)]
+                if self.debug_probe.is_active() {
+                    self.debug_probe.record_hlt(skip_cycles);
+                }
                 self.data_bus.update_timing(self.cpu.cycles());
                 loop_count += 1;
                 continue;
@@ -231,6 +247,11 @@ impl Machine {
             };
 
             if !self.cpu.is_faulted() {
+                #[cfg(debug_assertions)]
+                if self.debug_probe.is_active() {
+                    self.debug_probe
+                        .record_instruction(&self.cpu, &self.data_bus, opcode);
+                }
                 match opcode {
                     0x0 => self.cpu.x00(&mut self.data_bus),
                     0x1 => self.cpu.x01(&mut self.data_bus),

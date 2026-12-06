@@ -197,6 +197,10 @@ impl Pic8259A {
 pub struct DualPic8259 {
     master: Pic8259A,
     slave: Pic8259A,
+    #[cfg(debug_assertions)]
+    irq_raised: [u64; 16],
+    #[cfg(debug_assertions)]
+    irq_delivered: [u64; 16],
 }
 
 impl DualPic8259 {
@@ -211,9 +215,18 @@ impl DualPic8259 {
     pub fn init(&mut self) {
         self.master.init_pc98_master();
         self.slave.init_pc98_slave();
+        #[cfg(debug_assertions)]
+        {
+            self.irq_raised = [0; 16];
+            self.irq_delivered = [0; 16];
+        }
     }
 
     pub fn doirq(&mut self, irqnum: u8) {
+        #[cfg(debug_assertions)]
+        if (irqnum as usize) < 16 {
+            self.irq_raised[irqnum as usize] += 1;
+        }
         if irqnum < 8 {
             self.master.irr |= 1u8 << irqnum;
         } else if irqnum < 16 {
@@ -308,6 +321,10 @@ impl DualPic8259 {
                                 self.slave.isr |= s_bit;
                             }
                             self.slave.irr &= !s_bit;
+                            #[cfg(debug_assertions)]
+                            {
+                                self.irq_delivered[(8 + s_num) as usize] += 1;
+                            }
                             return Some(self.slave.int_offset.wrapping_add(s_num));
                         }
                         s_num = (s_num + 1) & 7;
@@ -321,11 +338,40 @@ impl DualPic8259 {
                     self.master.isr |= bit;
                 }
                 self.master.irr &= !bit;
+                #[cfg(debug_assertions)]
+                {
+                    self.irq_delivered[m_num as usize] += 1;
+                }
                 return Some(self.master.int_offset.wrapping_add(m_num));
             }
             m_num = (m_num + 1) & 7;
         }
         None
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn debug_irq_counts(&self) -> ([u64; 16], [u64; 16]) {
+        (self.irq_raised, self.irq_delivered)
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn debug_summary(&self) -> String {
+        format!(
+            "Master(IMR={:02X} IRR={:02X} ISR={:02X} prio={} smm={} vec={:02X}) \
+             Slave(IMR={:02X} IRR={:02X} ISR={:02X} prio={} smm={} vec={:02X})",
+            self.master.imr,
+            self.master.irr,
+            self.master.isr,
+            self.master.priority_base,
+            self.master.special_mask_mode,
+            self.master.int_offset,
+            self.slave.imr,
+            self.slave.irr,
+            self.slave.isr,
+            self.slave.priority_base,
+            self.slave.special_mask_mode,
+            self.slave.int_offset,
+        )
     }
 }
 

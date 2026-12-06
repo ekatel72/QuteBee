@@ -5,6 +5,9 @@ mod machine_definition;
 mod machine_impl;
 mod memory_map;
 pub mod modules;
+
+#[cfg(debug_assertions)]
+mod debug_probe;
 #[cfg(test)]
 mod pc98_tests;
 mod ports;

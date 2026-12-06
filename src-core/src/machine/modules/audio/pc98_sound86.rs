@@ -332,6 +332,11 @@ impl Pc98Sound86 {
         }
         out
     }
+
+    #[cfg(debug_assertions)]
+    pub fn debug_summary(&self) -> String {
+        format!("irq={} opna({})", self.irq, self.opna.debug_summary())
+    }
 }
 
 #[cfg(test)]

@@ -190,6 +190,22 @@ impl Pc98Keyboard {
         }
     }
 
+    #[cfg(debug_assertions)]
+    pub fn debug_summary(&self) -> String {
+        format!(
+            "stat={:02X} cmd={:02X} mode={:02X} data={:02X} buf={} ctr={} timer={} ctrl_mode={:02X} req_param={}",
+            self.status,
+            self.cmd,
+            self.mode,
+            self.data,
+            self.buf.len(),
+            self.ctr.len(),
+            self.timer_active,
+            self.ctrl_mode,
+            self.req_param,
+        )
+    }
+
     fn led_stat(&self) -> u8 {
         let mut ret = 0u8;
         if self.kana_lock {

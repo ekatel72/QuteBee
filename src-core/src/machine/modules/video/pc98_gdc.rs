@@ -394,6 +394,21 @@ impl GdcUnit {
         let im_bit = (len_word & 0x4000) != 0;
         (start_byte, lines, im_bit)
     }
+
+    #[cfg(debug_assertions)]
+    pub fn debug_summary(&self) -> String {
+        format!(
+            "disp={} fifo={} cmd={:02X} rcv={} snd={} paracb={} pitch={} csrw={:06X}",
+            self.display_enabled,
+            self.fifo.len(),
+            self.cmd,
+            self.rcv,
+            self.snd,
+            self.paracb,
+            self.pitch(),
+            self.csrw_u32(),
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -749,6 +764,32 @@ impl Pc98Gdc {
             _ => {}
         }
         eff
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn debug_summary(&self) -> String {
+        let pal_nonzero = self
+            .palette
+            .anapal_grb
+            .iter()
+            .filter(|c| c[0] != 0 || c[1] != 0 || c[2] != 0)
+            .count();
+        format!(
+            "Master({}) | Slave({}) | ff1={:02X} ff2={:02X} egc={} disp_bank={} acc_bank={} \
+             vsync_phase={} vsync_irq_armed={} vsync_cnt={} anapal_nonzero={}/16 degpal={:02X?}",
+            self.master.debug_summary(),
+            self.slave.debug_summary(),
+            self.mode_ff1,
+            self.mode_ff2,
+            self.egc_enabled,
+            self.disp_bank,
+            self.access_bank,
+            self.vsync_phase,
+            self.vsync_irq_armed,
+            self.vsync_count,
+            pal_nonzero,
+            self.palette.degpal,
+        )
     }
 }
 

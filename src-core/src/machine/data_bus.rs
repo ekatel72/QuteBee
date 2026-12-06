@@ -47,6 +47,11 @@ use crate::{
 use anyhow::Result;
 use std::path::PathBuf;
 
+#[cfg(debug_assertions)]
+use crate::machine::debug_probe::DebugIoStat;
+#[cfg(debug_assertions)]
+use std::collections::HashMap;
+
 pub struct DataBus {
     mem_map: MemoryMap,
     ports: Ports,
@@ -77,6 +82,10 @@ pub struct DataBus {
     pc98_pcm86_timer_id: Option<u32>,
     audio_volumes: AudioVolumeConfig,
     last_pit_cpu_cycles: u64,
+    #[cfg(debug_assertions)]
+    debug_io_profiling: bool,
+    #[cfg(debug_assertions)]
+    debug_io_stats: HashMap<(u16, bool), DebugIoStat>,
 }
 
 impl DataBus {
@@ -111,6 +120,10 @@ impl DataBus {
             pc98_pcm86_timer_id: None,
             audio_volumes: AudioVolumeConfig::default(),
             last_pit_cpu_cycles: 0,
+            #[cfg(debug_assertions)]
+            debug_io_profiling: false,
+            #[cfg(debug_assertions)]
+            debug_io_stats: HashMap::new(),
         }
     }
 
@@ -908,6 +921,21 @@ impl DataBus {
     }
 
     pub fn read_port_u8(&mut self, portnum: u16) -> u8 {
+        #[cfg(debug_assertions)]
+        let mapped = if self.debug_io_profiling {
+            self.ports.callee_id_r8(portnum).is_some()
+        } else {
+            true
+        };
+        let val = self.read_port_u8_inner(portnum);
+        #[cfg(debug_assertions)]
+        if self.debug_io_profiling {
+            self.record_debug_io(portnum, false, val, mapped);
+        }
+        val
+    }
+
+    fn read_port_u8_inner(&mut self, portnum: u16) -> u8 {
         if let Some(id) = self.ports.callee_id_r8(portnum) {
             match id {
                 PortsCalleeId::Pc98PicRead => return self.pic_pc98.read(portnum),
@@ -999,6 +1027,10 @@ impl DataBus {
 
     pub fn write_port_u8(&mut self, portnum: u16, value: u8) {
         if let Some(id) = self.ports.callee_id_w8(portnum) {
+            #[cfg(debug_assertions)]
+            if self.debug_io_profiling {
+                self.record_debug_io(portnum, true, value, true);
+            }
             match id {
                 PortsCalleeId::Pc98PicWrite => {
                     self.pic_pc98.write(portnum, value);
@@ -1137,11 +1169,20 @@ impl DataBus {
                 }
                 _ => {}
             }
+        } else {
+            #[cfg(debug_assertions)]
+            if self.debug_io_profiling {
+                self.record_debug_io(portnum, true, value, false);
+            }
         }
     }
 
     pub fn write_port_u16(&mut self, portnum: u16, value: u16) {
         if (portnum & 0xFFF1) == 0x04A0 {
+            #[cfg(debug_assertions)]
+            if self.debug_io_profiling {
+                self.record_debug_io(portnum, true, value as u8, true);
+            }
             self.pc98_video.write_egc_port_u16(portnum, value);
             return;
         }
@@ -1484,6 +1525,78 @@ impl DataBus {
         let gate_val = if enabled { 1 } else { 0 };
         self.pcspeaker
             .record_direct_event(cycles, gate_val, enabled);
+    }
+
+    #[cfg(debug_assertions)]
+    #[inline]
+    fn record_debug_io(&mut self, portnum: u16, is_write: bool, val: u8, mapped: bool) {
+        self.debug_io_stats
+            .entry((portnum, is_write))
+            .and_modify(|st| {
+                st.count += 1;
+                st.last_val = val;
+            })
+            .or_insert(DebugIoStat {
+                count: 1,
+                first_val: val,
+                last_val: val,
+                mapped,
+            });
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn start_debug_io_profiling(&mut self) {
+        self.debug_io_stats.clear();
+        self.debug_io_profiling = true;
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn stop_debug_io_profiling(&mut self) -> HashMap<(u16, bool), DebugIoStat> {
+        self.debug_io_profiling = false;
+        std::mem::take(&mut self.debug_io_stats)
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn debug_pic_irq_counts(&self) -> ([u64; 16], [u64; 16]) {
+        self.pic_pc98.debug_irq_counts()
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn peek_u8(&self, addr32: u32) -> u8 {
+        match self.mem_map.read(addr32) {
+            Ok((value, false)) => value,
+            Ok((_, true)) | Err(_) => 0xFF,
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn peek_segment_u8(&self, seg: u16, off: u16) -> u8 {
+        self.peek_u8(Self::segment_base(seg) + off as u32)
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn peek_segment_u16(&self, seg: u16, off: u16) -> u16 {
+        let lo = self.peek_segment_u8(seg, off) as u16;
+        let hi = self.peek_segment_u8(seg, off.wrapping_add(1)) as u16;
+        lo | (hi << 8)
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn debug_devices_summary(&self) -> String {
+        format!(
+            "  PIC     : {}\n  GDC     : {}\n  FDC     : {}\n  DMAC    : {}\n  PIT     : {}\n  KBD     : {}\n  Mouse   : {}\n  Sound86 : enabled={} {}\n  ITF/A20 : itf_bank={} a20={}",
+            self.pic_pc98.debug_summary(),
+            self.pc98_video.gdc.debug_summary(),
+            self.pc98_fdc.debug_summary(),
+            self.i8237.debug_summary(),
+            self.pit8253.debug_summary(),
+            self.pc98_kbd.debug_summary(),
+            self.pc98_mouse.debug_summary(),
+            self.pc98_sound86_enabled,
+            self.pc98_sound86.debug_summary(),
+            self.mem_map.is_itf_bank(),
+            self.pc98_sys.cpu_ctrl.a20_enabled,
+        )
     }
 }
 

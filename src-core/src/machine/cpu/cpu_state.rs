@@ -765,4 +765,39 @@ impl Cpu {
             self.seg_regs[REG_ES],
         )
     }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn debug_snapshot(&self) -> String {
+        let fl = self.build_flags_word();
+        format!(
+            "model={:?} CS:IP={:04X}:{:04X} SS:SP={:04X}:{:04X} DS={:04X} ES={:04X} \
+             AX={:04X} BX={:04X} CX={:04X} DX={:04X} SI={:04X} DI={:04X} BP={:04X} \
+             FLAGS={:04X}(IF={} ZF={} CF={} SF={} OF={} DF={} TF={}) HLT={} MSW={:04X} cyc={}",
+            self.cpu_model,
+            self.seg_regs[REG_CS],
+            self.ip,
+            self.seg_regs[REG_SS],
+            self.regs[REG_SP],
+            self.seg_regs[REG_DS],
+            self.seg_regs[REG_ES],
+            self.regs[REG_AX],
+            self.regs[REG_BX],
+            self.regs[REG_CX],
+            self.regs[REG_DX],
+            self.regs[REG_SI],
+            self.regs[REG_DI],
+            self.regs[REG_BP],
+            fl,
+            self.ifl,
+            self.zf,
+            self.cf,
+            self.sf,
+            self.of,
+            self.df,
+            self.tf,
+            self.hlt_state,
+            self.msw,
+            self.cycles,
+        )
+    }
 }

@@ -505,6 +505,7 @@ pub struct Pit8253 {
     gate: [bool; 3usize],
     gate_prev: [bool; 3usize],
     waiting_trigger: [bool; 3usize],
+    fired: [bool; 3usize],
     pit_counter: PitCounter,
     last_pit2_event_cpu_cycles: u64,
     pit_clock_frac: f64,
@@ -604,24 +605,35 @@ impl Pit8253 {
                     }
                     match self.mode[i] {
                         0 => {
-                            self.counter[i] -= pit_clocks;
-                            if self.counter[i] <= 0 {
-                                self.counter[i] = 0;
-                                self.out[i] = 1;
-                                self.last_out[i] = 1;
-                                self.active[i] = 0;
-                                if i == 0 {
-                                    self.pending_irq0 = true;
+                            let next = self.counter[i] as i64 - pit_clocks as i64;
+                            if next <= 0 {
+                                if !self.fired[i] {
+                                    self.fired[i] = true;
+                                    self.out[i] = 1;
+                                    self.last_out[i] = 1;
+                                    if i == 0 {
+                                        self.pending_irq0 = true;
+                                    }
                                 }
+                                // Real i8253/uPD8253C continues counting down past 0,
+                                // wrapping 0 -> 0xFFFF -> 0xFFFE ... while OUT stays HIGH.
+                                self.counter[i] = next.rem_euclid(0x1_0000) as i32;
+                            } else {
+                                self.counter[i] = next as i32;
                             }
                         }
                         1 => {
-                            self.counter[i] -= pit_clocks;
-                            if self.counter[i] <= 0 {
-                                self.counter[i] = 0;
-                                self.out[i] = 1;
-                                self.last_out[i] = 1;
-                                self.active[i] = 0;
+                            let next = self.counter[i] as i64 - pit_clocks as i64;
+                            if next <= 0 {
+                                if !self.fired[i] {
+                                    self.fired[i] = true;
+                                    self.out[i] = 1;
+                                    self.last_out[i] = 1;
+                                    self.waiting_trigger[i] = true;
+                                }
+                                self.counter[i] = next.rem_euclid(0x1_0000) as i32;
+                            } else {
+                                self.counter[i] = next as i32;
                             }
                         }
                         2 => {
@@ -656,28 +668,36 @@ impl Pit8253 {
                             }
                         }
                         4 => {
-                            self.counter[i] -= pit_clocks;
-                            if self.counter[i] <= 0 {
-                                self.counter[i] = 0;
-                                self.out[i] = 0;
-                                self.last_out[i] = 0;
-                                self.active[i] = 0;
-                                if i == 0 {
-                                    self.pending_irq0 = true;
+                            let next = self.counter[i] as i64 - pit_clocks as i64;
+                            if next <= 0 {
+                                if !self.fired[i] {
+                                    self.fired[i] = true;
+                                    self.out[i] = 0;
+                                    self.last_out[i] = 0;
+                                    if i == 0 {
+                                        self.pending_irq0 = true;
+                                    }
                                 }
+                                self.counter[i] = next.rem_euclid(0x1_0000) as i32;
+                            } else {
+                                self.counter[i] = next as i32;
                             }
                         }
                         5 => {
-                            self.counter[i] -= pit_clocks;
-                            if self.counter[i] <= 0 {
-                                self.counter[i] = 0;
-                                self.out[i] = 0;
-                                self.last_out[i] = 0;
-                                self.active[i] = 0;
-                                self.waiting_trigger[i] = true;
-                                if i == 0 {
-                                    self.pending_irq0 = true;
+                            let next = self.counter[i] as i64 - pit_clocks as i64;
+                            if next <= 0 {
+                                if !self.fired[i] {
+                                    self.fired[i] = true;
+                                    self.out[i] = 0;
+                                    self.last_out[i] = 0;
+                                    self.waiting_trigger[i] = true;
+                                    if i == 0 {
+                                        self.pending_irq0 = true;
+                                    }
                                 }
+                                self.counter[i] = next.rem_euclid(0x1_0000) as i32;
+                            } else {
+                                self.counter[i] = next as i32;
                             }
                         }
                         _ => {}
@@ -697,6 +717,7 @@ impl Pit8253 {
                 self.out[i] = start_out;
                 self.last_out[i] = start_out;
                 self.active[i] = 1;
+                self.fired[i] = false;
                 self.waiting_trigger[i] = false;
             }
             self.gate_prev[i] = self.gate[i];
@@ -790,6 +811,7 @@ impl Pit8253 {
                         }
                         transitions.extend(action_trans);
                     } else {
+                        self.fired[reg] = false;
                         match self.mode[reg] {
                             0 => {
                                 self.out[reg] = 0;
@@ -835,6 +857,8 @@ impl Pit8253 {
                 } else {
                     self.rlmode[sel] = rl;
                     self.latched[sel] = false;
+                    self.active[sel] = 0;
+                    self.fired[sel] = false;
                     self.mode[sel] = (value >> 1) & 7u8;
                     if self.mode[sel] & 0x02 != 0 {
                         self.mode[sel] &= 3;
@@ -962,6 +986,31 @@ impl Pit8253 {
         transitions.extend(action_trans);
         transitions
     }
+
+    #[cfg(debug_assertions)]
+    pub fn debug_summary(&self) -> String {
+        format!(
+            "pending_irq0={} ch0(act={} mode={} cnt={} rld={} out={} gate={} wait={} fired={}) \
+             ch1(act={} mode={} cnt={} rld={} out={}) ch2(act={} mode={} cnt={})",
+            self.pending_irq0,
+            self.active[0],
+            self.mode[0],
+            self.counter[0],
+            self.reload[0],
+            self.out[0],
+            self.gate[0],
+            self.waiting_trigger[0],
+            self.fired[0],
+            self.active[1],
+            self.mode[1],
+            self.counter[1],
+            self.reload[1],
+            self.out[1],
+            self.active[2],
+            self.mode[2],
+            self.counter[2],
+        )
+    }
 }
 
 #[cfg(test)]
@@ -1012,8 +1061,76 @@ mod tests {
             "IRQ should fire once on channel 0"
         );
 
+        // Counter continues free-running past 0 (wrapping mod 65536), without re-firing IRQ0.
         let resp2 = pit.tick(20);
         assert!(resp2.i8259_irq.is_none(), "IRQ should not fire again");
+
+        let resp3 = pit.tick(70_000);
+        assert!(
+            resp3.i8259_irq.is_none(),
+            "IRQ should not re-fire even after 16-bit wrap-around"
+        );
+    }
+
+    #[test]
+    fn test_mode0_counter_wraps_and_freeruns_after_terminal_count() {
+        let mut pit = make_pit();
+        setup_channel(&mut pit, 0, 0, 5); // Mode 0, reload=5, rl=LSB+MSB
+        pit.set_gate(0, true, 0);
+
+        // Exactly at terminal count (5 clocks): counter == 0, OUT == 1, IRQ0 fires once.
+        let r0 = pit.tick(5);
+        assert_eq!(r0.i8259_irq, Some(0));
+        assert_eq!(pit.out[0], 1);
+        let _ = pit.write(0x77, 0x00, 5); // latch ch0
+        let lo0 = pit.read(0x71, 5);
+        let hi0 = pit.read(0x71, 5);
+        assert_eq!(u16::from_le_bytes([lo0, hi0]), 0x0000);
+
+        // 1 clock past terminal count: wraps to 0xFFFF, no second IRQ0.
+        let r1 = pit.tick(6);
+        assert!(r1.i8259_irq.is_none());
+        let _ = pit.write(0x77, 0x00, 6);
+        let lo1 = pit.read(0x71, 6);
+        let hi1 = pit.read(0x71, 6);
+        assert_eq!(u16::from_le_bytes([lo1, hi1]), 0xFFFF);
+
+        // 100 clocks past terminal count: counter == 0x10000 - 100 == 0xFF9C, still no IRQ0.
+        let r2 = pit.tick(105);
+        assert!(r2.i8259_irq.is_none());
+        let _ = pit.write(0x77, 0x00, 105);
+        let lo2 = pit.read(0x71, 105);
+        let hi2 = pit.read(0x71, 105);
+        assert_eq!(u16::from_le_bytes([lo2, hi2]), 0xFF9C);
+
+        // Unlatched direct port 0x71 reads (as used for RNG seeding) return non-zero changing values.
+        let b1 = pit.read(0x71, 120);
+        let b2 = pit.read(0x71, 137);
+        assert!(b1 != 0 || b2 != 0);
+
+        // Loading a fresh count re-arms Mode 0 and fires IRQ0 once again.
+        let _ = pit.write(0x71, 10, 140);
+        let _ = pit.write(0x71, 0, 140);
+        assert_eq!(pit.out[0], 0);
+        let r3 = pit.tick(149);
+        assert!(r3.i8259_irq.is_none());
+        let r4 = pit.tick(150);
+        assert_eq!(r4.i8259_irq, Some(0));
+        assert_eq!(pit.out[0], 1);
+    }
+
+    #[test]
+    fn test_mode4_counter_freeruns_without_refiring_irq0() {
+        let mut pit = make_pit();
+        setup_channel(&mut pit, 0, 4, 8);
+        pit.set_gate(0, true, 0);
+
+        let r1 = pit.tick(10);
+        assert_eq!(r1.i8259_irq, Some(0));
+        assert_eq!(pit.counter[0], 0xFFFE);
+
+        let r2 = pit.tick(70_000);
+        assert!(r2.i8259_irq.is_none());
     }
 
     #[test]
