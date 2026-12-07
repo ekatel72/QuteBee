@@ -4,8 +4,8 @@ use crate::cpal_audio::{AudioRingBuffer, CpalAudio};
 use anyhow::{anyhow, Result};
 use eframe::egui;
 use qutebee_core::emu_api::{
-    AudioVolumeConfig, CpuModel, EmuCore, FddDriveStatus, ResetKind, SasiDriveStatus,
-    PC98_DEFAULT_DIPSW, PC98_DEFAULT_MEMSW,
+    AudioVolumeConfig, CpuModel, DiskActivityKind, EmuCore, FddDriveStatus, ResetKind,
+    SasiDriveStatus, PC98_DEFAULT_DIPSW, PC98_DEFAULT_MEMSW,
 };
 use qutebee_core::input_adapter::InputProcessor;
 use qutebee_core::machine::MachineConfig;
@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 const EMU_THREAD_NAME: &str = "qutebee-emu";
 const AUTO_FLUSH_DELAY: Duration = Duration::from_secs(1);
+const ACTIVITY_HOLD_FRAMES: u8 = 6; // ~100ms LED hold at 60 FPS
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|err| err.into_inner())
@@ -64,6 +65,8 @@ pub enum EmuCommand {
 pub struct EmuStatusSnapshot {
     pub fdd: [FddDriveStatus; 2],
     pub hdd: [SasiDriveStatus; 2],
+    pub fdd_activity: [DiskActivityKind; 2],
+    pub hdd_activity: [DiskActivityKind; 2],
     pub dipsw: [u8; 3],
     pub memsw: [u8; 8],
     pub clock_mhz: f64,
@@ -77,6 +80,8 @@ impl Default for EmuStatusSnapshot {
         Self {
             fdd: [FddDriveStatus::default(), FddDriveStatus::default()],
             hdd: [SasiDriveStatus::default(), SasiDriveStatus::default()],
+            fdd_activity: [DiskActivityKind::Idle; 2],
+            hdd_activity: [DiskActivityKind::Idle; 2],
             dipsw: PC98_DEFAULT_DIPSW,
             memsw: PC98_DEFAULT_MEMSW,
             clock_mhz: PC98_DEFAULT_SPEED,
@@ -114,6 +119,8 @@ impl EmulatorRunner {
         let initial_status = EmuStatusSnapshot {
             fdd: machine.fdd_statuses(),
             hdd: machine.hdd_statuses(),
+            fdd_activity: [DiskActivityKind::Idle; 2],
+            hdd_activity: [DiskActivityKind::Idle; 2],
             dipsw: machine.dipsw(),
             memsw: machine.memsw(),
             clock_mhz: machine.clock_mhz(),
@@ -323,11 +330,16 @@ impl EmulatorRunner {
         let mut last_hdd_dirty_flags = [false, false];
         let mut last_dipsw = machine.dipsw();
         let mut last_memsw = machine.memsw();
+        let mut fdd_hold: [(DiskActivityKind, u8); 2] = [(DiskActivityKind::Idle, 0); 2];
+        let mut hdd_hold: [(DiskActivityKind, u8); 2] = [(DiskActivityKind::Idle, 0); 2];
+        let mut last_fdd_act = [DiskActivityKind::Idle; 2];
+        let mut last_hdd_act = [DiskActivityKind::Idle; 2];
 
         while running.load(Ordering::Relaxed) {
             // 1. Drain control commands from GUI.
             let mut status_changed = false;
             let mut last_error: Option<String> = None;
+            let mut clear_error = false;
             while let Ok(cmd) = cmd_rx.try_recv() {
                 match cmd {
                     EmuCommand::InsertFloppy {
@@ -345,6 +357,7 @@ impl EmulatorRunner {
                             Ok(()) => {
                                 log::info!("Inserted FDD{} image: {}", drive + 1, path.display());
                                 dirty_since = None;
+                                clear_error = true;
                             }
                             Err(e) => {
                                 log::error!("Failed to insert FDD{}: {e}", drive + 1);
@@ -359,6 +372,7 @@ impl EmulatorRunner {
                             last_error = Some(format!("FDD{} eject failed: {e}", drive + 1));
                         } else {
                             log::info!("Ejected FDD{}", drive + 1);
+                            clear_error = true;
                         }
                         status_changed = true;
                     }
@@ -366,6 +380,8 @@ impl EmulatorRunner {
                         if let Err(e) = machine.set_disk_write_protected(drive, protected) {
                             log::error!("Failed to update FDD{} write protect: {e}", drive + 1);
                             last_error = Some(e);
+                        } else {
+                            clear_error = true;
                         }
                         status_changed = true;
                     }
@@ -375,6 +391,7 @@ impl EmulatorRunner {
                             last_error = Some(e);
                         } else {
                             dirty_since = None;
+                            clear_error = true;
                         }
                         status_changed = true;
                     }
@@ -387,6 +404,9 @@ impl EmulatorRunner {
                         } else {
                             log::info!("System reset executed ({kind:?})");
                             dirty_since = None;
+                            clear_error = true;
+                            fdd_hold = [(DiskActivityKind::Idle, 0); 2];
+                            hdd_hold = [(DiskActivityKind::Idle, 0); 2];
                             for scan_code in held_keys {
                                 local_events.push_back(EmuInputEvent {
                                     kind: EmuInputKind::Key,
@@ -406,6 +426,7 @@ impl EmulatorRunner {
                         machine.set_dipsw(upd.dipsw);
                         machine.set_memsw(upd.memsw);
                         machine.set_audio_volumes(upd.volume);
+                        clear_error = true;
                         status_changed = true;
                     }
                     EmuCommand::Shutdown => {
@@ -441,7 +462,41 @@ impl EmulatorRunner {
                 dirty_since = None;
             }
 
-            // 4. Publish status snapshot when FDD, HDD, DIPSW, Memory Switch, Clock, or errors change.
+            let update_hold = |hold: &mut [(DiskActivityKind, u8); 2],
+                               raw: [DiskActivityKind; 2]|
+             -> [DiskActivityKind; 2] {
+                let mut out = [DiskActivityKind::Idle; 2];
+                for i in 0..2 {
+                    match raw[i] {
+                        DiskActivityKind::Write => {
+                            hold[i] = (DiskActivityKind::Write, ACTIVITY_HOLD_FRAMES);
+                        }
+                        DiskActivityKind::Read => {
+                            if hold[i].0 == DiskActivityKind::Write && hold[i].1 > 0 {
+                                hold[i].1 = hold[i].1.saturating_sub(1);
+                            } else {
+                                hold[i] = (DiskActivityKind::Read, ACTIVITY_HOLD_FRAMES);
+                            }
+                        }
+                        DiskActivityKind::Idle => {
+                            if hold[i].1 > 0 {
+                                hold[i].1 -= 1;
+                                if hold[i].1 == 0 {
+                                    hold[i].0 = DiskActivityKind::Idle;
+                                }
+                            } else {
+                                hold[i].0 = DiskActivityKind::Idle;
+                            }
+                        }
+                    }
+                    out[i] = hold[i].0;
+                }
+                out
+            };
+            let cur_fdd_act = update_hold(&mut fdd_hold, machine.take_fdd_activity());
+            let cur_hdd_act = update_hold(&mut hdd_hold, machine.take_hdd_activity());
+
+            // 4. Publish status snapshot when state, activity, or error changes.
             let cur_statuses = machine.fdd_statuses();
             let cur_hdd_statuses = machine.hdd_statuses();
             let cur_dirty = [cur_statuses[0].dirty, cur_statuses[1].dirty];
@@ -451,22 +506,31 @@ impl EmulatorRunner {
             if status_changed
                 || cur_dirty != last_dirty_flags
                 || cur_hdd_dirty != last_hdd_dirty_flags
+                || cur_fdd_act != last_fdd_act
+                || cur_hdd_act != last_hdd_act
                 || cur_dipsw != last_dipsw
                 || cur_memsw != last_memsw
                 || last_error.is_some()
+                || clear_error
             {
                 last_dirty_flags = cur_dirty;
                 last_hdd_dirty_flags = cur_hdd_dirty;
+                last_fdd_act = cur_fdd_act;
+                last_hdd_act = cur_hdd_act;
                 last_dipsw = cur_dipsw;
                 last_memsw = cur_memsw;
                 let mut snap = lock_unpoisoned(&status);
                 snap.fdd = cur_statuses;
                 snap.hdd = cur_hdd_statuses;
+                snap.fdd_activity = cur_fdd_act;
+                snap.hdd_activity = cur_hdd_act;
                 snap.dipsw = cur_dipsw;
                 snap.memsw = cur_memsw;
                 snap.clock_mhz = machine.clock_mhz();
                 if let Some(err) = last_error {
                     snap.last_error = Some(err);
+                } else if clear_error {
+                    snap.last_error = None;
                 }
             }
 

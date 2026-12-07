@@ -4,6 +4,7 @@
 // Behavior and command parameter table referenced from NP2 (`io/fdc.c`, `io/fdc.h`).
 
 use super::fdi::{DiskMediaType, FddError, FloppyDiskImage, SectorId};
+use super::hdd::DiskActivityKind;
 use anyhow::Result;
 use std::path::PathBuf;
 
@@ -95,6 +96,7 @@ pub struct Pc98Fdc {
     buf: Vec<u8>,
     bufp: usize,
     bufcnt: usize,
+    activity: [DiskActivityKind; 2],
 }
 
 impl Default for Pc98Fdc {
@@ -150,6 +152,7 @@ impl Pc98Fdc {
             buf: vec![0u8; 0x8000],
             bufp: 0,
             bufcnt: 0,
+            activity: [DiskActivityKind::Idle; 2],
         };
         fdc.reset();
         fdc
@@ -190,6 +193,7 @@ impl Pc98Fdc {
         self.cmdcnt = 0;
         self.bufp = 0;
         self.bufcnt = 0;
+        self.activity = [DiskActivityKind::Idle; 2];
     }
 
     pub fn insert_disk(
@@ -234,6 +238,22 @@ impl Pc98Fdc {
         self.drives[drive] = None;
         self.crcn[drive] = 0;
         Ok(())
+    }
+
+    /// Signals a uPD765A Ready-line state change (`ST0 = 0xC0 | drive` when ready,
+    /// `0xC8 | drive` when ejected/not ready) and schedules the active FDC IRQ
+    pub fn notify_media_change(&mut self, drive: usize) {
+        if drive >= 4 {
+            return;
+        }
+        let mut st0 = FDCRLT_IC0 | FDCRLT_IC1 | (drive as u32);
+        if self.drives[drive].is_none() {
+            st0 |= FDCRLT_NR;
+        }
+        self.stat[drive] = st0;
+        if self.event == FdcEvent::Neutral {
+            self.schedule_irq();
+        }
     }
 
     pub fn set_write_protected(&mut self, drive: usize, protected: bool) -> Result<()> {
@@ -488,6 +508,11 @@ impl Pc98Fdc {
         self.lastdata
     }
 
+    /// Consumes and resets per-drive FDD activity flags accumulated since the previous frame.
+    pub fn take_activity(&mut self) -> [DiskActivityKind; 2] {
+        std::mem::replace(&mut self.activity, [DiskActivityKind::Idle; 2])
+    }
+
     #[cfg(debug_assertions)]
     pub fn debug_summary(&self) -> String {
         format!(
@@ -680,6 +705,7 @@ impl Pc98Fdc {
                     self.status |= FDCSTAT_RQM | FDCSTAT_DIO;
                 }
                 self.dma_ready = true;
+                self.note_activity(self.us, DiskActivityKind::Read);
             }
             Err(_) => {
                 self.stat[self.us] =
@@ -771,6 +797,7 @@ impl Pc98Fdc {
                     self.send_error7();
                     return;
                 }
+                self.note_activity(self.us, DiskActivityKind::Write);
                 if self.tc {
                     self.send_success7();
                     return;
@@ -892,6 +919,7 @@ impl Pc98Fdc {
                 self.n = id.n;
                 self.crcn[self.us] = (idx + 1) % total.max(1);
                 self.send_success7();
+                self.note_activity(self.us, DiskActivityKind::Read);
             }
             Err(_) => {
                 self.stat[self.us] =
@@ -937,14 +965,19 @@ impl Pc98Fdc {
                 self.r = id.r;
                 self.n = id.n;
                 if let Some(ref mut disk) = self.drives[self.us] {
-                    let _ = disk.format_sector(
-                        self.treg[self.us],
-                        self.hd,
-                        id,
-                        self.fmt_fill,
-                        self.mf != 0,
-                        self.ctrl_media,
-                    );
+                    if disk
+                        .format_sector(
+                            self.treg[self.us],
+                            self.hd,
+                            id,
+                            self.fmt_fill,
+                            self.mf != 0,
+                            self.ctrl_media,
+                        )
+                        .is_ok()
+                    {
+                        self.note_activity(self.us, DiskActivityKind::Write);
+                    }
                 }
                 self.fmt_remain = self.fmt_remain.saturating_sub(1);
                 if self.tc || self.fmt_remain == 0 {
@@ -964,6 +997,13 @@ impl Pc98Fdc {
                 self.event = FdcEvent::Neutral;
                 self.status = FDCSTAT_RQM;
             }
+        }
+    }
+
+    #[inline]
+    fn note_activity(&mut self, drive: usize, kind: DiskActivityKind) {
+        if let Some(slot) = self.activity.get_mut(drive) {
+            *slot = slot.merge(kind);
         }
     }
 }
@@ -1100,5 +1140,32 @@ mod tests {
         let err_res: Vec<u8> = (0..7).map(|_| fdc.read_port(0x92, 0x3E)).collect();
         assert_ne!(err_res[0] & 0x40, 0); // IC0 abnormal termination
         assert_ne!(err_res[1] & 0x02, 0); // ST1 NW (Not Writable)
+    }
+
+    #[test]
+    fn fdc_notify_media_change_raises_irq_and_reports_st0_c0_and_c8() {
+        let mut fdc = Pc98Fdc::new();
+        fdc.insert_disk(0, make_fdi_with_pattern(), None).unwrap();
+        fdc.notify_media_change(0);
+        fdc.eject_disk(1).unwrap();
+        fdc.notify_media_change(1);
+
+        // Active IRQ (1MB I/F = IRQ 11) is scheduled; firing it sets intreq
+        assert_eq!(fdc.take_irq_schedule(), Some(FDC_IRQ_1MB));
+        assert_eq!(fdc.fire_delayed_irq(), FDC_IRQ_1MB);
+
+        // First Sense Interrupt Status (0x08) returns drive 0 Ready Changed (ST0 = 0xC0)
+        fdc.write_port(0x92, 0x08);
+        assert_eq!(fdc.read_port(0x92, 0x3E), 0xC0);
+        assert_eq!(fdc.read_port(0x92, 0x3E), 0x00);
+
+        // Second Sense Interrupt Status (0x08) returns drive 1 Ejected/Not-Ready Changed (ST0 = 0xC9)
+        fdc.write_port(0x92, 0x08);
+        assert_eq!(fdc.read_port(0x92, 0x3E), 0xC9);
+        assert_eq!(fdc.read_port(0x92, 0x3E), 0x00);
+
+        // Third Sense Interrupt Status returns 0x80 (no more pending interrupts)
+        fdc.write_port(0x92, 0x08);
+        assert_eq!(fdc.read_port(0x92, 0x3E), 0x80);
     }
 }

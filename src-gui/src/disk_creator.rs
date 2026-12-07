@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 use crate::async_dialog::PendingFileDialog;
-use eframe::egui::{self, Color32};
+use crate::color_map::{RESTART_REQUIRED_WARNING, STATUS_ERROR, STATUS_OK};
+use eframe::egui;
 use qutebee_core::emu_api::{create_raw_disk_image, DiskImageKind, DiskInitFill};
 use std::path::{Path, PathBuf};
 
@@ -9,6 +10,7 @@ use std::path::{Path, PathBuf};
 enum DiskMediaCategory {
     Floppy,
     SasiHdd,
+    IdeHdd,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +32,7 @@ pub struct DiskCreatorDialog {
     category: DiskMediaCategory,
     selected_fdd: DiskImageKind,
     selected_hdd: DiskImageKind,
+    selected_ide_hdd: DiskImageKind,
     fill: DiskInitFill,
     mount_fdd: Option<usize>,
     mount_hdd: Option<usize>,
@@ -50,6 +53,7 @@ impl DiskCreatorDialog {
             category: DiskMediaCategory::Floppy,
             selected_fdd: DiskImageKind::Floppy2Hd125,
             selected_hdd: DiskImageKind::SasiHdd40Mb,
+            selected_ide_hdd: DiskImageKind::IdeHdd128Mb,
             fill: DiskInitFill::FormatE5,
             mount_fdd: Some(0),
             mount_hdd: Some(0),
@@ -75,6 +79,7 @@ impl DiskCreatorDialog {
         match self.category {
             DiskMediaCategory::Floppy => self.selected_fdd,
             DiskMediaCategory::SasiHdd => self.selected_hdd,
+            DiskMediaCategory::IdeHdd => self.selected_ide_hdd,
         }
     }
 
@@ -85,6 +90,10 @@ impl DiskCreatorDialog {
                 .map(PostCreateMount::Fdd)
                 .unwrap_or(PostCreateMount::None),
             DiskMediaCategory::SasiHdd => self
+                .mount_hdd
+                .map(PostCreateMount::Hdd)
+                .unwrap_or(PostCreateMount::None),
+            DiskMediaCategory::IdeHdd => self
                 .mount_hdd
                 .map(PostCreateMount::Hdd)
                 .unwrap_or(PostCreateMount::None),
@@ -165,6 +174,11 @@ impl DiskCreatorDialog {
                         DiskMediaCategory::SasiHdd,
                         "Hard Disk (SASI HDD <=40MB)",
                     );
+                    ui.selectable_value(
+                        &mut self.category,
+                        DiskMediaCategory::IdeHdd,
+                        "IDE HDD (>40MB)",
+                    );
                 });
                 ui.separator();
 
@@ -201,7 +215,34 @@ impl DiskCreatorDialog {
                         });
                         if is_running && self.mount_hdd.is_some() {
                             ui.colored_label(
-                                Color32::from_rgb(230, 185, 90),
+                                RESTART_REQUIRED_WARNING,
+                                "HDD assignment updates configuration; restart the emulator to boot/detect the new HDD.",
+                            );
+                        }
+                    }
+                    DiskMediaCategory::IdeHdd => {
+                        ui.label("IDE HDD capacity preset (512B/sector, >40MB):");
+                        for &preset in DiskImageKind::IDE_HDD_PRESETS {
+                            ui.radio_value(&mut self.selected_ide_hdd, preset, preset.label());
+                        }
+                        ui.add_space(4.0);
+                        ui.small(format!(
+                            "Geometry: {}",
+                            self.selected_ide_hdd.geometry_desc()
+                        ));
+                        ui.small(
+                            "Tip: '0x00 (Zero-filled)' initializes large images instantaneously.",
+                        );
+                        ui.add_space(8.0);
+                        ui.label("After creation:");
+                        ui.horizontal(|ui| {
+                            ui.radio_value(&mut self.mount_hdd, None, "Do not assign");
+                            ui.radio_value(&mut self.mount_hdd, Some(0), "Assign to HDD1 (#0)");
+                            ui.radio_value(&mut self.mount_hdd, Some(1), "Assign to HDD2 (#1)");
+                        });
+                        if is_running && self.mount_hdd.is_some() {
+                            ui.colored_label(
+                                RESTART_REQUIRED_WARNING,
                                 "HDD assignment updates configuration; restart the emulator to boot/detect the new HDD.",
                             );
                         }
@@ -227,9 +268,9 @@ impl DiskCreatorDialog {
                 if let Some((is_err, ref msg)) = self.status_msg {
                     ui.add_space(6.0);
                     let color = if is_err {
-                        Color32::from_rgb(235, 95, 85)
+                        STATUS_ERROR
                     } else {
-                        Color32::from_rgb(110, 200, 120)
+                        STATUS_OK
                     };
                     ui.colored_label(color, msg);
                 }

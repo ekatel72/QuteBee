@@ -4,7 +4,10 @@
 // and default SASI BIOS extension ROM stub (mapped at 0xD0000 when no external sasi.rom is provided).
 // Behavior and BIOS stub referenced from NP2 (`cbus/sasiio.c`, `cbus/sasibios.res`, `bios/sxsibios.c`).
 
-use super::hdd::{HddError, HddGeometry, HddImage, SasiDriveStatus, SASI_SECTOR_SIZE};
+use super::hdd::{
+    DiskActivityKind, HddError, HddGeometry, HddImage, HddInterface, SasiDriveStatus,
+    SASI_SECTOR_SIZE,
+};
 use anyhow::{bail, Result};
 use std::path::Path;
 
@@ -81,6 +84,7 @@ pub struct Pc98Sasi {
     irq_schedule_req: bool,
     trap_seq_pos: usize,
     bios_trap_pending: bool,
+    activity: [DiskActivityKind; 2],
 }
 
 impl Default for Pc98Sasi {
@@ -114,6 +118,7 @@ impl Pc98Sasi {
             irq_schedule_req: false,
             trap_seq_pos: 0,
             bios_trap_pending: false,
+            activity: [DiskActivityKind::Idle; 2],
         }
     }
 
@@ -138,13 +143,14 @@ impl Pc98Sasi {
         self.irq_schedule_req = false;
         self.trap_seq_pos = 0;
         self.bios_trap_pending = false;
+        self.activity = [DiskActivityKind::Idle; 2];
     }
 
     pub fn mount_file(&mut self, unit: usize, path: &Path) -> Result<()> {
         if unit >= 2 {
             bail!("Invalid PC-98 SASI drive unit: {unit}");
         }
-        let img = HddImage::open_sasi(path)?;
+        let img = HddImage::open(path)?;
         if let Some(ref mut prev) = self.drives[unit] {
             prev.flush()?;
         }
@@ -231,7 +237,11 @@ impl Pc98Sasi {
         let Some(hdd) = self.drives.get_mut(unit).and_then(|d| d.as_mut()) else {
             return Err(HddError::NotReady);
         };
-        hdd.read_sector(lba, out)
+        let result = hdd.read_sector(lba, out);
+        if result.is_ok() {
+            self.note_activity(unit, DiskActivityKind::Read);
+        }
+        result
     }
 
     pub fn write_sector_direct(
@@ -243,7 +253,11 @@ impl Pc98Sasi {
         let Some(hdd) = self.drives.get_mut(unit).and_then(|d| d.as_mut()) else {
             return Err(HddError::NotReady);
         };
-        hdd.write_sector(lba, src)
+        let result = hdd.write_sector(lba, src);
+        if result.is_ok() {
+            self.note_activity(unit, DiskActivityKind::Write);
+        }
+        result
     }
 
     pub fn format_track_direct(
@@ -254,7 +268,11 @@ impl Pc98Sasi {
         let Some(hdd) = self.drives.get_mut(unit).and_then(|d| d.as_mut()) else {
             return Err(HddError::NotReady);
         };
-        hdd.format_track(lba)
+        let result = hdd.format_track(lba);
+        if result.is_ok() {
+            self.note_activity(unit, DiskActivityKind::Write);
+        }
+        result
     }
 
     /// Tracks `OUT 0x07EF` writes from `DEFAULT_SASI_BIOS_ROM` (`"sasibios"`).
@@ -308,6 +326,7 @@ impl Pc98Sasi {
         if hdd.read_sector(self.sector, &mut self.dat).is_err() {
             return false;
         }
+        self.note_activity(self.unit, DiskActivityKind::Read);
         self.datsize = SASI_SECTOR_SIZE;
         true
     }
@@ -321,7 +340,11 @@ impl Pc98Sasi {
         if hdd.geometry().sector_size as usize != SASI_SECTOR_SIZE {
             return false;
         }
-        hdd.write_sector(self.sector, &self.dat).is_ok()
+        let result = hdd.write_sector(self.sector, &self.dat).is_ok();
+        if result {
+            self.note_activity(self.unit, DiskActivityKind::Write);
+        }
+        result
     }
 
     fn check_cmd(&mut self) {
@@ -555,16 +578,38 @@ impl Pc98Sasi {
                 } else {
                     let m0 = self.drives[0]
                         .as_ref()
-                        .map(|d| d.geometry().sasi_media_type & 7)
+                        .and_then(|d| d.geometry().sasi_media_type)
+                        .map(|m| m & 7)
                         .unwrap_or(7);
                     let m1 = self.drives[1]
                         .as_ref()
-                        .map(|d| d.geometry().sasi_media_type & 7)
+                        .and_then(|d| d.geometry().sasi_media_type)
+                        .map(|m| m & 7)
                         .unwrap_or(7);
                     (m0 << 3) | m1
                 }
             }
             _ => 0xFF,
+        }
+    }
+
+    /// Returns `true` if any mounted drive requires extended INT 1Bh / IDE (>40MB or 512B/sec).
+    pub fn has_extended_or_ide_drive(&self) -> bool {
+        self.drives
+            .iter()
+            .flatten()
+            .any(|d| d.geometry().interface == HddInterface::Ide)
+    }
+
+    /// Consumes and resets per-unit HDD activity flags accumulated since the previous frame.
+    pub fn take_activity(&mut self) -> [DiskActivityKind; 2] {
+        std::mem::replace(&mut self.activity, [DiskActivityKind::Idle; 2])
+    }
+
+    #[inline]
+    fn note_activity(&mut self, unit: usize, kind: DiskActivityKind) {
+        if let Some(slot) = self.activity.get_mut(unit) {
+            *slot = slot.merge(kind);
         }
     }
 }

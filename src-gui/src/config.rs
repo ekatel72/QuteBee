@@ -608,13 +608,14 @@ impl ConfigStore {
             if !path.is_file() {
                 bail!("PC-98 {label} image not found: {}", path.display());
             }
-            let geom = HddImage::probe_sasi(&path)
-                .with_context(|| format!("Invalid PC-98 {label} SASI image: {}", path.display()))?;
+            let geom = HddImage::probe(&path)
+                .with_context(|| format!("Invalid PC-98 {label} HDD image: {}", path.display()))?;
             log::info!(
-                "Validated {label}: {} ({} {}, C={} H={} S={} {}B/sec)",
+                "Validated {label}: {} ({} {} {}, C={} H={} S={} {}B/sec)",
                 path.display(),
+                geom.interface.label(),
                 geom.format.label(),
-                geom.sasi_label(),
+                geom.capacity_label(),
                 geom.cylinders,
                 geom.surfaces,
                 geom.sectors,

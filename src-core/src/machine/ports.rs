@@ -50,6 +50,8 @@ pub enum PortsCalleeId {
     Pc98SasiRead,
     Pc98SasiWrite,
     Pc98SasiBiosTrapWrite,
+    Pc98IdeRead,
+    Pc98IdeWrite,
     // --- PC-98 RS-232C stub (out of scope) ---
     Pc98Rs232cStubRead,
     Pc98Rs232cStubWrite,

@@ -1714,3 +1714,272 @@ fn pc98_p18_real_itf_ux_counts_1mb_extended_memory_into_0401h() {
     // Real PC-9801UX ITF writes detected 128KB block count to 0000:0401h (1MB -> 0x08).
     assert_eq!(m.data_bus.read8(0x00401), 0x08);
 }
+
+#[test]
+fn pc98_p16_ide_int1b_extended_sense_512b_rw_and_16bit_port_pio() {
+    use crate::machine::modules::disk::hdd::{DiskActivityKind, HddImage, HddInterface};
+
+    let mut m = make_pc98_machine(
+        vec![0x90; PC98_BIOS_ROM_SIZE],
+        vec![0x90; PC98_ITF_ROM_SIZE],
+    );
+
+    // Synthetic 512B/sec NHD (16C x 4H x 8S x 512B = 256KB) -> HddInterface::Ide
+    let body = 16 * 4 * 8 * 512;
+    let mut nhd = vec![0u8; 512 + body];
+    nhd[0..15].copy_from_slice(b"T98HDDIMAGE.R0\0");
+    nhd[0x110..0x114].copy_from_slice(&512u32.to_le_bytes());
+    nhd[0x114..0x118].copy_from_slice(&16u32.to_le_bytes());
+    nhd[0x118..0x11A].copy_from_slice(&4u16.to_le_bytes());
+    nhd[0x11A..0x11C].copy_from_slice(&8u16.to_le_bytes());
+    nhd[0x11C..0x11E].copy_from_slice(&512u16.to_le_bytes());
+    nhd[512] = 0x55;
+    nhd[512 + 511] = 0xAA;
+
+    let img = HddImage::from_bytes(nhd, None).unwrap();
+    assert_eq!(img.geometry().interface, HddInterface::Ide);
+    m.data_bus.pc98_sasi_mount_image(0, img).unwrap();
+
+    // Helper invoking exec_pc98_sasi_bios with synthetic SS:BP frame at 0x1000:0x0000
+    let call_int1b = |m: &mut Machine, ax: u16, bx: u16, cx: u16, dx: u16, es: u16, bp: u16| {
+        let base = 0x10000u32;
+        m.data_bus.write16(base, ax);
+        m.data_bus.write16(base + 0x02, bx);
+        m.data_bus.write16(base + 0x04, cx);
+        m.data_bus.write16(base + 0x06, dx);
+        m.data_bus.write16(base + 0x08, bp);
+        m.data_bus.write16(base + 0x0A, es);
+        m.data_bus.write8(base + 0x16, 0x00);
+        m.data_bus.exec_pc98_sasi_bios(0x1000, 0x0000);
+        (
+            (m.data_bus.read16(base) >> 8) as u8,
+            m.data_bus.read16(base + 0x02),
+            m.data_bus.read16(base + 0x04),
+            m.data_bus.read16(base + 0x06),
+            (m.data_bus.read8(base + 0x16) & 0x01) != 0,
+        )
+    };
+
+    // 1. AH=8Eh / AH=0Eh (Mode Set) returns 0x00, CF=0
+    let (ah, _, _, _, cf) = call_int1b(&mut m, 0x8E80, 0, 0, 0, 0, 0);
+    assert_eq!((ah, cf), (0x00, false));
+    let (ah, _, _, _, cf) = call_int1b(&mut m, 0x0E80, 0, 0, 0, 0, 0);
+    assert_eq!((ah, cf), (0x00, false));
+
+    // 2. AH=84h (Extended Sense) populates BX=512, CX=16, DH=4, DL=8 and returns AH=0x0F, CF=0
+    let (ah, bx, cx, dx, cf) = call_int1b(&mut m, 0x8480, 0x0100, 0, 0, 0, 0);
+    assert_eq!((ah, cf), (0x0F, false));
+    assert_eq!(bx, 512);
+    assert_eq!(cx, 16);
+    assert_eq!(dx, (4u16 << 8) | 8u16);
+
+    // 3. AH=06h reads 512B sector 0 and lights HDD1 Read activity
+    let (ah, _, _, _, cf) = call_int1b(&mut m, 0x0600, 512, 0, 0, 0x2000, 0);
+    assert_eq!((ah, cf), (0x00, false));
+    assert_eq!(m.data_bus.read8(0x20000), 0x55);
+    assert_eq!(m.data_bus.read8(0x201FF), 0xAA);
+    assert_eq!(
+        m.take_hdd_activity(),
+        [DiskActivityKind::Read, DiskActivityKind::Idle]
+    );
+
+    // 4. AH=05h writes 512B to CHS (C=1, H=2, S=3 => LBA = (1*4+2)*8+3 = 51)
+    m.data_bus.write8(0x20000, 0xDE);
+    m.data_bus.write8(0x201FF, 0xAD);
+    let (ah, _, _, _, cf) = call_int1b(&mut m, 0x0580, 512, 1, (2 << 8) | 3, 0x2000, 0);
+    assert_eq!((ah, cf), (0x00, false));
+    assert_eq!(
+        m.take_hdd_activity(),
+        [DiskActivityKind::Write, DiskActivityKind::Idle]
+    );
+
+    // 5. Read back LBA 51 via PC-98 IDE 16-bit PIO port 0x0640!
+    m.data_bus.write_port_u8(0x0644, 1);
+    m.data_bus.write_port_u8(0x0646, 51);
+    m.data_bus.write_port_u8(0x0648, 0);
+    m.data_bus.write_port_u8(0x064A, 0);
+    m.data_bus.write_port_u8(0x064C, 0xE0); // Master + LBA
+    m.data_bus.write_port_u8(0x064E, 0x20); // READ SECTORS
+    let first_word = m.data_bus.read_port_u16(0x0640);
+    assert_eq!((first_word & 0xFF) as u8, 0xDE);
+    let mut last_word = 0u16;
+    for _ in 1..256 {
+        last_word = m.data_bus.read_port_u16(0x0640);
+    }
+    assert_eq!((last_word >> 8) as u8, 0xAD);
+    assert_eq!(
+        m.take_hdd_activity(),
+        [DiskActivityKind::Read, DiskActivityKind::Idle]
+    );
+}
+
+#[test]
+fn pc98_p16_real_bios_boots_ide_80mb_nhd_and_128mb_thd_if_present() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let bios_path = root.join("roms98/mixed/bios_ux.rom");
+    let itf_path = root.join("roms98/mixed/itf_ux.rom");
+    if !bios_path.exists() || !itf_path.exists() {
+        return;
+    }
+
+    for rel in [
+        "bin98/new33d_HDDs/new80.nhd",
+        "bin98/new33d_HDDs/new128.thd",
+    ] {
+        let hdd_path = root.join(rel);
+        if !hdd_path.exists() {
+            continue;
+        }
+        let config = MachineConfig {
+            clock_mhz: PC98_DEFAULT_SPEED,
+            pc98: Pc98Config {
+                bios_data: Some(std::fs::read(&bios_path).unwrap()),
+                itf_data: Some(std::fs::read(&itf_path).unwrap()),
+                hd0_path: Some(hdd_path),
+                ..Pc98Config::default()
+            },
+        };
+        let mut m = Machine::new();
+        m.init(config);
+
+        let mut events = VecDeque::new();
+        let mut booted = false;
+        let mut saw_hdd_activity = false;
+        for _frame in 0..900 {
+            m.execute_frame(&mut events);
+            let act = m.take_hdd_activity();
+            if act[0] != crate::machine::modules::disk::hdd::DiskActivityKind::Idle {
+                saw_hdd_activity = true;
+            }
+            if !m.data_bus.is_itf_bank() && m.data_bus.read8(0x00584) == 0x80 {
+                booted = true;
+                break;
+            }
+        }
+        assert!(
+            booted,
+            "Expected bios_ux.rom to boot IPL from {rel} (DISK_BOOT={:#04X})",
+            m.data_bus.read8(0x00584)
+        );
+        assert!(
+            saw_hdd_activity,
+            "Expected HDD1 activity LED during {rel} boot"
+        );
+    }
+}
+
+#[test]
+fn pc98_p16_msdos_dir_detects_floppy_hotswap() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let rom_dir = root.join("roms98/mixed");
+    let bios_path = rom_dir.join("bios_ux.rom");
+    let itf_path = rom_dir.join("itf_ux.rom");
+    let font_path = rom_dir.join("font_ux.rom");
+    let fd0_path = root.join("bin98/msdos33/dos33-1.fdi");
+    let fd1_a_path = root.join("bin98/msdos33/dos33-2.fdi");
+    let fd1_b_path = root.join("bin98/msdos33/dos33-3.fdi");
+    if !bios_path.exists()
+        || !itf_path.exists()
+        || !font_path.exists()
+        || !fd0_path.exists()
+        || !fd1_a_path.exists()
+        || !fd1_b_path.exists()
+    {
+        return;
+    }
+
+    let config = MachineConfig {
+        clock_mhz: PC98_DEFAULT_SPEED,
+        pc98: Pc98Config {
+            bios_data: Some(std::fs::read(&bios_path).unwrap()),
+            itf_data: Some(std::fs::read(&itf_path).unwrap()),
+            font_data: Some(std::fs::read(&font_path).unwrap()),
+            fd0_data: Some(Pc98FddImage {
+                data: std::fs::read(&fd0_path).unwrap(),
+                write_protected: false,
+                path: Some(fd0_path),
+            }),
+            fd1_data: Some(Pc98FddImage {
+                data: std::fs::read(&fd1_a_path).unwrap(),
+                write_protected: false,
+                path: Some(fd1_a_path),
+            }),
+            ..Pc98Config::default()
+        },
+    };
+    let mut m = Machine::new();
+    m.init(config);
+    let mut events = VecDeque::new();
+
+    // Boot MS-DOS 3.3 -> abort INSTDOS -> CTRL+C out of MENU to A>
+    for _ in 0..360 {
+        m.execute_frame(&mut events);
+    }
+    push_pc98_key_tap(&mut events, 0x00); // ESC
+    for _ in 0..30 {
+        m.execute_frame(&mut events);
+    }
+    push_pc98_key_tap(&mut events, 0x1C); // Enter
+    for _ in 0..60 {
+        m.execute_frame(&mut events);
+    }
+    use crate::sync_state::{EmuInputEvent, EmuInputKind};
+    let push_key = |q: &mut VecDeque<EmuInputEvent>, code: u8, pressed: bool| {
+        q.push_back(EmuInputEvent {
+            kind: EmuInputKind::Key,
+            timestamp_ms: 0,
+            fire_cycle: 0,
+            scan_code: if pressed { code } else { code | 0x80 },
+            pressed,
+            x_rel: 0,
+            y_rel: 0,
+        });
+    };
+    push_key(&mut events, 0x74, true); // CTRL down
+    for _ in 0..3 {
+        m.execute_frame(&mut events);
+    }
+    push_pc98_key_tap(&mut events, 0x2B); // C
+    for _ in 0..5 {
+        m.execute_frame(&mut events);
+    }
+    push_key(&mut events, 0x74, false); // CTRL up
+    for _ in 0..60 {
+        m.execute_frame(&mut events);
+    }
+
+    // Type "DIR B:" + Enter (D=0x1F, I=0x17, R=0x13, Space=0x34, B=0x2D, Colon=0x27, Enter=0x1C)
+    let type_dir_b = |m: &mut Machine, events: &mut VecDeque<EmuInputEvent>| {
+        for &code in &[0x1Fu8, 0x17, 0x13, 0x34, 0x2D, 0x27, 0x1C] {
+            push_pc98_key_tap(events, code);
+            for _ in 0..5 {
+                m.execute_frame(events);
+            }
+        }
+        for _ in 0..120 {
+            m.execute_frame(events);
+        }
+    };
+
+    type_dir_b(&mut m, &mut events);
+    let before = read_pc98_tvram_ascii(&mut m);
+    assert!(
+        before.contains("APPEND") || before.contains("NECAI"),
+        "Expected dos33-2 files in DIR B: before swap, got:\n{before}"
+    );
+
+    // Hot-swap FDD2 (drive 1) to dos33-3.fdi!
+    let fd1_b_bytes = std::fs::read(&fd1_b_path).unwrap();
+    m.insert_disk_with_protect(1, fd1_b_bytes, Some(fd1_b_path), false)
+        .unwrap();
+    for _ in 0..10 {
+        m.execute_frame(&mut events);
+    }
+
+    type_dir_b(&mut m, &mut events);
+    let after = read_pc98_tvram_ascii(&mut m);
+    assert!(
+        after.contains("COPY2") || after.contains("EMSMNT") || after.contains("FONT"),
+        "Expected dos33-3 files in DIR B: after hot-swap, got:\n{after}"
+    );
+}

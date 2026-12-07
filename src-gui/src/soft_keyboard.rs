@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+use crate::color_map::{
+    HELD_KEYS_AMBER, KEY_CAP_ACTIVE_BG, KEY_CAP_DEFAULT_BG, KEY_CAP_DEFAULT_FG,
+    KEY_CAP_HOLD_LOCKED_BG, KEY_CAP_IDLE_BG, KEY_CAP_IDLE_FG, KEY_CAP_LOCKED_BG,
+    KEY_CAP_ONESHOT_BG, KEY_CAP_PRESSED_BG,
+};
 use crate::keymap::pc98_label_by_scan;
 use eframe::egui::{self, Color32, RichText, Sense, Vec2};
 use qutebee_core::sync_state::{EmuInputEvent, EmuInputKind};
@@ -270,10 +275,7 @@ impl SoftKeyboardState {
             if active_summary.is_empty() {
                 ui.small("Tip: Right-click any key to hold/lock (e.g. HELP before Reset).");
             } else {
-                ui.colored_label(
-                    Color32::from_rgb(245, 200, 90),
-                    format!("Held: {active_summary}"),
-                );
+                ui.colored_label(HELD_KEYS_AMBER, format!("Held: {active_summary}"));
             }
         });
         ui.separator();
@@ -650,20 +652,18 @@ impl SoftKeyboardState {
                 .unwrap_or(ModifierHoldState::Off)
             {
                 ModifierHoldState::Off => (
-                    Color32::from_rgb(56, 60, 68),
-                    Color32::from_rgb(230, 234, 240),
+                    KEY_CAP_DEFAULT_BG,
+                    KEY_CAP_DEFAULT_FG,
                     cap.label.to_string(),
                 ),
                 ModifierHoldState::OneShot => (
-                    Color32::from_rgb(185, 130, 35),
+                    KEY_CAP_ONESHOT_BG,
                     Color32::BLACK,
                     format!("{}*", cap.label),
                 ),
-                ModifierHoldState::Locked => (
-                    Color32::from_rgb(45, 135, 185),
-                    Color32::WHITE,
-                    format!("{}#", cap.label),
-                ),
+                ModifierHoldState::Locked => {
+                    (KEY_CAP_LOCKED_BG, Color32::WHITE, format!("{}#", cap.label))
+                }
             },
             KeyCapKind::LockToggle => {
                 let active = match cap.scan_code {
@@ -672,15 +672,11 @@ impl SoftKeyboardState {
                     _ => false,
                 };
                 if active {
-                    (
-                        Color32::from_rgb(50, 155, 85),
-                        Color32::WHITE,
-                        format!("{}*", cap.label),
-                    )
+                    (KEY_CAP_ACTIVE_BG, Color32::WHITE, format!("{}*", cap.label))
                 } else {
                     (
-                        Color32::from_rgb(56, 60, 68),
-                        Color32::from_rgb(230, 234, 240),
+                        KEY_CAP_DEFAULT_BG,
+                        KEY_CAP_DEFAULT_FG,
                         cap.label.to_string(),
                     )
                 }
@@ -690,22 +686,14 @@ impl SoftKeyboardState {
                 let is_pressed = self.pointer_held.map(|(c, _)| c) == Some(cap.scan_code);
                 if is_locked {
                     (
-                        Color32::from_rgb(190, 80, 60),
+                        KEY_CAP_HOLD_LOCKED_BG,
                         Color32::WHITE,
                         cap.label.to_string(),
                     )
                 } else if is_pressed {
-                    (
-                        Color32::from_rgb(95, 130, 200),
-                        Color32::WHITE,
-                        cap.label.to_string(),
-                    )
+                    (KEY_CAP_PRESSED_BG, Color32::WHITE, cap.label.to_string())
                 } else {
-                    (
-                        Color32::from_rgb(44, 47, 54),
-                        Color32::from_rgb(235, 238, 242),
-                        cap.label.to_string(),
-                    )
+                    (KEY_CAP_IDLE_BG, KEY_CAP_IDLE_FG, cap.label.to_string())
                 }
             }
         }

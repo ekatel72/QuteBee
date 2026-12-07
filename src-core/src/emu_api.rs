@@ -3,7 +3,8 @@ pub use crate::machine::modules::disk::creator::{
 };
 pub use crate::machine::modules::disk::fdc::FddDriveStatus;
 pub use crate::machine::modules::disk::hdd::{
-    HddGeometry, HddImage, HddImageFormat, SasiDriveStatus, SASI_MAX_BYTES,
+    DiskActivityKind, HddGeometry, HddImage, HddImageFormat, HddInterface, SasiDriveStatus,
+    SASI_MAX_BYTES,
 };
 pub use crate::machine::{
     AudioVolumeConfig, CpuModel, ResetKind, PC98_DEFAULT_DIPSW, PC98_DEFAULT_MEMSW,
@@ -149,6 +150,14 @@ impl EmuCore {
 
     pub fn set_audio_volumes(&mut self, volume: AudioVolumeConfig) {
         self.inner.set_audio_volumes(volume);
+    }
+
+    pub fn take_fdd_activity(&mut self) -> [DiskActivityKind; 2] {
+        self.inner.take_fdd_activity()
+    }
+
+    pub fn take_hdd_activity(&mut self) -> [DiskActivityKind; 2] {
+        self.inner.take_hdd_activity()
     }
 }
 

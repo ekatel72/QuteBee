@@ -1,5 +1,6 @@
 mod async_dialog;
 mod cli;
+mod color_map;
 mod config;
 mod cpal_audio;
 mod disk_creator;
@@ -11,13 +12,14 @@ mod soft_keyboard;
 
 use crate::async_dialog::PendingFileDialog;
 use crate::cli::CliOptions;
+use crate::color_map::{RESTART_REQUIRED_WARNING, STATUS_ERROR};
 use crate::config::{ConfigStore, EditableConfig};
 use crate::disk_creator::{CreatedDiskOutcome, DiskCreatorDialog, PostCreateMount};
 use crate::egui_console::{EguiConsole, MenuAction};
 use crate::emulator::{EmuStatusSnapshot, EmulatorRunner, LiveSettingsUpdate};
 use crate::settings_ui::{SettingsUiState, FDD_DIALOG_EXTENSIONS};
 use crate::soft_keyboard::SoftKeyboardState;
-use eframe::egui::{self, Color32};
+use eframe::egui;
 use qutebee_core::emu_api::ResetKind;
 use qutebee_core::speed_control::clamp_clock_mhz;
 use qutebee_core::sync_state::EmuInputEvent;
@@ -511,7 +513,7 @@ impl QuteBeeApp {
         egui::Panel::bottom("launcher_footer").show(ui, |ui| {
             ui.add_space(4.0);
             if let Some(ref err) = self.launcher_error {
-                ui.colored_label(Color32::from_rgb(235, 95, 85), err);
+                ui.colored_label(STATUS_ERROR, err);
                 ui.add_space(4.0);
             }
             ui.horizontal(|ui| {
@@ -582,12 +584,12 @@ impl QuteBeeApp {
                     .requires_restart_vs(&self.running_config);
                 if needs_restart {
                     ui.colored_label(
-                        Color32::from_rgb(230, 185, 90),
+                        RESTART_REQUIRED_WARNING,
                         "Some modified settings require restarting the emulator to take effect.",
                     );
                 }
                 if let Some(ref err) = self.settings_error {
-                    ui.colored_label(Color32::from_rgb(235, 95, 85), err);
+                    ui.colored_label(STATUS_ERROR, err);
                 }
 
                 ui.horizontal(|ui| {
@@ -664,7 +666,7 @@ impl QuteBeeApp {
 
             if let Some(ref err) = self.exit_save_error {
                 ui.add_space(4.0);
-                ui.colored_label(Color32::from_rgb(235, 95, 85), err);
+                ui.colored_label(STATUS_ERROR, err);
             }
 
             ui.add_space(10.0);
@@ -785,6 +787,8 @@ impl eframe::App for QuteBeeApp {
                 for action in actions {
                     self.handle_menu_action(&ctx, action);
                 }
+
+                self.console.draw_status_bar(ui, &status);
 
                 egui::CentralPanel::default().show(ui, |ui| {
                     self.console.draw_screen(ui, !ui_modal_active);

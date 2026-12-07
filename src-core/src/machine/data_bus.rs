@@ -26,7 +26,8 @@ use crate::{
             },
             disk::{
                 fdc::{FddDriveStatus, Pc98Fdc},
-                hdd::{HddError, HddImage, SasiDriveStatus, SASI_SECTOR_SIZE},
+                hdd::{DiskActivityKind, HddError, HddImage, SasiDriveStatus, MAX_HDD_SECTOR_SIZE},
+                ide::{Pc98Ide, IDE_DATA_PORT, IDE_IRQ},
                 sasi::{Pc98Sasi, SASI_BIOS_TRAP_PORT, SASI_DMACH, SASI_IRQ},
             },
             input::pc98_kbd::{Pc98KbdAction, Pc98Keyboard},
@@ -69,6 +70,7 @@ pub struct DataBus {
     pc98_fdc_timer_id: Option<u32>,
     pc98_sasi: Pc98Sasi,
     pc98_sasi_timer_id: Option<u32>,
+    pc98_ide: Pc98Ide,
     pc98_kbd: Pc98Keyboard,
     pc98_kbd_timer_id: Option<u32>,
     pc98_mouse: Pc98Mouse,
@@ -107,6 +109,7 @@ impl DataBus {
             pc98_fdc_timer_id: None,
             pc98_sasi: Pc98Sasi::new(),
             pc98_sasi_timer_id: None,
+            pc98_ide: Pc98Ide::new(),
             pc98_kbd: Pc98Keyboard::new(),
             pc98_kbd_timer_id: None,
             pc98_mouse: Pc98Mouse::new(),
@@ -176,7 +179,10 @@ impl DataBus {
         data: Vec<u8>,
         path: Option<PathBuf>,
     ) -> Result<()> {
-        self.pc98_fdc.insert_disk(drive_num, data, path)
+        self.pc98_fdc.insert_disk(drive_num, data, path)?;
+        self.pc98_fdc.notify_media_change(drive_num);
+        self.sync_pc98_fdc_dreq_and_irq();
+        Ok(())
     }
 
     pub fn pc98_fdc_insert_with_protect(
@@ -187,11 +193,17 @@ impl DataBus {
         force_write_protect: bool,
     ) -> Result<()> {
         self.pc98_fdc
-            .insert_disk_with_protect(drive_num, data, path, force_write_protect)
+            .insert_disk_with_protect(drive_num, data, path, force_write_protect)?;
+        self.pc98_fdc.notify_media_change(drive_num);
+        self.sync_pc98_fdc_dreq_and_irq();
+        Ok(())
     }
 
     pub fn pc98_fdc_eject(&mut self, drive_num: usize) -> Result<()> {
-        self.pc98_fdc.eject_disk(drive_num)
+        self.pc98_fdc.eject_disk(drive_num)?;
+        self.pc98_fdc.notify_media_change(drive_num);
+        self.sync_pc98_fdc_dreq_and_irq();
+        Ok(())
     }
 
     pub fn pc98_fdc_set_write_protected(
@@ -280,6 +292,7 @@ impl DataBus {
             match self.pc98_sasi.drive_geometry(unit) {
                 None => 0x60, // Not Ready
                 Some(geom) => {
+                    let sec_size = geom.sector_size as usize;
                     let calc_pos = || -> std::result::Result<u32, u8> {
                         let dl = dx as u8;
                         let dh = (dx >> 8) as u8;
@@ -292,7 +305,8 @@ impl DataBus {
                                 + (dl as u32);
                             Ok(pos)
                         } else {
-                            let pos = (((dl as u32) << 16) | (cx as u32)) & 0x1F_FFFF;
+                            // Full 24-bit LBA (DL:CX) for >40MB drives; legacy SASI fits within 21 bits.
+                            let pos = ((dl as u32) << 16) | (cx as u32);
                             if pos >= geom.total_sectors {
                                 return Err(0xD0);
                             }
@@ -301,10 +315,21 @@ impl DataBus {
                     };
 
                     match cmd {
-                        0x01 | 0x07 | 0x0F => 0x00,          // Verify / Retract
-                        0x04 => geom.sasi_media_type & 0x07, // Sense
+                        0x01 | 0x07 | 0x0E | 0x0F => 0x00, // Verify / Recalibrate / Mode Set / Retract
+                        0x04 => {
+                            // Sense: AH=84h (New Sense) populates BX=sector_size, CX=cylinders, DH=surfaces, DL=sectors.
+                            if (ah & 0x80) != 0 {
+                                self.write16(stack_addr(0x02), geom.sector_size);
+                                self.write16(stack_addr(0x04), geom.cylinders);
+                                self.write16(
+                                    stack_addr(0x06),
+                                    ((geom.surfaces as u16) << 8) | (geom.sectors as u16),
+                                );
+                            }
+                            geom.sasi_media_type.map(|m| m & 0x07).unwrap_or(0x0F)
+                        }
                         0x05 => {
-                            // Write Data
+                            // Write Data (256B or 512B sectors)
                             match calc_pos() {
                                 Err(e) => e,
                                 Ok(mut pos) => {
@@ -312,19 +337,25 @@ impl DataBus {
                                         if bx == 0 { 0x1_0000usize } else { bx as usize };
                                     let mut addr = ((es as u32) << 4) + (caller_bp as u32);
                                     let mut status = 0x00u8;
-                                    let mut work = [0u8; SASI_SECTOR_SIZE];
+                                    let mut work = [0u8; MAX_HDD_SECTOR_SIZE];
                                     while remain > 0 {
-                                        let r = remain.min(SASI_SECTOR_SIZE);
-                                        if r < SASI_SECTOR_SIZE {
-                                            let _ = self
-                                                .pc98_sasi
-                                                .read_sector_direct(unit, pos, &mut work);
+                                        let r = remain.min(sec_size);
+                                        if r < sec_size {
+                                            let _ = self.pc98_sasi.read_sector_direct(
+                                                unit,
+                                                pos,
+                                                &mut work[..sec_size],
+                                            );
                                         }
                                         for slot in work.iter_mut().take(r) {
                                             *slot = self.read8(addr);
                                             addr = addr.wrapping_add(1);
                                         }
-                                        match self.pc98_sasi.write_sector_direct(unit, pos, &work) {
+                                        match self.pc98_sasi.write_sector_direct(
+                                            unit,
+                                            pos,
+                                            &work[..sec_size],
+                                        ) {
                                             Ok(()) => {
                                                 remain -= r;
                                                 pos = pos.wrapping_add(1);
@@ -352,7 +383,7 @@ impl DataBus {
                             }
                         }
                         0x06 => {
-                            // Read Data
+                            // Read Data (256B or 512B sectors)
                             match calc_pos() {
                                 Err(e) => e,
                                 Ok(mut pos) => {
@@ -360,13 +391,14 @@ impl DataBus {
                                         if bx == 0 { 0x1_0000usize } else { bx as usize };
                                     let mut addr = ((es as u32) << 4) + (caller_bp as u32);
                                     let mut status = 0x00u8;
-                                    let mut work = [0u8; SASI_SECTOR_SIZE];
+                                    let mut work = [0u8; MAX_HDD_SECTOR_SIZE];
                                     while remain > 0 {
-                                        let r = remain.min(SASI_SECTOR_SIZE);
-                                        match self
-                                            .pc98_sasi
-                                            .read_sector_direct(unit, pos, &mut work)
-                                        {
+                                        let r = remain.min(sec_size);
+                                        match self.pc98_sasi.read_sector_direct(
+                                            unit,
+                                            pos,
+                                            &mut work[..sec_size],
+                                        ) {
                                             Ok(()) => {
                                                 for &b in work.iter().take(r) {
                                                     self.write8(addr, b);
@@ -547,7 +579,15 @@ impl DataBus {
                 .mount_file(1, hd1)
                 .expect("Failed to mount PC-98 hd1 (SASI #1) image");
         }
-        if let Some(sasi_rom) = config.pc98.sasi_rom_data.as_deref() {
+        if self.pc98_sasi.has_extended_or_ide_drive() {
+            if config.pc98.sasi_rom_data.is_some() {
+                log::warn!(
+                    "Mounted HDD exceeds legacy SASI (<=40MB, 256B/sec); \
+                     using built-in extended INT 1Bh BIOS stub instead of external sasi.rom"
+                );
+            }
+            self.mem_map.set_pc98_default_sasi_rom();
+        } else if let Some(sasi_rom) = config.pc98.sasi_rom_data.as_deref() {
             self.mem_map.set_pc98_sasi_rom(sasi_rom);
         } else if self.pc98_sasi.has_any_drive() {
             self.mem_map.set_pc98_default_sasi_rom();
@@ -682,6 +722,12 @@ impl DataBus {
             None,
             Some(PortsCalleeId::Pc98SasiBiosTrapWrite),
         );
+        // --- PC-98 IDE HDD (0x0430/0x0432, 0x0640-0x064E, 0x074C/0x074E, IRQ 9) ---
+        self.ports.register_ports(
+            Pc98Ide::PC98_PORTS,
+            Some(PortsCalleeId::Pc98IdeRead),
+            Some(PortsCalleeId::Pc98IdeWrite),
+        );
 
         // --- PC-9801-86 Sound Board (YM2608 OPNA + 86PCM + Sound ROM) ---
         self.pc98_sound86_enabled = config.pc98.enable_sound86;
@@ -743,6 +789,7 @@ impl DataBus {
         self.pc98_mouse.reset();
         self.pc98_fdc.reset();
         self.pc98_sasi.reset();
+        self.pc98_ide.reset();
         self.reset_pcspeaker_state();
         self.register_pc98_base_timers();
 
@@ -1007,6 +1054,13 @@ impl DataBus {
                     self.sync_pc98_sasi_dreq_and_irq();
                     return val;
                 }
+                PortsCalleeId::Pc98IdeRead => {
+                    let val = self.pc98_ide.read_port_u8(portnum, &mut self.pc98_sasi);
+                    if self.pc98_ide.take_irq_request() {
+                        self.pic_pc98.doirq(IDE_IRQ);
+                    }
+                    return val;
+                }
                 PortsCalleeId::Pc98Sound86Read => {
                     return self.pc98_sound86.read_port(
                         portnum,
@@ -1021,6 +1075,13 @@ impl DataBus {
     }
 
     pub fn read_port_u16(&mut self, portnum: u16) -> u16 {
+        if portnum == IDE_DATA_PORT {
+            let val = self.pc98_ide.read_data_u16(&mut self.pc98_sasi);
+            if self.pc98_ide.take_irq_request() {
+                self.pic_pc98.doirq(IDE_IRQ);
+            }
+            return val;
+        }
         let lo = self.read_port_u8(portnum) as u16;
         lo | ((self.read_port_u8(portnum.wrapping_add(1)) as u16) << 8)
     }
@@ -1155,6 +1216,13 @@ impl DataBus {
                     self.pc98_sasi.write_port(portnum, value);
                     self.pump_pc98_sasi_dma();
                 }
+                PortsCalleeId::Pc98IdeWrite => {
+                    self.pc98_ide
+                        .write_port_u8(portnum, value, &mut self.pc98_sasi);
+                    if self.pc98_ide.take_irq_request() {
+                        self.pic_pc98.doirq(IDE_IRQ);
+                    }
+                }
                 PortsCalleeId::Pc98SasiBiosTrapWrite => {
                     self.pc98_sasi.write_bios_trap_port(value);
                 }
@@ -1178,6 +1246,13 @@ impl DataBus {
     }
 
     pub fn write_port_u16(&mut self, portnum: u16, value: u16) {
+        if portnum == IDE_DATA_PORT {
+            self.pc98_ide.write_data_u16(value, &mut self.pc98_sasi);
+            if self.pc98_ide.take_irq_request() {
+                self.pic_pc98.doirq(IDE_IRQ);
+            }
+            return;
+        }
         if (portnum & 0xFFF1) == 0x04A0 {
             #[cfg(debug_assertions)]
             if self.debug_io_profiling {
@@ -1241,6 +1316,14 @@ impl DataBus {
     pub fn pc98_key_event(&mut self, scan_code: u8, pressed: bool) {
         let action = self.pc98_kbd.key_event(scan_code, pressed);
         self.apply_pc98_kbd_action(action);
+    }
+
+    pub fn take_pc98_fdd_activity(&mut self) -> [DiskActivityKind; 2] {
+        self.pc98_fdc.take_activity()
+    }
+
+    pub fn take_pc98_hdd_activity(&mut self) -> [DiskActivityKind; 2] {
+        self.pc98_sasi.take_activity()
     }
 
     fn read_dma_u8(&mut self, addr24: u32) -> u8 {

@@ -9,7 +9,7 @@ use super::{
     AudioVolumeConfig, Machine, ResetKind,
 };
 use crate::{
-    machine::cpu::BYTE_REG_TABLE,
+    machine::{cpu::BYTE_REG_TABLE, modules::disk::hdd::DiskActivityKind},
     sync_state::{EmuInputEvent, EmuInputKind},
     types::TimerCalleeId,
 };
@@ -134,6 +134,14 @@ impl Machine {
 
     pub fn set_audio_volumes(&mut self, volume: AudioVolumeConfig) {
         self.data_bus.set_audio_volumes(volume);
+    }
+
+    pub fn take_fdd_activity(&mut self) -> [DiskActivityKind; 2] {
+        self.data_bus.take_pc98_fdd_activity()
+    }
+
+    pub fn take_hdd_activity(&mut self) -> [DiskActivityKind; 2] {
+        self.data_bus.take_pc98_hdd_activity()
     }
 
     fn execute_cpu(&mut self, input_events: &mut VecDeque<EmuInputEvent>) {

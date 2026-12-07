@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+use crate::color_map::{
+    LED_IDLE_ABSENT_FILL, LED_IDLE_ABSENT_STROKE, LED_IDLE_PRESENT_FILL, LED_IDLE_PRESENT_STROKE,
+    LED_READ_FILL, LED_READ_STROKE, LED_WRITE_FILL, LED_WRITE_STROKE, STATUS_ERROR,
+};
 use crate::emulator::EmuStatusSnapshot;
 use crate::keymap::KeyMapConfig;
 use crate::settings_ui::CLOCK_PRESETS_MHZ;
 use eframe::egui::{
     self, Color32, ColorImage, PointerButton, Pos2, Rect, TextureHandle, TextureOptions, Vec2,
 };
-use qutebee_core::emu_api::{FddDriveStatus, SasiDriveStatus};
+use qutebee_core::emu_api::{DiskActivityKind, FddDriveStatus, SasiDriveStatus};
 use qutebee_core::sync_state::{EmuInputEvent, EmuInputKind, FrameBuffer};
 use qutebee_core::types::{format_ext_mem_label, PC98_CLOCK_MAX_MHZ, PC98_CLOCK_MIN_MHZ};
 use std::time::Instant;
@@ -19,6 +23,7 @@ const FPS_WINDOW: usize = 30;
 const MOUSE_REL_MIN: f32 = -128.0;
 const MOUSE_REL_MAX: f32 = 127.0;
 const DEFAULT_MOUSE_SENSITIVITY: f32 = 0.55;
+const STATUS_BAR_ID: &str = "status_bar";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum MenuAction {
@@ -199,7 +204,7 @@ impl EguiConsole {
             if let Some(ref err) = status.last_error {
                 ui.separator();
                 ui.horizontal(|ui| {
-                    ui.colored_label(Color32::from_rgb(235, 95, 85), err);
+                    ui.colored_label(STATUS_ERROR, err);
                     if ui.small_button("Dismiss").clicked() {
                         actions.push(MenuAction::DismissError);
                     }
@@ -468,6 +473,54 @@ impl EguiConsole {
         }
     }
 
+    pub fn draw_status_bar(&self, ui: &mut egui::Ui, status: &EmuStatusSnapshot) {
+        egui::Panel::bottom(STATUS_BAR_ID)
+            .resizable(false)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    Self::draw_drive_led(
+                        ui,
+                        "FDD1",
+                        status.fdd[0].inserted,
+                        status.fdd_activity[0],
+                        Self::fdd_tooltip("FDD1 (A:)", &status.fdd[0], status.fdd_activity[0]),
+                    );
+                    Self::draw_drive_led(
+                        ui,
+                        "FDD2",
+                        status.fdd[1].inserted,
+                        status.fdd_activity[1],
+                        Self::fdd_tooltip("FDD2 (B:)", &status.fdd[1], status.fdd_activity[1]),
+                    );
+                    ui.separator();
+                    Self::draw_drive_led(
+                        ui,
+                        "HDD1",
+                        status.hdd[0].mounted,
+                        status.hdd_activity[0],
+                        Self::hdd_tooltip("HDD1 (#0)", &status.hdd[0], status.hdd_activity[0]),
+                    );
+                    Self::draw_drive_led(
+                        ui,
+                        "HDD2",
+                        status.hdd[1].mounted,
+                        status.hdd_activity[1],
+                        Self::hdd_tooltip("HDD2 (#1)", &status.hdd[1], status.hdd_activity[1]),
+                    );
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let hint = if self.grabbed {
+                            "Mouse Captured (Ctrl+Alt or Middle Click to release)"
+                        } else {
+                            "Click screen to capture mouse"
+                        };
+                        ui.small(hint);
+                    });
+                });
+            });
+    }
+
     pub fn grabbed(&self) -> bool {
         self.grabbed
     }
@@ -559,7 +612,7 @@ impl EguiConsole {
     fn draw_hdd_menu(ui: &mut egui::Ui, hdd: &[SasiDriveStatus; 2], actions: &mut Vec<MenuAction>) {
         ui.menu_button("HDD", |ui| {
             for (unit, info) in hdd.iter().enumerate() {
-                let title = format!("HDD{} (SASI #{unit})", unit + 1);
+                let title = format!("HDD{} (#{unit})", unit + 1);
                 let detail = match (info.path.as_ref(), info.geometry) {
                     (Some(path), Some(geom)) => {
                         let name = path
@@ -569,9 +622,10 @@ impl EguiConsole {
                         let dirty_mark = if info.dirty { " *" } else { "" };
                         let ro_mark = if info.write_protected { " [RO]" } else { "" };
                         format!(
-                            "{title}: {name}{dirty_mark}{ro_mark} ({} {})",
+                            "{title}: {name}{dirty_mark}{ro_mark} ({} {} {})",
+                            geom.interface.label(),
                             geom.format.label(),
-                            geom.sasi_label()
+                            geom.capacity_label()
                         )
                     }
                     _ => format!("{title}: (Not mounted)"),
@@ -596,5 +650,91 @@ impl EguiConsole {
                 actions.push(MenuAction::OpenSettings);
             }
         });
+    }
+
+    fn draw_drive_led(
+        ui: &mut egui::Ui,
+        label: &str,
+        present: bool,
+        activity: DiskActivityKind,
+        tooltip: String,
+    ) {
+        let resp = ui
+            .horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.small(format!("{label}:"));
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(10.0, 10.0), egui::Sense::hover());
+                let (fill, stroke) = match (present, activity) {
+                    (_, DiskActivityKind::Write) => (LED_WRITE_FILL, LED_WRITE_STROKE),
+                    (_, DiskActivityKind::Read) => (LED_READ_FILL, LED_READ_STROKE),
+                    (true, DiskActivityKind::Idle) => {
+                        (LED_IDLE_PRESENT_FILL, LED_IDLE_PRESENT_STROKE)
+                    }
+                    (false, DiskActivityKind::Idle) => {
+                        (LED_IDLE_ABSENT_FILL, LED_IDLE_ABSENT_STROKE)
+                    }
+                };
+                ui.painter().rect(
+                    rect,
+                    2.0,
+                    fill,
+                    egui::Stroke::new(1.0, stroke),
+                    egui::StrokeKind::Inside,
+                );
+            })
+            .response;
+        resp.on_hover_text(tooltip);
+    }
+
+    fn fdd_tooltip(title: &str, info: &FddDriveStatus, act: DiskActivityKind) -> String {
+        let state = match act {
+            DiskActivityKind::Idle => {
+                if info.inserted {
+                    "Idle"
+                } else {
+                    "Empty"
+                }
+            }
+            DiskActivityKind::Read => "Reading",
+            DiskActivityKind::Write => "Writing",
+        };
+        match info
+            .path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+        {
+            Some(name) => format!("{title}: {name} [{state}]"),
+            None => format!("{title}: [{state}]"),
+        }
+    }
+
+    fn hdd_tooltip(title: &str, info: &SasiDriveStatus, act: DiskActivityKind) -> String {
+        let state = match act {
+            DiskActivityKind::Idle => {
+                if info.mounted {
+                    "Idle"
+                } else {
+                    "Not mounted"
+                }
+            }
+            DiskActivityKind::Read => "Reading",
+            DiskActivityKind::Write => "Writing",
+        };
+        match (
+            info.path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str()),
+            info.geometry,
+        ) {
+            (Some(name), Some(geom)) => format!(
+                "{title}: {name} ({} {} {}) [{state}]",
+                geom.interface.label(),
+                geom.format.label(),
+                geom.capacity_label()
+            ),
+            _ => format!("{title}: [{state}]"),
+        }
     }
 }

@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 use crate::async_dialog::PendingFileDialog;
+use crate::color_map::{
+    CAPTURE_PROMPT_AMBER, CUSTOM_BINDING_BLUE, DUPLICATE_KEYMAP_WARNING, INACTIVE_HINT_GRAY,
+    RESTART_REQUIRED_WARNING, STATUS_ERROR, STATUS_OK,
+};
 use crate::config::{ConfigStore, EditableConfig};
 use crate::keymap::{KeyMapConfig, Pc98KeyCategory, PC98_KEY_CATALOG};
-use eframe::egui::{self, Color32};
+use eframe::egui;
 use qutebee_core::emu_api::{
     AudioVolumeConfig, CpuModel, HddGeometry, HddImage, PC98_DEFAULT_DIPSW, PC98_DEFAULT_MEMSW,
 };
@@ -15,8 +19,9 @@ use std::path::{Path, PathBuf};
 
 /// PC-98 FDD image extensions.
 pub const FDD_DIALOG_EXTENSIONS: &[&str] = &[
-    "fdi", "FDI", "d88", "D88", "hdm", "HDM", "flp", "FLP", "bin", "BIN", "img", "IMG", "nfd",
-    "NFD", "dcu", "DCU", "dcp", "DCP", "dip", "DIP",
+    "fdi", "FDI", "d88", "D88", "d98", "D98", "hdm", "HDM", "flp", "FLP", "bin", "BIN", "img",
+    "IMG", "nfd", "NFD", "dcu", "DCU", "dcp", "DCP", "dip", "DIP", "fdd", "FDD", "fix", "FIX",
+    "fim", "FIM", "tfd", "TFD", "dsk", "DSK", "2hd", "2HD", "hd5", "HD5", "hdb", "HDB",
 ];
 /// SASI (<=40MB) PC-98 HDD image extensions.
 pub const HDD_DIALOG_EXTENSIONS: &[&str] = &[
@@ -253,7 +258,7 @@ impl SettingsUiState {
         ui.heading("CPU Model");
         if is_running {
             ui.colored_label(
-                Color32::from_rgb(230, 185, 90),
+                RESTART_REQUIRED_WARNING,
                 "Changing the CPU model requires restarting the emulator (use 'Apply & Restart').",
             );
         }
@@ -280,13 +285,13 @@ impl SettingsUiState {
         let is_i286 = cfg.machine.pc98.cpu == CpuModel::I286;
         if is_running {
             ui.colored_label(
-                Color32::from_rgb(230, 185, 90),
+                RESTART_REQUIRED_WARNING,
                 "Changing extended memory requires restarting the emulator (use 'Apply & Restart').",
             );
         }
         if !is_i286 {
             ui.colored_label(
-                Color32::from_rgb(175, 175, 175),
+                INACTIVE_HINT_GRAY,
                 "Extended memory (>1MB) is only active when Intel 80286 is selected.",
             );
         }
@@ -405,10 +410,81 @@ impl SettingsUiState {
         cfg: &mut EditableConfig,
         is_running: bool,
     ) {
+        ui.add_space(12.0);
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.heading("Floppy Disk Images (FDD)");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Create Blank Disk Image (*.img)...").clicked() {
+                    self.create_disk_requested = true;
+                }
+            });
+        });
+        ui.small(
+            "Supported formats: FDI, D88/D98, NFD (R0/R1), FDD (VFD), FIX, FIM, DCU/DCP, DIP, \
+             HDM, FLP, BIN, IMG, TFD, DSK, 2HD (raw), HD5, HDB.",
+        );
+        if is_running {
+            ui.small("FDD image and write-protect changes applied here take effect immediately.");
+        }
+        ui.add_space(4.0);
+
+        self.draw_fdd_row(
+            ui,
+            config_path,
+            "FDD1 (A:)",
+            &mut cfg.machine.pc98.fd0,
+            &mut cfg.machine.pc98.fd0_write_protect,
+            SettingsDialogTarget::Fd0,
+            "Select FDD1 (A:) Image",
+        );
+        self.draw_fdd_row(
+            ui,
+            config_path,
+            "FDD2 (B:)",
+            &mut cfg.machine.pc98.fd1,
+            &mut cfg.machine.pc98.fd1_write_protect,
+            SettingsDialogTarget::Fd1,
+            "Select FDD2 (B:) Image",
+        );
+
+        ui.add_space(12.0);
+        ui.separator();
+        ui.heading("Hard Disk Images (SASI <=40MB / IDE >40MB..=2GB)");
+        ui.small(
+            "Supported formats: HDI, NHD, THD, VHD/HDD, IMG (SASI 256B/sec or IDE 256B/512B/sec up to 2GB).",
+        );
+        if is_running {
+            ui.colored_label(
+                RESTART_REQUIRED_WARNING,
+                "Changing HDD images requires restarting the emulator (use 'Apply & Restart').",
+            );
+        }
+        ui.add_space(4.0);
+
+        self.draw_hdd_row(
+            ui,
+            config_path,
+            0,
+            "HDD1 (SASI #0)",
+            &mut cfg.machine.pc98.hd0,
+            SettingsDialogTarget::Hd0,
+            "Select HDD1 (SASI #0) Image",
+        );
+        self.draw_hdd_row(
+            ui,
+            config_path,
+            1,
+            "HDD2 (SASI #1)",
+            &mut cfg.machine.pc98.hd1,
+            SettingsDialogTarget::Hd1,
+            "Select HDD2 (SASI #1) Image",
+        );
+
         ui.heading("PC-9801 ROM Images");
         if is_running {
             ui.colored_label(
-                Color32::from_rgb(230, 185, 90),
+                RESTART_REQUIRED_WARNING,
                 "Changing ROM paths requires restarting the emulator (use 'Apply & Restart').",
             );
         }
@@ -469,74 +545,6 @@ impl SettingsUiState {
             ROM_DIALOG_EXTENSIONS,
             false,
         );
-
-        ui.add_space(12.0);
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.heading("Floppy Disk Images (FDD)");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Create Blank Disk Image (*.img)...").clicked() {
-                    self.create_disk_requested = true;
-                }
-            });
-        });
-        ui.small("Supported formats: FDI, D88, HDM, FLP, BIN, IMG, NFD (R0/R1), DCU, DIP.");
-        if is_running {
-            ui.small("FDD image and write-protect changes applied here take effect immediately.");
-        }
-        ui.add_space(4.0);
-
-        self.draw_fdd_row(
-            ui,
-            config_path,
-            "FDD1 (A:)",
-            &mut cfg.machine.pc98.fd0,
-            &mut cfg.machine.pc98.fd0_write_protect,
-            SettingsDialogTarget::Fd0,
-            "Select FDD1 (A:) Image",
-        );
-        self.draw_fdd_row(
-            ui,
-            config_path,
-            "FDD2 (B:)",
-            &mut cfg.machine.pc98.fd1,
-            &mut cfg.machine.pc98.fd1_write_protect,
-            SettingsDialogTarget::Fd1,
-            "Select FDD2 (B:) Image",
-        );
-
-        ui.add_space(12.0);
-        ui.separator();
-        ui.heading("Hard Disk Images (SASI HDD, up to 40MB)");
-        ui.small(
-            "Supported SASI (256B/sector, 5/10/15/20/30/40MB) formats: HDI, IMG, NHD, THD, VHD.",
-        );
-        if is_running {
-            ui.colored_label(
-                Color32::from_rgb(230, 185, 90),
-                "Changing HDD images requires restarting the emulator (use 'Apply & Restart').",
-            );
-        }
-        ui.add_space(4.0);
-
-        self.draw_hdd_row(
-            ui,
-            config_path,
-            0,
-            "HDD1 (SASI #0)",
-            &mut cfg.machine.pc98.hd0,
-            SettingsDialogTarget::Hd0,
-            "Select HDD1 (SASI #0) Image",
-        );
-        self.draw_hdd_row(
-            ui,
-            config_path,
-            1,
-            "HDD2 (SASI #1)",
-            &mut cfg.machine.pc98.hd1,
-            SettingsDialogTarget::Hd1,
-            "Select HDD2 (SASI #1) Image",
-        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -558,14 +566,14 @@ impl SettingsUiState {
                 Some(entry) => {
                     let resolved = ConfigStore::resolve_entry_path(config_path, entry);
                     if resolved.is_file() {
-                        ui.colored_label(Color32::from_rgb(110, 200, 120), "[OK]");
+                        ui.colored_label(STATUS_OK, "[OK]");
                     } else {
-                        ui.colored_label(Color32::from_rgb(235, 95, 85), "[Missing]")
+                        ui.colored_label(STATUS_ERROR, "[Missing]")
                             .on_hover_text(format!("Not found: {}", resolved.display()));
                     }
                 }
                 None if required => {
-                    ui.colored_label(Color32::from_rgb(235, 95, 85), "[Required]");
+                    ui.colored_label(STATUS_ERROR, "[Required]");
                 }
                 None => {
                     ui.small("(None)");
@@ -683,7 +691,7 @@ impl SettingsUiState {
                     .as_ref()
                     .is_none_or(|(cached_path, _)| cached_path != &resolved);
                 if needs_probe {
-                    let res = HddImage::probe_sasi(&resolved).map_err(|e| format!("{e}"));
+                    let res = HddImage::probe(&resolved).map_err(|e| format!("{e}"));
                     self.hdd_probe_cache[unit] = Some((resolved.clone(), res));
                 }
                 if let Some((_, ref probe_res)) = self.hdd_probe_cache[unit] {
@@ -692,11 +700,12 @@ impl SettingsUiState {
                         match probe_res {
                             Ok(geom) => {
                                 ui.colored_label(
-                                    Color32::from_rgb(110, 200, 120),
+                                    STATUS_OK,
                                     format!(
-                                        "SASI OK: {} {} ({}C x {}H x {}S x {}B)",
+                                        "{} OK: {} {} ({}C x {}H x {}S x {}B)",
+                                        geom.interface.label(),
                                         geom.format.label(),
-                                        geom.sasi_label(),
+                                        geom.capacity_label(),
                                         geom.cylinders,
                                         geom.surfaces,
                                         geom.sectors,
@@ -705,10 +714,7 @@ impl SettingsUiState {
                                 );
                             }
                             Err(err) => {
-                                ui.colored_label(
-                                    Color32::from_rgb(235, 95, 85),
-                                    format!("SASI incompatible: {err}"),
-                                );
+                                ui.colored_label(STATUS_ERROR, format!("HDD incompatible: {err}"));
                             }
                         }
                     });
@@ -865,7 +871,7 @@ impl SettingsUiState {
         ui.heading("PC-9801-86 Sound Board (YM2608 OPNA + 86PCM)");
         if is_running {
             ui.colored_label(
-                Color32::from_rgb(230, 185, 90),
+                RESTART_REQUIRED_WARNING,
                 "Changing Sound86 enable/IRQ/ADPCM requires restarting the emulator ('Apply & Restart').",
             );
         }
@@ -980,9 +986,9 @@ impl SettingsUiState {
                     let resolved = ConfigStore::resolve_entry_path(config_path, entry);
                     ui.monospace(entry);
                     if resolved.is_file() {
-                        ui.colored_label(Color32::from_rgb(110, 200, 120), "[OK]");
+                        ui.colored_label(STATUS_OK, "[OK]");
                     } else {
-                        ui.colored_label(Color32::from_rgb(235, 95, 85), "[Missing]")
+                        ui.colored_label(STATUS_ERROR, "[Missing]")
                             .on_hover_text(format!("Not found: {}", resolved.display()));
                     }
                 }
@@ -1053,11 +1059,7 @@ impl SettingsUiState {
         });
 
         if let Some((is_err, ref msg)) = self.keymap_status {
-            let color = if is_err {
-                Color32::from_rgb(235, 95, 85)
-            } else {
-                Color32::from_rgb(110, 200, 120)
-            };
+            let color = if is_err { STATUS_ERROR } else { STATUS_OK };
             ui.colored_label(color, msg);
         }
 
@@ -1071,7 +1073,7 @@ impl SettingsUiState {
                 .collect::<Vec<_>>()
                 .join("; ");
             ui.colored_label(
-                Color32::from_rgb(235, 180, 75),
+                DUPLICATE_KEYMAP_WARNING,
                 format!("Duplicate host key bindings detected: {details}"),
             );
         }
@@ -1171,14 +1173,14 @@ impl SettingsUiState {
                     let is_capturing = self.capturing_pc98_id == Some(def.id);
 
                     if is_custom {
-                        ui.colored_label(Color32::from_rgb(130, 200, 255), def.label);
+                        ui.colored_label(CUSTOM_BINDING_BLUE, def.label);
                     } else {
                         ui.label(def.label);
                     }
                     ui.monospace(format!("0x{:02X}", def.scan_code));
 
                     if is_capturing {
-                        ui.colored_label(Color32::from_rgb(245, 200, 80), "Press any host key...");
+                        ui.colored_label(CAPTURE_PROMPT_AMBER, "Press any host key...");
                     } else if has_binding {
                         ui.small(&bound_text);
                     } else {

@@ -45,6 +45,12 @@ pub enum DiskImageKind {
     SasiHdd20Mb, // 20MB (310C x 8H x 33S x 256B = 20,951,040 B)
     SasiHdd30Mb, // 30MB (615C x 6H x 33S x 256B = 31,173,120 B)
     SasiHdd40Mb, // 40MB (615C x 8H x 33S x 256B = 41,564,160 B)
+    // --- IDE HDD (*.img, 512B/sector, >40MB) ---
+    IdeHdd64Mb,  // 64MB  (256C x 16H x 32S x 512B = 67,108,864 B)
+    IdeHdd128Mb, // 128MB (512C x 16H x 32S x 512B = 134,217,728 B)
+    IdeHdd256Mb, // 256MB (1024C x 16H x 32S x 512B = 268,435,456 B)
+    IdeHdd512Mb, // 512MB (2048C x 16H x 32S x 512B = 536,870,912 B)
+    IdeHdd1Gb,   // 1GB   (4096C x 16H x 32S x 512B = 1,073,741,824 B)
 }
 
 impl DiskImageKind {
@@ -58,6 +64,14 @@ impl DiskImageKind {
         Self::SasiHdd20Mb,
         Self::SasiHdd30Mb,
         Self::SasiHdd40Mb,
+    ];
+
+    pub const IDE_HDD_PRESETS: &'static [Self] = &[
+        Self::IdeHdd64Mb,
+        Self::IdeHdd128Mb,
+        Self::IdeHdd256Mb,
+        Self::IdeHdd512Mb,
+        Self::IdeHdd1Gb,
     ];
 
     pub const fn is_floppy(self) -> bool {
@@ -78,6 +92,11 @@ impl DiskImageKind {
             Self::SasiHdd20Mb => 310 * 8 * 33 * 256,
             Self::SasiHdd30Mb => 615 * 6 * 33 * 256,
             Self::SasiHdd40Mb => 615 * 8 * 33 * 256,
+            Self::IdeHdd64Mb => 256 * 16 * 32 * 512,
+            Self::IdeHdd128Mb => 512 * 16 * 32 * 512,
+            Self::IdeHdd256Mb => 1024 * 16 * 32 * 512,
+            Self::IdeHdd512Mb => 2048 * 16 * 32 * 512,
+            Self::IdeHdd1Gb => 4096 * 16 * 32 * 512,
         }
     }
 
@@ -92,6 +111,11 @@ impl DiskImageKind {
             Self::SasiHdd20Mb => "SASI 20MB",
             Self::SasiHdd30Mb => "SASI 30MB",
             Self::SasiHdd40Mb => "SASI 40MB (SASI Max)",
+            Self::IdeHdd64Mb => "IDE 64MB",
+            Self::IdeHdd128Mb => "IDE 128MB",
+            Self::IdeHdd256Mb => "IDE 256MB",
+            Self::IdeHdd512Mb => "IDE 512MB",
+            Self::IdeHdd1Gb => "IDE 1GB",
         }
     }
 
@@ -106,6 +130,11 @@ impl DiskImageKind {
             Self::SasiHdd20Mb => "310C x 8H x 33S x 256B (20,951,040 bytes)",
             Self::SasiHdd30Mb => "615C x 6H x 33S x 256B (31,173,120 bytes)",
             Self::SasiHdd40Mb => "615C x 8H x 33S x 256B (41,564,160 bytes)",
+            Self::IdeHdd64Mb => "256C x 16H x 32S x 512B (67,108,864 bytes)",
+            Self::IdeHdd128Mb => "512C x 16H x 32S x 512B (134,217,728 bytes)",
+            Self::IdeHdd256Mb => "1024C x 16H x 32S x 512B (268,435,456 bytes)",
+            Self::IdeHdd512Mb => "2048C x 16H x 32S x 512B (536,870,912 bytes)",
+            Self::IdeHdd1Gb => "4096C x 16H x 32S x 512B (1,073,741,824 bytes)",
         }
     }
 
@@ -120,6 +149,11 @@ impl DiskImageKind {
             Self::SasiHdd20Mb => "sasi_20mb.img",
             Self::SasiHdd30Mb => "sasi_30mb.img",
             Self::SasiHdd40Mb => "sasi_40mb.img",
+            Self::IdeHdd64Mb => "ide_64mb.img",
+            Self::IdeHdd128Mb => "ide_128mb.img",
+            Self::IdeHdd256Mb => "ide_256mb.img",
+            Self::IdeHdd512Mb => "ide_512mb.img",
+            Self::IdeHdd1Gb => "ide_1gb.img",
         }
     }
 }
@@ -137,6 +171,11 @@ pub fn create_raw_disk_image(path: &Path, kind: DiskImageKind, fill: DiskInitFil
     let write_res = (|| -> Result<()> {
         let file = File::create(&tmp)
             .with_context(|| format!("Failed to create temp image: {}", tmp.display()))?;
+        if fill == DiskInitFill::Zero {
+            file.set_len(kind.total_bytes())?;
+            file.sync_data()?;
+            return Ok(());
+        }
         let mut writer = BufWriter::new(file);
         let chunk = vec![fill.byte(); WRITE_CHUNK_SIZE];
         let mut remaining = kind.total_bytes();
@@ -204,8 +243,31 @@ mod tests {
         create_raw_disk_image(&path, DiskImageKind::SasiHdd5Mb, DiskInitFill::Zero).unwrap();
         let mut hdd = HddImage::open_sasi(&path).unwrap();
         assert_eq!(hdd.geometry().format, HddImageFormat::RawImg);
-        assert_eq!(hdd.geometry().sasi_media_type, 0);
+        assert_eq!(hdd.geometry().sasi_media_type, Some(0));
         let mut sec = [0xFFu8; 256];
+        hdd.read_sector(0, &mut sec).unwrap();
+        assert!(sec.iter().all(|&b| b == 0x00));
+        drop(hdd);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn create_blank_ide_64mb_and_load_back() {
+        use crate::machine::modules::disk::hdd::HddInterface;
+
+        let path =
+            generate_temp_path_in(&std::env::temp_dir(), "create_ide_test").with_extension("img");
+        create_raw_disk_image(&path, DiskImageKind::IdeHdd64Mb, DiskInitFill::Zero).unwrap();
+        let mut hdd = HddImage::open(&path).unwrap();
+        let geom = hdd.geometry();
+        assert_eq!(geom.format, HddImageFormat::RawImg);
+        assert_eq!(geom.interface, HddInterface::Ide);
+        assert_eq!(geom.sector_size, 512);
+        assert_eq!(geom.cylinders, 256);
+        assert_eq!(geom.surfaces, 16);
+        assert_eq!(geom.sectors, 32);
+        assert_eq!(geom.sasi_media_type, None);
+        let mut sec = [0xFFu8; 512];
         hdd.read_sector(0, &mut sec).unwrap();
         assert!(sec.iter().all(|&b| b == 0x00));
         drop(hdd);

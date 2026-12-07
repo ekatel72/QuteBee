@@ -2,11 +2,14 @@
 //
 // PC-9801 Floppy Disk Image loader/writer supporting formats:
 // - FDI (Anex86 4096B header)
-// - D88 (generic track/sector container)
+// - D88 / D98 (generic track/sector container)
 // - NFD (T98-Next Revision 0 & Revision 1)
+// - FDD (Virtual98 VFD1.00 / VFD1.01 50,172B header + sector map + fill-byte)
+// - FIX (WESTSIDE WIZARD V5 .W3M/.W4M/.W5M track command container)
+// - FIM (WESTSIDE WIZARD V4/V5 256B header + sequential tracks)
 // - DCU / DCP (Disk Copy Utility 162B header, full/sparse/HDB)
 // - DIP (raw or 256B header auto-detected)
-// - HDM / FLP / BIN / IMG (raw sector images, size-detected)
+// - HDM / FLP / BIN / IMG / TFD / DSK / 2HD (raw) / HD5 / HDB (raw sector images, size-detected)
 //
 // Format layouts referenced from NP2 (`fdd/fdd_d88.c`, `fdd/fdd_xdf.c`) and
 // MAME (`src/lib/formats/nfd_dsk.cpp`, `dcp_dsk.cpp`, `dip_dsk.cpp`, `pc98_dsk.cpp`).
@@ -28,6 +31,18 @@ const NFD_R0_SECTORS_PER_TRACK: usize = 26;
 
 const DCU_HEADER_SIZE: usize = 0xA2; // 162 bytes
 const DIP_HEADER_SIZE: usize = 0x100; // 256 bytes
+const FIM_HEADER_SIZE: usize = 0x100; // 256 bytes
+
+const VFD_HEADER_SIZE: usize = 0xC3FC; // 50,172 bytes
+const VFD_MAP_OFFSET: usize = 0xDC;
+const VFD_MAX_TRACKS: usize = 160;
+const VFD_SECTORS_PER_TRACK: usize = 26;
+const VFD_ENTRY_SIZE: usize = 12;
+
+const FIX_HEADER_MIN: usize = 0x502; // 256B header + 256 * 4B track table + 0xFFFF sentinel
+const FIX_TRACK_DESC_SIZE: usize = 292;
+const FIX_SEC_ENTRY_SIZE: usize = 32;
+const FIX_CMD_PREFIX: &[u8; 6] = &[0x02, 0x00, 0x00, 0x00, 0x02, 0x00];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiskMediaType {
@@ -64,6 +79,10 @@ struct TrackSectorEntry {
     status: u8,
     data_offset: usize,
     data_size: usize,
+    /// For Virtual98 `.FDD` (`VFD1.00`/`VFD1.01`) fill-byte sectors (`data_offset == 0xFFFFFFFF`).
+    fill_byte: Option<u8>,
+    /// Offset of the 12-byte VFD sector map entry in `self.data` so writes can update or materialize it.
+    vfd_entry_offset: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -191,6 +210,8 @@ fn build_hdb_tracks(
                 status: 0,
                 data_offset: cursor,
                 data_size: sec_size,
+                fill_byte: None,
+                vfd_entry_offset: None,
             });
             cursor += sec_size;
         }
@@ -208,7 +229,13 @@ impl FloppyDiskImage {
         if let Some(img) = Self::try_parse_nfd(&data, path.clone()) {
             return Ok(img);
         }
+        if let Some(img) = Self::try_parse_vfd(&data, path.clone()) {
+            return Ok(img);
+        }
         if let Some(img) = Self::try_parse_fdi(&data, path.clone()) {
+            return Ok(img);
+        }
+        if let Some(img) = Self::try_parse_fix(&data, path.clone()) {
             return Ok(img);
         }
         if let Some(img) = Self::try_parse_d88(&data, path.clone()) {
@@ -218,16 +245,20 @@ impl FloppyDiskImage {
         if let Some(img) = Self::try_parse_dcu(&data, path.clone()) {
             return Ok(img);
         }
+        if let Some(img) = Self::try_parse_fim(&data, path.clone()) {
+            return Ok(img);
+        }
         if let Some(img) = Self::try_parse_dip(&data, path.clone()) {
             return Ok(img);
         }
-        // 3. Raw sector images (HDM / FLP / BIN / IMG / headerless DIP)
+        // 3. Raw sector images (HDM / FLP / BIN / IMG / TFD / DSK / raw 2HD / HD5 / HDB / headerless DIP)
         if let Some(img) = Self::try_parse_raw(&data, path.clone()) {
             return Ok(img);
         }
         bail!(
             "Unsupported PC-98 floppy image format (size={} bytes, path={:?}). \
-             Supported formats: FDI, D88, NFD (R0/R1), DCU/DCP, DIP, HDM, FLP, BIN, IMG.",
+             Supported formats: FDI, D88/D98, NFD (R0/R1), FDD (VFD), FIX, FIM, DCU/DCP, DIP, \
+             HDM, FLP, BIN, IMG, TFD, DSK, 2HD (raw), HD5, HDB.",
             data.len(),
             path
         );
@@ -291,6 +322,8 @@ impl FloppyDiskImage {
                         status,
                         data_offset: data_pos,
                         data_size: sec_size,
+                        fill_byte: None,
+                        vfd_entry_offset: None,
                     });
                     data_pos += sec_size;
                 }
@@ -347,6 +380,8 @@ impl FloppyDiskImage {
                         status,
                         data_offset: data_pos,
                         data_size: sec_size,
+                        fill_byte: None,
+                        vfd_entry_offset: None,
                     });
                     data_pos += sec_size;
                 }
@@ -379,6 +414,327 @@ impl FloppyDiskImage {
             path,
             media_type,
             write_protected,
+            dirty: false,
+            format: ImageFormat::IndexedTracks {
+                tracks,
+                double_step_2d: false,
+            },
+        })
+    }
+
+    /// Virtual98 `.FDD` image (`VFD1.00` / `VFD1.01`):
+    /// - 50,172-byte (`0xC3FC`) fixed header starting with `"VFD1.00\0"` or `"VFD1.01\0"`
+    /// - `0x88..0x8A`: write-protect flag (u16 LE)
+    /// - `0xDC..`: 160 tracks × 26 sectors × 12-byte sector map entries:
+    ///   `[C, H, R, N, fill_byte, ddam, mf(0=FM/1=MFM), fl(0=2DD/1=2HD), data_offset:u32 LE]`
+    /// - `data_offset == 0xFFFFFFFF` denotes a fill-byte sector whose payload is `fill_byte` repeated.
+    fn try_parse_vfd(data: &[u8], path: Option<PathBuf>) -> Option<Self> {
+        if data.len() < VFD_HEADER_SIZE {
+            return None;
+        }
+        if &data[0..7] != b"VFD1.00" && &data[0..7] != b"VFD1.01" {
+            return None;
+        }
+        let write_protected = u16::from_le_bytes([data[0x88], data[0x89]]) != 0;
+
+        let mut tracks = vec![Vec::new(); MAX_TRACKS];
+        let mut hd_count = 0usize;
+        let mut dd_count = 0usize;
+        let mut max_track = 0usize;
+        let mut total_sectors = 0usize;
+
+        for (tidx, track) in tracks.iter_mut().enumerate().take(VFD_MAX_TRACKS) {
+            for s in 0..VFD_SECTORS_PER_TRACK {
+                let entry_off =
+                    VFD_MAP_OFFSET + (tidx * VFD_SECTORS_PER_TRACK + s) * VFD_ENTRY_SIZE;
+                let c = data[entry_off];
+                let h = data[entry_off + 1];
+                let r = data[entry_off + 2];
+                let n = data[entry_off + 3];
+                if c == 0xFF && h == 0xFF && r == 0xFF && n == 0xFF {
+                    continue;
+                }
+                let fill = data[entry_off + 4];
+                let ddam = data[entry_off + 5];
+                let mf = data[entry_off + 6];
+                let fl = data[entry_off + 7];
+                let doff = u32::from_le_bytes(data[entry_off + 8..entry_off + 12].try_into().ok()?);
+
+                let sec_size = 128usize << (n.min(7));
+                let (data_offset, fill_byte) = if doff == u32::MAX {
+                    (0usize, Some(fill))
+                } else {
+                    let off = doff as usize;
+                    if off < VFD_HEADER_SIZE || off.checked_add(sec_size)? > data.len() {
+                        return None;
+                    }
+                    (off, None)
+                };
+
+                if fl != 0 {
+                    hd_count += 1;
+                } else {
+                    dd_count += 1;
+                }
+                max_track = tidx;
+                total_sectors += 1;
+
+                track.push(TrackSectorEntry {
+                    c,
+                    h,
+                    r,
+                    n,
+                    density: if mf == 0 { 0x40 } else { 0x00 },
+                    deleted: if ddam != 0 { 0x10 } else { 0x00 },
+                    status: 0,
+                    data_offset,
+                    data_size: sec_size,
+                    fill_byte,
+                    vfd_entry_offset: Some(entry_off),
+                });
+            }
+        }
+
+        if total_sectors == 0 {
+            return None;
+        }
+
+        let media_type = if hd_count > dd_count {
+            DiskMediaType::Disk2HD
+        } else if max_track < 84 {
+            DiskMediaType::Disk2D
+        } else {
+            DiskMediaType::Disk2DD
+        };
+
+        Some(Self {
+            data: data.to_vec(),
+            path,
+            media_type,
+            write_protected,
+            dirty: false,
+            format: ImageFormat::IndexedTracks {
+                tracks,
+                double_step_2d: false,
+            },
+        })
+    }
+
+    /// WESTSIDE WIZARD V5 `.FIX` image (`.W3M` / `.W4M` / `.W5M` track command stream):
+    /// - `0x000..0x002`: `0xFF, 0xFF`
+    /// - `0x100..0x500`: 256 × `u32` LE track offsets (`0` = omitted)
+    /// - `0x500..0x502`: `0xFF, 0xFF`
+    /// - Each track is a sequence of `02 00 00 00 02 00 <cmd:u16 LE>` records terminated by `0xFFFF`:
+    ///   - `cmd 0/2/6/10`: control/no-payload opcodes
+    ///   - `cmd 1`: format descriptor (`292 + nsec * 32` bytes, `nsec = desc[5]`)
+    ///   - `cmd 3`: sector-by-sector track (`292 + nsec * 32` descriptor + `nsec` × `[u16 len][data]`)
+    ///   - `cmd 11` (`.W5M`): contiguous track (`292 + nsec * 32` descriptor, `nsec = desc[0x2D]`,
+    ///     followed by `[u16 blob_len][blob]` and optional trailing diagnostic chunks)
+    fn try_parse_fix(data: &[u8], path: Option<PathBuf>) -> Option<Self> {
+        if data.len() < FIX_HEADER_MIN {
+            return None;
+        }
+        if data[0] != 0xFF || data[1] != 0xFF || data[0x500] != 0xFF || data[0x501] != 0xFF {
+            return None;
+        }
+
+        let mut valid_tracks: Vec<(usize, usize)> = Vec::new();
+        for tidx in 0..256usize {
+            let p = 0x100 + tidx * 4;
+            let off = u32::from_le_bytes(data[p..p + 4].try_into().ok()?) as usize;
+            if off == 0 {
+                continue;
+            }
+            if off < FIX_HEADER_MIN || off >= data.len() {
+                return None;
+            }
+            valid_tracks.push((tidx, off));
+        }
+        if valid_tracks.is_empty() {
+            return None;
+        }
+
+        // Compute each track's end offset by sorting active offsets in ascending file order.
+        let mut by_off = valid_tracks.clone();
+        by_off.sort_by_key(|&(_, off)| off);
+        let mut end_by_tidx = [0usize; 256];
+        for i in 0..by_off.len() {
+            let (tidx, off) = by_off[i];
+            let end = if i + 1 < by_off.len() {
+                by_off[i + 1].1
+            } else {
+                data.len()
+            };
+            if end <= off {
+                return None;
+            }
+            end_by_tidx[tidx] = end;
+        }
+
+        let mut tracks = vec![Vec::new(); MAX_TRACKS];
+        let mut parsed_any_sector = false;
+
+        for (tidx, start) in valid_tracks {
+            let mut end = end_by_tidx[tidx];
+            if end >= start + 2 && data[end - 2] == 0xFF && data[end - 1] == 0xFF {
+                end -= 2;
+            }
+
+            let mut pos = start;
+            let mut trk_secs: Vec<TrackSectorEntry> = Vec::new();
+
+            while pos < end {
+                if pos + 8 > end || &data[pos..pos + 6] != FIX_CMD_PREFIX {
+                    return None;
+                }
+                let cmd = u16::from_le_bytes([data[pos + 6], data[pos + 7]]);
+                pos += 8;
+
+                match cmd {
+                    0 | 2 | 6 | 10 => {}
+                    1 => {
+                        if pos + FIX_TRACK_DESC_SIZE > end {
+                            return None;
+                        }
+                        let nsec = data[pos + 5] as usize;
+                        let desc_len =
+                            FIX_TRACK_DESC_SIZE.checked_add(nsec * FIX_SEC_ENTRY_SIZE)?;
+                        if pos.checked_add(desc_len)? > end {
+                            return None;
+                        }
+                        pos += desc_len;
+                    }
+                    3 => {
+                        if pos + FIX_TRACK_DESC_SIZE > end {
+                            return None;
+                        }
+                        let nsec = data[pos + 5] as usize;
+                        let sec_table = pos + FIX_TRACK_DESC_SIZE;
+                        pos = sec_table.checked_add(nsec * FIX_SEC_ENTRY_SIZE)?;
+                        if pos > end {
+                            return None;
+                        }
+
+                        let mut cur = Vec::with_capacity(nsec);
+                        for si in 0..nsec {
+                            let se = sec_table + si * FIX_SEC_ENTRY_SIZE;
+                            let c = data[se];
+                            let h = data[se + 1];
+                            let r = data[se + 2];
+                            let n = data[se + 3];
+                            let fl = data[se + 4];
+                            if pos + 2 > end {
+                                return None;
+                            }
+                            let blen = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
+                            pos += 2;
+                            if pos.checked_add(blen)? > end {
+                                return None;
+                            }
+                            cur.push(TrackSectorEntry {
+                                c,
+                                h,
+                                r,
+                                n,
+                                density: if (fl & 0x80) != 0 { 0x40 } else { 0x00 },
+                                deleted: if (fl & 0x40) != 0 { 0x10 } else { 0x00 },
+                                status: if (fl & 0x20) != 0 { 0xB0 } else { 0x00 },
+                                data_offset: pos,
+                                data_size: blen,
+                                fill_byte: None,
+                                vfd_entry_offset: None,
+                            });
+                            pos += blen;
+                        }
+                        trk_secs = cur;
+                    }
+                    11 => {
+                        if pos + FIX_TRACK_DESC_SIZE > end {
+                            return None;
+                        }
+                        let nsec = data[pos + 0x2D] as usize;
+                        let sec_table = pos + FIX_TRACK_DESC_SIZE;
+                        pos = sec_table.checked_add(nsec * FIX_SEC_ENTRY_SIZE)?;
+                        if pos > end {
+                            return None;
+                        }
+                        if nsec == 0 {
+                            continue;
+                        }
+                        if pos + 2 > end {
+                            return None;
+                        }
+                        let blob_len = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
+                        let blob_base = pos + 2;
+                        pos = blob_base.checked_add(blob_len)?;
+                        if pos > end {
+                            return None;
+                        }
+                        // Skip optional trailing length-prefixed raw/diagnostic blocks.
+                        while pos < end
+                            && !(pos + 8 <= end && &data[pos..pos + 6] == FIX_CMD_PREFIX)
+                        {
+                            if pos + 2 > end {
+                                return None;
+                            }
+                            let tlen = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
+                            pos = pos.checked_add(2)?.checked_add(tlen)?;
+                            if pos > end {
+                                return None;
+                            }
+                        }
+
+                        let mut cur = Vec::with_capacity(nsec);
+                        for si in 0..nsec {
+                            let se = sec_table + si * FIX_SEC_ENTRY_SIZE;
+                            let c = data[se];
+                            let h = data[se + 1];
+                            let r = data[se + 2];
+                            let n = data[se + 3];
+                            let fl = data[se + 4];
+                            let soff = u16::from_le_bytes([data[se + 8], data[se + 9]]) as usize;
+                            let slen = u16::from_le_bytes([data[se + 10], data[se + 11]]) as usize;
+                            if soff.checked_add(slen)? > blob_len {
+                                return None;
+                            }
+                            cur.push(TrackSectorEntry {
+                                c,
+                                h,
+                                r,
+                                n,
+                                density: if (fl & 0x80) != 0 { 0x40 } else { 0x00 },
+                                deleted: if (fl & 0x40) != 0 { 0x10 } else { 0x00 },
+                                status: if (fl & 0x20) != 0 { 0xB0 } else { 0x00 },
+                                data_offset: blob_base + soff,
+                                data_size: slen,
+                                fill_byte: None,
+                                vfd_entry_offset: None,
+                            });
+                        }
+                        trk_secs = cur;
+                    }
+                    _ => return None,
+                }
+            }
+
+            if !trk_secs.is_empty() {
+                parsed_any_sector = true;
+            }
+            if tidx < MAX_TRACKS {
+                tracks[tidx] = trk_secs;
+            }
+        }
+
+        if !parsed_any_sector {
+            return None;
+        }
+
+        let media_type = infer_media_type_from_tracks(&tracks);
+        Some(Self {
+            data: data.to_vec(),
+            path,
+            media_type,
+            write_protected: false,
             dirty: false,
             format: ImageFormat::IndexedTracks {
                 tracks,
@@ -504,6 +860,8 @@ impl FloppyDiskImage {
                     status,
                     data_offset,
                     data_size,
+                    fill_byte: None,
+                    vfd_entry_offset: None,
                 });
                 pos = data_offset + data_size;
                 sec_idx += 1;
@@ -621,6 +979,8 @@ impl FloppyDiskImage {
                     status: 0,
                     data_offset: cursor,
                     data_size: sector_size,
+                    fill_byte: None,
+                    vfd_entry_offset: None,
                 });
                 cursor += sector_size;
             }
@@ -636,6 +996,61 @@ impl FloppyDiskImage {
             format: ImageFormat::IndexedTracks {
                 tracks,
                 double_step_2d: false,
+            },
+        })
+    }
+
+    /// WESTSIDE WIZARD V4/V5 `.FIM` image: 256-byte (`0x100`) header `[type:u32, track_bytes:u32, num_tracks:u32, zeros...]`
+    /// followed by sequential fixed-size tracks.
+    fn try_parse_fim(data: &[u8], path: Option<PathBuf>) -> Option<Self> {
+        if data.len() <= FIM_HEADER_SIZE {
+            return None;
+        }
+        let fim_type = u32::from_le_bytes(data[0..4].try_into().ok()?);
+        let track_size = u32::from_le_bytes(data[4..8].try_into().ok()?) as usize;
+        let num_tracks = u32::from_le_bytes(data[8..12].try_into().ok()?) as usize;
+        if !(1..=16).contains(&fim_type)
+            || track_size == 0
+            || num_tracks == 0
+            || !num_tracks.is_multiple_of(2)
+        {
+            return None;
+        }
+        if !data[12..FIM_HEADER_SIZE].iter().all(|&b| b == 0) {
+            return None;
+        }
+        let body_len = track_size.checked_mul(num_tracks)?;
+        if FIM_HEADER_SIZE.checked_add(body_len)? != data.len() {
+            return None;
+        }
+
+        let (cylinders, sectors_per_track, sector_size, n, media_type) =
+            match (track_size, num_tracks) {
+                (8192, 154) => (77u8, 8u8, 1024usize, 3u8, DiskMediaType::Disk2HD), // 2HD 1.25MB (type=1)
+                (6656, 154) => (77, 26, 256, 1, DiskMediaType::Disk2HD), // 2HD 26sec (type=2)
+                (9216, 154) => (77, 9, 1024, 3, DiskMediaType::Disk2HD), // 2HD 9sec
+                (7680, 160) => (80, 15, 512, 2, DiskMediaType::Disk2HD), // 2HC 1.2MB
+                (9216, 160) => (80, 18, 512, 2, DiskMediaType::Disk2HD), // 2HQ 1.44MB
+                (4096, 160) => (80, 8, 512, 2, DiskMediaType::Disk2DD),  // 2DD 640KB
+                (4608, 160) => (80, 9, 512, 2, DiskMediaType::Disk2DD),  // 2DD 720KB
+                (4096, 80) => (40, 8, 512, 2, DiskMediaType::Disk2D),    // 2D 320KB
+                (4608, 80) => (40, 9, 512, 2, DiskMediaType::Disk2D),    // 2D 360KB
+                _ => return None,
+            };
+
+        Some(Self {
+            data: data.to_vec(),
+            path,
+            media_type,
+            write_protected: false,
+            dirty: false,
+            format: ImageFormat::Flat {
+                header_size: FIM_HEADER_SIZE,
+                cylinders,
+                surfaces: 2,
+                sectors_per_track,
+                sector_size,
+                n,
             },
         })
     }
@@ -840,11 +1255,15 @@ impl FloppyDiskImage {
                 if req_size > out.len() {
                     return Err(FddError::IoError);
                 }
-                let copy_len = req_size.min(sec.data_size);
-                out[..copy_len]
-                    .copy_from_slice(&self.data[sec.data_offset..sec.data_offset + copy_len]);
-                if copy_len < req_size {
-                    out[copy_len..req_size].fill(0);
+                if let Some(fb) = sec.fill_byte {
+                    out[..req_size].fill(fb);
+                } else {
+                    let copy_len = req_size.min(sec.data_size);
+                    out[..copy_len]
+                        .copy_from_slice(&self.data[sec.data_offset..sec.data_offset + copy_len]);
+                    if copy_len < req_size {
+                        out[copy_len..req_size].fill(0);
+                    }
                 }
                 let _ = (sec.deleted, sec.status);
                 Ok(req_size)
@@ -867,7 +1286,8 @@ impl FloppyDiskImage {
         if !self.media_matches(ctrl_media) {
             return Err(FddError::MediaMismatch);
         }
-        match &self.format {
+        let media_type = self.media_type;
+        match &mut self.format {
             ImageFormat::Flat {
                 header_size,
                 cylinders,
@@ -897,21 +1317,52 @@ impl FloppyDiskImage {
                 tracks,
                 double_step_2d,
             } => {
-                let tidx = self
-                    .indexed_track_index(cyl, head, *double_step_2d)
-                    .ok_or(FddError::SectorNotFound)?;
-                let (data_offset, data_size) = tracks[tidx]
-                    .iter()
+                let mut tidx = ((cyl as usize) << 1) | ((head as usize) & 1);
+                if *double_step_2d && media_type == DiskMediaType::Disk2D {
+                    if (tidx & 2) != 0 {
+                        return Err(FddError::SectorNotFound);
+                    }
+                    tidx = ((tidx >> 1) & !1) | (tidx & 1);
+                }
+                if tidx >= MAX_TRACKS {
+                    return Err(FddError::SectorNotFound);
+                }
+                let sec = tracks[tidx]
+                    .iter_mut()
                     .find(|s| {
                         let sec_is_fm = (s.density & 0x40) != 0;
                         let density_ok = sec_is_fm != mfm;
                         s.c == id.c && s.h == id.h && s.r == id.r && s.n == id.n && density_ok
                     })
-                    .map(|s| (s.data_offset, s.data_size))
                     .ok_or(FddError::SectorNotFound)?;
                 let req_size = 128usize << (id.n.min(7));
-                let copy_len = req_size.min(data_size).min(src.len());
-                self.data[data_offset..data_offset + copy_len].copy_from_slice(&src[..copy_len]);
+                if sec.fill_byte.is_some() {
+                    let mut buf = vec![0u8; req_size];
+                    let copy_len = req_size.min(src.len());
+                    buf[..copy_len].copy_from_slice(&src[..copy_len]);
+                    let first = buf[0];
+                    if buf.iter().all(|&b| b == first) {
+                        if let Some(eh) = sec.vfd_entry_offset {
+                            self.data[eh + 4] = first;
+                        }
+                        sec.fill_byte = Some(first);
+                    } else {
+                        let new_off = self.data.len();
+                        let new_off_u32 = u32::try_from(new_off).map_err(|_| FddError::IoError)?;
+                        self.data.extend_from_slice(&buf);
+                        if let Some(eh) = sec.vfd_entry_offset {
+                            self.data[eh + 4] = 0xFF;
+                            self.data[eh + 8..eh + 12].copy_from_slice(&new_off_u32.to_le_bytes());
+                        }
+                        sec.data_offset = new_off;
+                        sec.data_size = req_size;
+                        sec.fill_byte = None;
+                    }
+                } else {
+                    let copy_len = req_size.min(sec.data_size).min(src.len());
+                    self.data[sec.data_offset..sec.data_offset + copy_len]
+                        .copy_from_slice(&src[..copy_len]);
+                }
                 self.dirty = true;
                 Ok(())
             }
@@ -1428,5 +1879,332 @@ mod tests {
             .read_sector(0, 0, id, true, DiskMediaType::Disk2HD, &mut verify)
             .unwrap();
         assert_eq!(verify, payload);
+    }
+
+    #[test]
+    fn vfd_100_and_101_parse_read_and_write_fill_sector() {
+        let mut buf = vec![0u8; VFD_HEADER_SIZE];
+        buf[0..7].copy_from_slice(b"VFD1.00");
+        // Mark all sector map entries empty (0xFF)
+        buf[VFD_MAP_OFFSET
+            ..VFD_MAP_OFFSET + VFD_MAX_TRACKS * VFD_SECTORS_PER_TRACK * VFD_ENTRY_SIZE]
+            .fill(0xFF);
+        // Track 0 Sector 1: stored payload at VFD_HEADER_SIZE (1024B MFM, 2HD)
+        let e0 = VFD_MAP_OFFSET;
+        buf[e0..e0 + 8].copy_from_slice(&[0, 0, 1, 3, 0xFF, 0, 1, 1]);
+        buf[e0 + 8..e0 + 12].copy_from_slice(&(VFD_HEADER_SIZE as u32).to_le_bytes());
+        // Track 0 Sector 2: fill-byte 0xE5 (data_offset = 0xFFFFFFFF)
+        let e1 = VFD_MAP_OFFSET + VFD_ENTRY_SIZE;
+        buf[e1..e1 + 8].copy_from_slice(&[0, 0, 2, 3, 0xE5, 0, 1, 1]);
+        buf[e1 + 8..e1 + 12].copy_from_slice(&u32::MAX.to_le_bytes());
+
+        let mut s1_payload = vec![0x33u8; 1024];
+        s1_payload[0] = 0xEB;
+        buf.extend_from_slice(&s1_payload);
+
+        let mut img = FloppyDiskImage::from_bytes(buf, None).unwrap();
+        assert_eq!(img.media_type(), DiskMediaType::Disk2HD);
+
+        let id1 = SectorId {
+            c: 0,
+            h: 0,
+            r: 1,
+            n: 3,
+        };
+        let id2 = SectorId {
+            c: 0,
+            h: 0,
+            r: 2,
+            n: 3,
+        };
+        let mut out = [0u8; 1024];
+        img.read_sector(0, 0, id1, true, DiskMediaType::Disk2HD, &mut out)
+            .unwrap();
+        assert_eq!(out[0], 0xEB);
+        img.read_sector(0, 0, id2, true, DiskMediaType::Disk2HD, &mut out)
+            .unwrap();
+        assert!(out.iter().all(|&b| b == 0xE5));
+
+        // Uniform write to fill-byte sector updates fill byte in-place without growing buffer.
+        let before_len = img.data.len();
+        img.write_sector(0, 0, id2, true, DiskMediaType::Disk2HD, &[0xAAu8; 1024])
+            .unwrap();
+        assert_eq!(img.data.len(), before_len);
+        img.read_sector(0, 0, id2, true, DiskMediaType::Disk2HD, &mut out)
+            .unwrap();
+        assert!(out.iter().all(|&b| b == 0xAA));
+
+        // Non-uniform write materializes sector payload at end of VFD and stays re-parseable.
+        let mut mixed = [0x11u8; 1024];
+        mixed[0] = 0xDE;
+        mixed[1023] = 0xAD;
+        img.write_sector(0, 0, id2, true, DiskMediaType::Disk2HD, &mixed)
+            .unwrap();
+        assert_eq!(img.data.len(), before_len + 1024);
+
+        let reparsed = FloppyDiskImage::from_bytes(img.data.clone(), None).unwrap();
+        reparsed
+            .read_sector(0, 0, id2, true, DiskMediaType::Disk2HD, &mut out)
+            .unwrap();
+        assert_eq!(out, mixed);
+
+        // VFD1.01 2DD (fl = 0) detection
+        let mut buf2dd = vec![0u8; VFD_HEADER_SIZE];
+        buf2dd[0..7].copy_from_slice(b"VFD1.01");
+        buf2dd[VFD_MAP_OFFSET
+            ..VFD_MAP_OFFSET + VFD_MAX_TRACKS * VFD_SECTORS_PER_TRACK * VFD_ENTRY_SIZE]
+            .fill(0xFF);
+        // Track 90 (cyl 45, head 0) Sector 1: 256B MFM, fl=0 (2DD)
+        let e90 = VFD_MAP_OFFSET + (90 * VFD_SECTORS_PER_TRACK) * VFD_ENTRY_SIZE;
+        buf2dd[e90..e90 + 8].copy_from_slice(&[45, 0, 1, 1, 0x00, 0, 1, 0]);
+        buf2dd[e90 + 8..e90 + 12].copy_from_slice(&u32::MAX.to_le_bytes());
+        let img2dd = FloppyDiskImage::from_bytes(buf2dd, None).unwrap();
+        assert_eq!(img2dd.media_type(), DiskMediaType::Disk2DD);
+    }
+
+    #[test]
+    fn fim_type1_and_type2_parse_read_and_write() {
+        // Type 1: 2HD 1.25MB (8192B/trk * 154 trks)
+        let mut fim1 = vec![0u8; FIM_HEADER_SIZE + 8192 * 154];
+        fim1[0..4].copy_from_slice(&1u32.to_le_bytes());
+        fim1[4..8].copy_from_slice(&8192u32.to_le_bytes());
+        fim1[8..12].copy_from_slice(&154u32.to_le_bytes());
+        fim1[FIM_HEADER_SIZE] = 0xEB;
+        let mut img1 = FloppyDiskImage::from_bytes(fim1, None).unwrap();
+        assert_eq!(img1.media_type(), DiskMediaType::Disk2HD);
+        let id1 = SectorId {
+            c: 0,
+            h: 0,
+            r: 1,
+            n: 3,
+        };
+        let mut buf1 = [0u8; 1024];
+        img1.read_sector(0, 0, id1, true, DiskMediaType::Disk2HD, &mut buf1)
+            .unwrap();
+        assert_eq!(buf1[0], 0xEB);
+        img1.write_sector(0, 0, id1, true, DiskMediaType::Disk2HD, &[0x77u8; 1024])
+            .unwrap();
+        assert_eq!(img1.data[FIM_HEADER_SIZE], 0x77);
+
+        // Type 2: 2HD 26-sector (6656B/trk * 154 trks)
+        let mut fim2 = vec![0u8; FIM_HEADER_SIZE + 6656 * 154];
+        fim2[0..4].copy_from_slice(&2u32.to_le_bytes());
+        fim2[4..8].copy_from_slice(&6656u32.to_le_bytes());
+        fim2[8..12].copy_from_slice(&154u32.to_le_bytes());
+        fim2[FIM_HEADER_SIZE + 25 * 256] = 0x5C;
+        let img2 = FloppyDiskImage::from_bytes(fim2, None).unwrap();
+        assert_eq!(img2.media_type(), DiskMediaType::Disk2HD);
+        let mut buf2 = [0u8; 256];
+        img2.read_sector(
+            0,
+            0,
+            SectorId {
+                c: 0,
+                h: 0,
+                r: 26,
+                n: 1,
+            },
+            true,
+            DiskMediaType::Disk2HD,
+            &mut buf2,
+        )
+        .unwrap();
+        assert_eq!(buf2[0], 0x5C);
+    }
+
+    #[test]
+    fn fix_cmd3_and_cmd11_w5m_parse_read_and_write() {
+        let mut fix = vec![0u8; FIX_HEADER_MIN];
+        fix[0] = 0xFF;
+        fix[1] = 0xFF;
+        fix[0x500] = 0xFF;
+        fix[0x501] = 0xFF;
+
+        // Track 0: cmd 6, cmd 1 (1 sec), cmd 3 (1 FM sector 128B)
+        let t0_off = fix.len() as u32;
+        fix[0x100..0x104].copy_from_slice(&t0_off.to_le_bytes());
+        fix.extend_from_slice(FIX_CMD_PREFIX);
+        fix.extend_from_slice(&6u16.to_le_bytes());
+        fix.extend_from_slice(FIX_CMD_PREFIX);
+        fix.extend_from_slice(&1u16.to_le_bytes());
+        let mut d1 = vec![0u8; FIX_TRACK_DESC_SIZE + FIX_SEC_ENTRY_SIZE];
+        d1[5] = 1;
+        fix.extend_from_slice(&d1);
+        fix.extend_from_slice(FIX_CMD_PREFIX);
+        fix.extend_from_slice(&3u16.to_le_bytes());
+        let mut d3 = vec![0u8; FIX_TRACK_DESC_SIZE + FIX_SEC_ENTRY_SIZE];
+        d3[5] = 1;
+        d3[FIX_TRACK_DESC_SIZE..FIX_TRACK_DESC_SIZE + 5].copy_from_slice(&[0, 0, 1, 0, 0x80]); // FM 128B
+        fix.extend_from_slice(&d3);
+        fix.extend_from_slice(&128u16.to_le_bytes());
+        fix.extend_from_slice(&[0x42u8; 128]);
+        fix.extend_from_slice(&[0xFF, 0xFF]);
+
+        // Track 1: cmd 10, cmd 11 (W5M, 1 MFM sector 1024B + trailing raw chunk)
+        let t1_off = fix.len() as u32;
+        fix[0x104..0x108].copy_from_slice(&t1_off.to_le_bytes());
+        fix.extend_from_slice(FIX_CMD_PREFIX);
+        fix.extend_from_slice(&10u16.to_le_bytes());
+        fix.extend_from_slice(FIX_CMD_PREFIX);
+        fix.extend_from_slice(&11u16.to_le_bytes());
+        let mut d11 = vec![0u8; FIX_TRACK_DESC_SIZE + FIX_SEC_ENTRY_SIZE];
+        d11[0x2D] = 1;
+        d11[FIX_TRACK_DESC_SIZE..FIX_TRACK_DESC_SIZE + 5].copy_from_slice(&[0, 1, 1, 3, 0x00]);
+        d11[FIX_TRACK_DESC_SIZE + 8..FIX_TRACK_DESC_SIZE + 10].copy_from_slice(&0u16.to_le_bytes());
+        d11[FIX_TRACK_DESC_SIZE + 10..FIX_TRACK_DESC_SIZE + 12]
+            .copy_from_slice(&1024u16.to_le_bytes());
+        fix.extend_from_slice(&d11);
+        fix.extend_from_slice(&1024u16.to_le_bytes());
+        let mut t1_sec = vec![0x99u8; 1024];
+        t1_sec[0] = 0xAB;
+        fix.extend_from_slice(&t1_sec);
+        // Trailing diagnostic chunk (4 bytes)
+        fix.extend_from_slice(&4u16.to_le_bytes());
+        fix.extend_from_slice(&[0xAA, 0xAA, 0xAE, 0xAE]);
+        fix.extend_from_slice(&[0xFF, 0xFF]);
+
+        // Track 2: empty W5M track (nsec = 0)
+        let t2_off = fix.len() as u32;
+        fix[0x108..0x10C].copy_from_slice(&t2_off.to_le_bytes());
+        fix.extend_from_slice(FIX_CMD_PREFIX);
+        fix.extend_from_slice(&10u16.to_le_bytes());
+        fix.extend_from_slice(FIX_CMD_PREFIX);
+        fix.extend_from_slice(&11u16.to_le_bytes());
+        fix.extend_from_slice(&vec![0u8; FIX_TRACK_DESC_SIZE]);
+        fix.extend_from_slice(&[0xFF, 0xFF]);
+
+        let mut img = FloppyDiskImage::from_bytes(fix, None).unwrap();
+        assert_eq!(img.media_type(), DiskMediaType::Disk2HD);
+
+        let mut fm_buf = [0u8; 128];
+        img.read_sector(
+            0,
+            0,
+            SectorId {
+                c: 0,
+                h: 0,
+                r: 1,
+                n: 0,
+            },
+            false,
+            DiskMediaType::Disk2HD,
+            &mut fm_buf,
+        )
+        .unwrap();
+        assert!(fm_buf.iter().all(|&b| b == 0x42));
+
+        let mfm_id = SectorId {
+            c: 0,
+            h: 1,
+            r: 1,
+            n: 3,
+        };
+        let mut mfm_buf = [0u8; 1024];
+        img.read_sector(0, 1, mfm_id, true, DiskMediaType::Disk2HD, &mut mfm_buf)
+            .unwrap();
+        assert_eq!(mfm_buf[0], 0xAB);
+
+        img.write_sector(0, 1, mfm_id, true, DiskMediaType::Disk2HD, &[0xCDu8; 1024])
+            .unwrap();
+        let reparsed = FloppyDiskImage::from_bytes(img.data.clone(), None).unwrap();
+        reparsed
+            .read_sector(0, 1, mfm_id, true, DiskMediaType::Disk2HD, &mut mfm_buf)
+            .unwrap();
+        assert!(mfm_buf.iter().all(|&b| b == 0xCD));
+    }
+
+    #[test]
+    fn real_floppy_analysis_pairs_match_d88_every_sector() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../bin98/floppy_analysis");
+        if !base.exists() {
+            return;
+        }
+        let pairs = [
+            ("FDD/SCENARIO.FDD", "FDD/SCENARIO.D88"),
+            ("FIM/ﾌﾞﾗｲ下_1.FIM", "FIM/ﾌﾞﾗｲ下_1.D88"),
+            ("FIM/ｸﾗｵﾍﾟ_1.FIM", "FIM/ｸﾗｵﾍﾟ_1.D88"),
+            ("FIX/WTRIS_D.FIX", "FIX/WTRIS_D.D88"),
+            ("FIX/OKUMAN1.FIX", "FIX/OKUMAN1.D88"),
+        ];
+
+        for (src_rel, d88_rel) in pairs {
+            let src_path = base.join(src_rel);
+            let d88_path = base.join(d88_rel);
+            if !src_path.exists() || !d88_path.exists() {
+                continue;
+            }
+            let src = FloppyDiskImage::from_bytes(fs::read(&src_path).unwrap(), None)
+                .unwrap_or_else(|e| panic!("Failed to parse {src_rel}: {e}"));
+            let d88 = FloppyDiskImage::from_bytes(fs::read(&d88_path).unwrap(), None).unwrap();
+            assert_eq!(
+                src.media_type(),
+                d88.media_type(),
+                "media type mismatch for {src_rel}"
+            );
+
+            let ImageFormat::IndexedTracks { ref tracks, .. } = d88.format else {
+                panic!("Expected D88 IndexedTracks for {d88_rel}");
+            };
+            let mut checked = 0usize;
+            for (tidx, secs) in tracks.iter().enumerate() {
+                let cyl = (tidx / 2) as u8;
+                let head = (tidx % 2) as u8;
+                for s in secs {
+                    let id = SectorId {
+                        c: s.c,
+                        h: s.h,
+                        r: s.r,
+                        n: s.n,
+                    };
+                    let mfm = (s.density & 0x40) == 0;
+                    let sz = 128usize << (s.n.min(7));
+                    let mut b_src = vec![0u8; sz];
+                    let mut b_d88 = vec![0u8; sz];
+                    src.read_sector(cyl, head, id, mfm, d88.media_type(), &mut b_src)
+                        .unwrap_or_else(|e| {
+                            panic!(
+                                "{src_rel}: read failed at trk={tidx} id={id:?} mfm={mfm}: {e:?}"
+                            )
+                        });
+                    d88.read_sector(cyl, head, id, mfm, d88.media_type(), &mut b_d88)
+                        .unwrap();
+                    assert_eq!(
+                        b_src, b_d88,
+                        "{src_rel}: payload mismatch at trk={tidx} id={id:?}"
+                    );
+                    checked += 1;
+                }
+            }
+            assert!(checked > 0, "No sectors checked for {src_rel}");
+        }
+
+        // Also verify W5M FIX file without D88 pair (ザ・キャッスル.fix)
+        let fix_dir = base.join("FIX");
+        if let Ok(entries) = fs::read_dir(&fix_dir) {
+            for ent in entries.flatten() {
+                let p = ent.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("fix") {
+                    let img = FloppyDiskImage::from_bytes(fs::read(&p).unwrap(), None)
+                        .unwrap_or_else(|e| panic!("Failed to parse {}: {e}", p.display()));
+                    assert_eq!(img.media_type(), DiskMediaType::Disk2HD);
+                    let mut ipl = [0u8; 1024];
+                    img.read_sector(
+                        0,
+                        0,
+                        SectorId {
+                            c: 0,
+                            h: 0,
+                            r: 1,
+                            n: 3,
+                        },
+                        true,
+                        DiskMediaType::Disk2HD,
+                        &mut ipl,
+                    )
+                    .unwrap();
+                    assert_eq!(&ipl[3..11], b"NEC 2.00");
+                }
+            }
+        }
     }
 }
