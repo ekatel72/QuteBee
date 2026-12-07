@@ -252,7 +252,8 @@ impl Cpu {
                 self.skip_intr = true;
             }
         } else {
-            self.set_seg_reg(seg_id as u8, v);
+            // `set_seg_regs` updates `seg_cache` and flushes prefetch when loading CS.
+            self.set_seg_regs(seg_id, v);
             self.skip_intr = true;
         }
         self.add_cycles_type_m(TimingType::MovSr, TimingType::MovSm);
@@ -1094,6 +1095,7 @@ impl Cpu {
         if self.faulted || !self.check_iopl(databus) {
             return;
         }
+        self.refill_prefetch(databus);
         databus.write_port_u8(port, self.reg8(REG_AL));
         self.add_cycles_type(TimingType::OutImm8);
     }
@@ -1104,6 +1106,7 @@ impl Cpu {
         if self.faulted || !self.check_iopl(databus) {
             return;
         }
+        self.refill_prefetch(databus);
         databus.write_port_u16(port, self.regs[REG_AX]);
         self.add_cycles_type(TimingType::OutImm16);
     }
@@ -1182,6 +1185,7 @@ impl Cpu {
             return;
         }
         let port = self.regs[REG_DX];
+        self.refill_prefetch(databus);
         databus.write_port_u8(port, self.reg8(REG_AL));
         self.add_cycles_type(TimingType::OutDx8);
     }
@@ -1192,6 +1196,7 @@ impl Cpu {
             return;
         }
         let port = self.regs[REG_DX];
+        self.refill_prefetch(databus);
         databus.write_port_u16(port, self.regs[REG_AX]);
         self.add_cycles_type(TimingType::OutDx16);
     }

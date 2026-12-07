@@ -101,8 +101,7 @@ impl Cpu {
         let new_sp = self.regs[REG_SP].wrapping_sub(2);
         if self.cpu_model == CpuModel::V30 {
             self.regs[REG_SP] = new_sp;
-            let addr32 = ((self.seg_regs[REG_SS] as u32) << 4).wrapping_add(new_sp as u32);
-            data_bus.write16(addr32, push_val);
+            self.mem_write16(data_bus, REG_SS, new_sp, push_val);
             return;
         }
         self.mem_write16(data_bus, REG_SS, new_sp, push_val);
@@ -627,11 +626,6 @@ impl Cpu {
     }
 
     #[inline]
-    pub(super) fn set_seg_reg(&mut self, reg_id: u8, write_val: u16) {
-        self.seg_regs[reg_id as usize] = write_val;
-    }
-
-    #[inline]
     pub(super) fn alu_add8(&mut self, a: u8, b: u8) -> u8 {
         self.flag_add8(a, b);
         a.wrapping_add(b)
@@ -916,19 +910,19 @@ impl Cpu {
             }
             _ => return,
         }
-        if self.is_i286() {
-            // Keep the 6-byte prefetch queue intact across REP iterations; execute_cpu
-            // resumes directly without re-fetching prefix/opcode from the queue.
-            self.rep_resume = Some(RepResumeState {
-                opcode: self.current_opcode,
-                rep_type: self.rep_type,
-                seg_override: self.seg_override,
-                use_seg_id: self.use_seg_id,
-                first_ip: self.first_ip,
-                next_ip: self.ip,
-            });
-        } else {
-            self.ip = self.first_ip;
-        }
+        // Keep the 6-byte prefetch queue intact across REP iterations on both NEC V30
+        // and Intel 80286; execute_cpu resumes directly via RepResumeState without
+        // re-fetching prefix/opcode bytes from the queue.
+        // Also rewind `self.ip = self.first_ip` (without flushing prefetch) so that
+        // architectural IP between iterations points at the first prefix byte.
+        self.rep_resume = Some(RepResumeState {
+            opcode: self.current_opcode,
+            rep_type: self.rep_type,
+            seg_override: self.seg_override,
+            use_seg_id: self.use_seg_id,
+            first_ip: self.first_ip,
+            next_ip: self.ip,
+        });
+        self.ip = self.first_ip;
     }
 }

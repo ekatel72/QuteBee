@@ -4,7 +4,7 @@
 // Original work: Copyright (C) 2020 Mike Chambers (GPL-2.0-or-later).
 
 use super::{
-    cpu::{CpuFault, REG_BP, REG_CS, REG_SS},
+    cpu::{CpuFault, REG_BP, REG_SS},
     modules::disk::{fdc::FddDriveStatus, hdd::SasiDriveStatus},
     AudioVolumeConfig, Machine, ResetKind,
 };
@@ -16,6 +16,8 @@ use crate::{
 use anyhow::Result;
 use std::{collections::VecDeque, path::PathBuf};
 
+#[cfg(debug_assertions)]
+use super::cpu::REG_CS;
 #[cfg(debug_assertions)]
 #[allow(unused)]
 use crate::types::{DEBUG2_FIRED, LOGGING_ENABLED};
@@ -204,7 +206,7 @@ impl Machine {
             }
 
             let opcode = if let Some(resume) = self.cpu.take_rep_resume() {
-                // 80286 REP continuation: execute next string iteration without
+                // V30 / 80286 REP continuation: execute next string iteration without
                 // re-fetching from or disturbing the 6-byte prefetch queue.
                 self.cpu.begin_rep_continuation(resume);
                 resume.opcode

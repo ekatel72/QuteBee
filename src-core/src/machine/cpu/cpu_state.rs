@@ -595,6 +595,9 @@ impl Cpu {
         self.first_ip = resume.first_ip;
         self.ip = resume.next_ip;
         self.current_opcode = resume.opcode;
+        // Compensate for `add_string_cycles` subtracting `TimingType::Override`
+        // (2 cycles on V30, 0 cycles on 80286) so per-iteration REP timing stays exact.
+        self.add_cycles_type(TimingType::Override);
     }
 
     #[inline]
@@ -685,10 +688,6 @@ impl Cpu {
     pub fn hard_reset(&mut self) {
         self.reset();
         self.cycles = 0;
-    }
-
-    pub fn step_ip(&mut self, x: u16) {
-        self.ip = self.ip.wrapping_add(x);
     }
 
     pub(super) fn build_flags_word(&self) -> u16 {

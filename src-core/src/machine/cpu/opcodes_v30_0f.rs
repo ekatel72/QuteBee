@@ -18,8 +18,7 @@ impl Cpu {
             self.x0f_i286(databus);
             return;
         }
-        let sub = databus.read_segment_u8(self.seg_regs[REG_CS], self.ip);
-        self.step_ip(1);
+        let sub = self.fetch_code_u8(databus);
 
         match sub {
             // --- Bit manipulation with CL (0x10..=0x17) ---
@@ -121,8 +120,7 @@ impl Cpu {
                 // TEST1 r/m8, imm3
                 self.mod_reg_rm(databus);
                 let val = self.read_rm_8(databus, self.rm);
-                let bit = databus.read_segment_u8(self.seg_regs[REG_CS], self.ip) & 0x07;
-                self.step_ip(1);
+                let bit = self.fetch_code_u8(databus) & 0x07;
                 self.zf = ((val & (1u8 << bit)) == 0) as u8;
                 self.cf = 0;
                 self.of = 0;
@@ -135,8 +133,7 @@ impl Cpu {
                 // TEST1 r/m16, imm4
                 self.mod_reg_rm(databus);
                 let val = self.read_rm_16(databus, self.rm);
-                let bit = databus.read_segment_u8(self.seg_regs[REG_CS], self.ip) & 0x0F;
-                self.step_ip(1);
+                let bit = self.fetch_code_u8(databus) & 0x0F;
                 self.zf = ((val & (1u16 << bit)) == 0) as u8;
                 self.cf = 0;
                 self.of = 0;
@@ -149,8 +146,7 @@ impl Cpu {
                 // CLR1 r/m8, imm3
                 self.mod_reg_rm(databus);
                 let val = self.read_rm_8(databus, self.rm);
-                let bit = databus.read_segment_u8(self.seg_regs[REG_CS], self.ip) & 0x07;
-                self.step_ip(1);
+                let bit = self.fetch_code_u8(databus) & 0x07;
                 self.write_rm_8(databus, self.rm, val & !(1u8 << bit));
                 self.add_cycles_m(
                     CYCLES_V30[TimingType::Clr1ImmReg as usize],
@@ -161,8 +157,7 @@ impl Cpu {
                 // CLR1 r/m16, imm4
                 self.mod_reg_rm(databus);
                 let val = self.read_rm_16(databus, self.rm);
-                let bit = databus.read_segment_u8(self.seg_regs[REG_CS], self.ip) & 0x0F;
-                self.step_ip(1);
+                let bit = self.fetch_code_u8(databus) & 0x0F;
                 self.write_rm_16(databus, self.rm, val & !(1u16 << bit));
                 self.add_cycles_m(
                     CYCLES_V30[TimingType::Clr1ImmReg as usize],
@@ -173,8 +168,7 @@ impl Cpu {
                 // SET1 r/m8, imm3
                 self.mod_reg_rm(databus);
                 let val = self.read_rm_8(databus, self.rm);
-                let bit = databus.read_segment_u8(self.seg_regs[REG_CS], self.ip) & 0x07;
-                self.step_ip(1);
+                let bit = self.fetch_code_u8(databus) & 0x07;
                 self.write_rm_8(databus, self.rm, val | (1u8 << bit));
                 self.add_cycles_m(
                     CYCLES_V30[TimingType::SetNot1ImmReg as usize],
@@ -185,8 +179,7 @@ impl Cpu {
                 // SET1 r/m16, imm4
                 self.mod_reg_rm(databus);
                 let val = self.read_rm_16(databus, self.rm);
-                let bit = databus.read_segment_u8(self.seg_regs[REG_CS], self.ip) & 0x0F;
-                self.step_ip(1);
+                let bit = self.fetch_code_u8(databus) & 0x0F;
                 self.write_rm_16(databus, self.rm, val | (1u16 << bit));
                 self.add_cycles_m(
                     CYCLES_V30[TimingType::SetNot1ImmReg as usize],
@@ -197,8 +190,7 @@ impl Cpu {
                 // NOT1 r/m8, imm3
                 self.mod_reg_rm(databus);
                 let val = self.read_rm_8(databus, self.rm);
-                let bit = databus.read_segment_u8(self.seg_regs[REG_CS], self.ip) & 0x07;
-                self.step_ip(1);
+                let bit = self.fetch_code_u8(databus) & 0x07;
                 self.write_rm_8(databus, self.rm, val ^ (1u8 << bit));
                 self.add_cycles_m(
                     CYCLES_V30[TimingType::SetNot1ImmReg as usize],
@@ -209,8 +201,7 @@ impl Cpu {
                 // NOT1 r/m16, imm4
                 self.mod_reg_rm(databus);
                 let val = self.read_rm_16(databus, self.rm);
-                let bit = databus.read_segment_u8(self.seg_regs[REG_CS], self.ip) & 0x0F;
-                self.step_ip(1);
+                let bit = self.fetch_code_u8(databus) & 0x0F;
                 self.write_rm_16(databus, self.rm, val ^ (1u16 << bit));
                 self.add_cycles_m(
                     CYCLES_V30[TimingType::SetNot1ImmReg as usize],
@@ -255,8 +246,7 @@ impl Cpu {
 
             // --- Bitfield operations (0x31 INS reg, 0x33 EXT reg, 0x39 INS imm, 0x3B EXT imm) ---
             0x31 => {
-                let modrm = databus.read_segment_u8(self.seg_regs[REG_CS], self.ip);
-                self.step_ip(1);
+                let modrm = self.fetch_code_u8(databus);
                 let pos_reg = BYTE_REG_TABLE[(modrm & 0x07) as usize] as usize;
                 let len_reg = BYTE_REG_TABLE[((modrm >> 3) & 0x07) as usize] as usize;
                 let len = ((self.reg8(len_reg) & 0x0F) as u32) + 1;
@@ -264,8 +254,7 @@ impl Cpu {
                 self.add_cycles(CYCLES_V30[TimingType::InsBitReg as usize]);
             }
             0x33 => {
-                let modrm = databus.read_segment_u8(self.seg_regs[REG_CS], self.ip);
-                self.step_ip(1);
+                let modrm = self.fetch_code_u8(databus);
                 let pos_reg = BYTE_REG_TABLE[(modrm & 0x07) as usize] as usize;
                 let len_reg = BYTE_REG_TABLE[((modrm >> 3) & 0x07) as usize] as usize;
                 let len = ((self.reg8(len_reg) & 0x0F) as u32) + 1;
@@ -273,20 +262,16 @@ impl Cpu {
                 self.add_cycles(CYCLES_V30[TimingType::ExtBitReg as usize]);
             }
             0x39 => {
-                let modrm = databus.read_segment_u8(self.seg_regs[REG_CS], self.ip);
-                self.step_ip(1);
-                let imm = databus.read_segment_u8(self.seg_regs[REG_CS], self.ip);
-                self.step_ip(1);
+                let modrm = self.fetch_code_u8(databus);
+                let imm = self.fetch_code_u8(databus);
                 let pos_reg = BYTE_REG_TABLE[(modrm & 0x07) as usize] as usize;
                 let len = ((imm & 0x0F) as u32) + 1;
                 self.v30_ins_bitfield(databus, pos_reg, len);
                 self.add_cycles(CYCLES_V30[TimingType::InsBitImm as usize]);
             }
             0x3B => {
-                let modrm = databus.read_segment_u8(self.seg_regs[REG_CS], self.ip);
-                self.step_ip(1);
-                let imm = databus.read_segment_u8(self.seg_regs[REG_CS], self.ip);
-                self.step_ip(1);
+                let modrm = self.fetch_code_u8(databus);
+                let imm = self.fetch_code_u8(databus);
                 let pos_reg = BYTE_REG_TABLE[(modrm & 0x07) as usize] as usize;
                 let len = ((imm & 0x0F) as u32) + 1;
                 self.v30_ext_bitfield(databus, pos_reg, len);
@@ -295,8 +280,7 @@ impl Cpu {
 
             // --- BRKEM imm8 (8080 emulation mode: out of scope for PC-9801VX21) ---
             0xFF => {
-                let vec_num = databus.read_segment_u8(self.seg_regs[REG_CS], self.ip);
-                self.step_ip(1);
+                let vec_num = self.fetch_code_u8(databus);
                 log::warn!(
                     "V30 BRKEM {:02X}h at {:04X}:{:04X} (8080 emulation mode unsupported)",
                     vec_num,
@@ -341,7 +325,7 @@ impl Cpu {
             self.cf = (sum > 99) as u8;
             let rem = sum % 100;
             let bcd = (((rem / 10) << 4) | (rem % 10)) as u8;
-            databus.write_segment_u8(self.seg_regs[REG_ES], di, bcd);
+            self.mem_write8(databus, REG_ES, di, bcd);
             if bcd != 0 {
                 self.zf = 0;
             }
@@ -375,7 +359,7 @@ impl Cpu {
             };
             let bcd = (((diff / 10) << 4) | (diff % 10)) as u8;
             if write_back {
-                databus.write_segment_u8(self.seg_regs[REG_ES], di, bcd);
+                self.mem_write8(databus, REG_ES, di, bcd);
             }
             if bcd != 0 {
                 self.zf = 0;
@@ -394,7 +378,7 @@ impl Cpu {
         let mut w0 = databus.read_segment_u16(self.seg_regs[REG_ES], self.regs[REG_DI]) as u32;
         let lo_mask = (mask << pos) & 0xFFFF;
         w0 = (w0 & !lo_mask) | ((src_bits << pos) & 0xFFFF);
-        databus.write_segment_u16(self.seg_regs[REG_ES], self.regs[REG_DI], w0 as u16);
+        self.mem_write16(databus, REG_ES, self.regs[REG_DI], w0 as u16);
 
         if pos + len > 15 {
             self.regs[REG_DI] = self.regs[REG_DI].wrapping_add(2);
@@ -404,7 +388,7 @@ impl Cpu {
                 let mut w1 =
                     databus.read_segment_u16(self.seg_regs[REG_ES], self.regs[REG_DI]) as u32;
                 w1 = (w1 & !hi_mask) | ((src_bits >> (16 - pos)) & hi_mask);
-                databus.write_segment_u16(self.seg_regs[REG_ES], self.regs[REG_DI], w1 as u16);
+                self.mem_write16(databus, REG_ES, self.regs[REG_DI], w1 as u16);
             }
         }
         self.set_reg8(pos_reg, ((pos + len) & 0x0F) as u8);

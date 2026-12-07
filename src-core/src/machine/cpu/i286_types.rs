@@ -59,8 +59,17 @@ pub const SYS_TYPE_TRAP_GATE: u8 = 0x07;
 /// Maximum instruction length on Intel 80286 (bytes, including prefixes).
 pub const I286_MAX_INST_LEN: u8 = 10;
 
+/// Shared Prefetch Instruction Queue capacity (6 bytes on both NEC V30 uPD70116
+/// and Intel 80286, matching their 16-bit external data bus).
+pub const PREFETCH_QUEUE_LEN: usize = 6;
+
+/// NEC V30 (uPD70116) Prefetch Instruction Queue capacity (6 bytes).
+#[allow(unused)]
+pub const V30_PREFETCH_LEN: usize = PREFETCH_QUEUE_LEN;
+
 /// Intel 80286 Prefetch Instruction Queue capacity (6 bytes).
-pub const I286_PREFETCH_LEN: usize = 6;
+#[allow(unused)]
+pub const I286_PREFETCH_LEN: usize = PREFETCH_QUEUE_LEN;
 
 /// Fault raised during 80286 instruction fetch, decode, or execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -331,8 +340,9 @@ impl RawDescriptor {
     }
 }
 
-/// Active `REP` string instruction state on 80286 so iterations execute without
-/// re-fetching bytes from (or flushing) the 6-byte Prefetch Instruction Queue.
+/// Active `REP` / `REPE` / `REPNE` / `REPC` / `REPNC` string instruction state on
+/// NEC V30 and Intel 80286 so iterations execute without re-fetching bytes from
+/// (or flushing) the 6-byte Prefetch Instruction Queue.
 #[derive(Debug, Clone, Copy)]
 pub struct RepResumeState {
     pub opcode: u8,
@@ -343,10 +353,10 @@ pub struct RepResumeState {
     pub next_ip: u16,
 }
 
-/// Intel 80286 6-byte Prefetch Instruction Queue (FIFO).
+/// 6-byte Prefetch Instruction Queue (FIFO) shared by NEC V30 and Intel 80286.
 #[derive(Debug, Clone)]
 pub struct PrefetchQueue {
-    buf: [u8; I286_PREFETCH_LEN],
+    buf: [u8; PREFETCH_QUEUE_LEN],
     head: usize,
     len: usize,
     cur_ip: u16,
@@ -365,7 +375,7 @@ impl Default for PrefetchQueue {
 impl PrefetchQueue {
     pub const fn new() -> Self {
         Self {
-            buf: [0; I286_PREFETCH_LEN],
+            buf: [0; PREFETCH_QUEUE_LEN],
             head: 0,
             len: 0,
             cur_ip: 0,
@@ -406,6 +416,8 @@ impl PrefetchQueue {
 
     /// Refills the queue up to 6 bytes from memory, stopping cleanly before
     /// exceeding `cs_limit` (in Protected Mode) or wrapping past `0xFFFF` on limited segments.
+    /// On NEC V30 (`protected_mode = false`, `cs_limit = 0xFFFF`), `fetch_ip` wraps freely
+    /// across `0xFFFF -> 0x0000` within the 64KB code segment.
     pub fn refill<F>(
         &mut self,
         cs_base: u32,
@@ -417,7 +429,7 @@ impl PrefetchQueue {
         F: FnMut(u32) -> u8,
     {
         self.sync_cursor(cs_base, cs_limit, ip);
-        while self.len < I286_PREFETCH_LEN {
+        while self.len < PREFETCH_QUEUE_LEN {
             if protected_mode {
                 // Do not speculatively fetch past CS.limit or wrap 0xFFFF -> 0x0000.
                 if self.fetch_ip > cs_limit {
@@ -431,7 +443,7 @@ impl PrefetchQueue {
             }
             let phys = (cs_base.wrapping_add(self.fetch_ip as u32)) & 0xFF_FFFF;
             let byte = read_phys(phys);
-            let tail = (self.head + self.len) % I286_PREFETCH_LEN;
+            let tail = (self.head + self.len) % PREFETCH_QUEUE_LEN;
             self.buf[tail] = byte;
             self.len += 1;
             if protected_mode && self.fetch_ip == 0xFFFF {
@@ -467,7 +479,7 @@ impl PrefetchQueue {
             }
         }
         let b = self.buf[self.head];
-        self.head = (self.head + 1) % I286_PREFETCH_LEN;
+        self.head = (self.head + 1) % PREFETCH_QUEUE_LEN;
         self.len -= 1;
         self.cur_ip = self.cur_ip.wrapping_add(1);
         Some(b)

@@ -620,6 +620,7 @@ impl Cpu {
         if self.faulted {
             return;
         }
+        self.refill_prefetch(databus);
         databus.write_port_u8(self.regs[REG_DX], v);
         if self.df != 0 {
             self.regs[REG_SI] = self.regs[REG_SI].wrapping_sub(1);
@@ -642,6 +643,7 @@ impl Cpu {
         if self.faulted {
             return;
         }
+        self.refill_prefetch(databus);
         databus.write_port_u16(self.regs[REG_DX], v);
         if self.df != 0 {
             self.regs[REG_SI] = self.regs[REG_SI].wrapping_sub(2);

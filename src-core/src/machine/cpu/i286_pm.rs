@@ -37,22 +37,34 @@ impl Cpu {
 
     #[inline]
     pub fn refill_prefetch(&mut self, databus: &mut DataBus) {
-        if self.cpu_model != CpuModel::I286 {
+        let ip = self.ip;
+        if self.cpu_model == CpuModel::V30 {
+            // NEC V30 has a 20-bit external address bus (A0..A19) and a 6-byte FIFO.
+            let cs_base = (self.seg_regs[REG_CS] as u32) << 4;
+            self.prefetch.refill(cs_base, 0xFFFF, ip, false, |phys| {
+                databus.read8(phys & 0x0F_FFFF)
+            });
             return;
         }
         let cs = self.seg_cache[REG_CS];
         let pm = self.is_protected_mode();
-        let ip = self.ip;
         self.prefetch
             .refill(cs.base, cs.limit, ip, pm, |phys| databus.read8(phys));
     }
 
-    /// Fetches one instruction stream byte at `CS:IP` (via 6-byte prefetch queue on 80286,
-    /// direct segment read on V30) and advances `IP` by 1.
+    /// Fetches one instruction stream byte at `CS:IP` through the 6-byte Prefetch
+    /// Instruction Queue (shared by NEC V30 and Intel 80286) and advances `IP` by 1.
     #[inline]
     pub(crate) fn fetch_code_u8(&mut self, databus: &mut DataBus) -> u8 {
         if self.cpu_model == CpuModel::V30 {
-            let b = databus.read_segment_u8(self.seg_regs[REG_CS], self.ip);
+            let cs_base = (self.seg_regs[REG_CS] as u32) << 4;
+            let ip = self.ip;
+            let b = self
+                .prefetch
+                .pop(cs_base, 0xFFFF, ip, false, |phys| {
+                    databus.read8(phys & 0x0F_FFFF)
+                })
+                .unwrap_or(0);
             self.ip = self.ip.wrapping_add(1);
             return b;
         }
@@ -205,10 +217,15 @@ impl Cpu {
         value: u8,
     ) {
         if let Some(phys) = self.translate_write(databus, seg_id, offset, 1) {
-            // BIU refills the 6-byte prefetch queue before the data write hits memory,
-            // matching real 80286 self-modifying code / prefetch-length behavior.
+            // BIU/BCU refills the 6-byte prefetch queue before the data write hits memory,
+            // matching real NEC V30 & Intel 80286 self-modifying code / prefetch-length behavior.
             self.refill_prefetch(databus);
-            databus.write8(phys, value);
+            let addr = if self.cpu_model == CpuModel::V30 {
+                phys & 0x0F_FFFF
+            } else {
+                phys
+            };
+            databus.write8(addr, value);
         }
     }
 
@@ -221,13 +238,20 @@ impl Cpu {
         value: u16,
     ) {
         if self.cpu_model == CpuModel::V30 {
+            self.refill_prefetch(databus);
             let base = (self.seg_regs[seg_id] as u32) << 4;
             if offset == 0xFFFF {
-                databus.write8(base + 0xFFFF, value as u8);
-                databus.write8(base, (value >> 8) as u8);
+                databus.write8((base + 0xFFFF) & 0x0F_FFFF, value as u8);
+                databus.write8(base & 0x0F_FFFF, (value >> 8) as u8);
                 return;
             }
-            databus.write16(base + offset as u32, value);
+            let lo_addr = (base + offset as u32) & 0x0F_FFFF;
+            if lo_addr == 0x0F_FFFF {
+                databus.write8(0x0F_FFFF, value as u8);
+                databus.write8(0x00_0000, (value >> 8) as u8);
+            } else {
+                databus.write16(lo_addr, value);
+            }
             return;
         }
         if let Some(phys) = self.translate_write(databus, seg_id, offset, 2) {
