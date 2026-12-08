@@ -612,6 +612,23 @@ impl Pc98Sasi {
             *slot = slot.merge(kind);
         }
     }
+
+    #[inline]
+    pub fn is_irq_asserted(&self) -> bool {
+        self.isrint != 0
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn debug_summary(&self) -> String {
+        format!(
+            "phase={:?} ocr={:02X} isrint={:02X} drv=[{},{}]",
+            self.phase,
+            self.ocr,
+            self.isrint,
+            self.drives[0].is_some(),
+            self.drives[1].is_some()
+        )
+    }
 }
 
 #[cfg(test)]

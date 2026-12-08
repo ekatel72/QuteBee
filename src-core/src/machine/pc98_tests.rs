@@ -1983,3 +1983,186 @@ fn pc98_p16_msdos_dir_detects_floppy_hotswap() {
         "Expected dos33-3 files in DIR B: after hot-swap, got:\n{after}"
     );
 }
+
+fn make_p20_test_config(enable_sound86: bool) -> MachineConfig {
+    MachineConfig {
+        clock_mhz: PC98_DEFAULT_SPEED,
+        pc98: Pc98Config {
+            bios_data: Some(vec![0x90; PC98_BIOS_ROM_SIZE]),
+            itf_data: Some(vec![0x90; PC98_ITF_ROM_SIZE]),
+            enable_sound86,
+            ..Pc98Config::default()
+        },
+    }
+}
+
+#[test]
+fn p20_cbus_sound86_enable_toggle_controls_ports_and_ext_rom() {
+    // Sound86 disabled -> Sound ROM 0xCC000 and OPNA/86PCM ports are unmapped (0xFF)
+    let mut m = Machine::new();
+    m.init(make_p20_test_config(false));
+
+    assert_eq!(m.data_bus.read8(0xCC000 + 0x2E00), 0xFF);
+    assert_eq!(m.data_bus.read_port_u8(0xA460), 0xFF);
+    let infos = m.data_bus.cbus_slot_infos();
+    let s86 = infos
+        .iter()
+        .find(|i| i.slot == crate::machine::CbusSlotId::SOUND86)
+        .unwrap();
+    assert!(!s86.enabled);
+    assert!(s86.ext_rom.is_none());
+
+    // Sound86 enabled -> Sound ROM 0xCC000 (16KB) and 0xA460 board ID respond
+    let mut m_on = Machine::new();
+    m_on.init(make_p20_test_config(true));
+
+    assert_eq!(m_on.data_bus.read8(0xCC000 + 0x2E00), 0x01);
+    assert_eq!(m_on.data_bus.read_port_u8(0xA460) & 0xF0, 0x40);
+    let infos_on = m_on.data_bus.cbus_slot_infos();
+    let s86_on = infos_on
+        .iter()
+        .find(|i| i.slot == crate::machine::CbusSlotId::SOUND86)
+        .unwrap();
+    assert!(s86_on.enabled);
+    assert_eq!(s86_on.ext_rom, Some((0xCC000, 0x4000)));
+}
+
+#[test]
+fn p20_cbus_custom_device_attach_io16_ext_rom_irq_and_detach() {
+    use crate::machine::{CbusAction, CbusDevice, CbusIoCtx};
+
+    struct DummyCbusBoard {
+        reg16: u16,
+        rom: Vec<u8>,
+    }
+
+    impl CbusDevice for DummyCbusBoard {
+        fn name(&self) -> &str {
+            "Test C-Bus Board"
+        }
+        fn io_ports(&self) -> &[u16] {
+            &[0xD000, 0xD002]
+        }
+        fn irq(&self) -> Option<u8> {
+            Some(6)
+        }
+        fn ext_rom(&self) -> Option<(u32, &[u8])> {
+            Some((0xD8000, &self.rom))
+        }
+        fn reset(&mut self) {
+            self.reg16 = 0;
+        }
+        fn read_io8(&mut self, port: u16, _ctx: CbusIoCtx) -> (u8, CbusAction) {
+            match port {
+                0xD000 => (self.reg16 as u8, CbusAction::default()),
+                0xD002 => (
+                    (self.reg16 >> 8) as u8,
+                    CbusAction {
+                        deassert_irq: Some(6),
+                        ..Default::default()
+                    },
+                ),
+                _ => (0xFF, CbusAction::default()),
+            }
+        }
+        fn write_io8(&mut self, port: u16, value: u8, _ctx: CbusIoCtx) -> CbusAction {
+            match port {
+                0xD000 => {
+                    self.reg16 = (self.reg16 & 0xFF00) | value as u16;
+                    CbusAction::default()
+                }
+                0xD002 => {
+                    self.reg16 = (self.reg16 & 0x00FF) | ((value as u16) << 8);
+                    CbusAction {
+                        assert_irq: Some(6),
+                        ..Default::default()
+                    }
+                }
+                _ => CbusAction::default(),
+            }
+        }
+        fn read_io16(&mut self, port: u16, _ctx: CbusIoCtx) -> Option<(u16, CbusAction)> {
+            if port == 0xD000 {
+                Some((self.reg16, CbusAction::default()))
+            } else {
+                None
+            }
+        }
+        fn write_io16(&mut self, port: u16, value: u16, _ctx: CbusIoCtx) -> Option<CbusAction> {
+            if port == 0xD000 {
+                self.reg16 = value;
+                Some(CbusAction::default())
+            } else {
+                None
+            }
+        }
+    }
+
+    let mut rom = vec![0x90u8; 0x1000];
+    rom[0] = 0x55;
+    rom[1] = 0xAA;
+
+    let mut m = Machine::new();
+    m.init(make_p20_test_config(true));
+
+    let slot = m
+        .data_bus
+        .attach_cbus_device(Box::new(DummyCbusBoard { reg16: 0, rom }))
+        .expect("custom C-Bus board should attach cleanly");
+
+    // Extension ROM is readable and write-protected
+    assert_eq!(m.data_bus.read8(0xD8000), 0x55);
+    assert_eq!(m.data_bus.read8(0xD8001), 0xAA);
+    m.data_bus.write8(0xD8000, 0x00);
+    assert_eq!(m.data_bus.read8(0xD8000), 0x55);
+
+    // Native 16-bit I/O works through C-Bus dispatch
+    m.data_bus.write_port_u16(0xD000, 0xBEEF);
+    assert_eq!(m.data_bus.read_port_u16(0xD000), 0xBEEF);
+
+    // Writing 0xD002 raises IRQ 6 on master PIC (unmask IRQ 6 first)
+    m.data_bus.write_port_u8(0x02, 0x00);
+    m.data_bus.write_port_u8(0xD002, 0x12);
+    assert_eq!(m.data_bus.pic8259_nextintr(), Some(0x0E)); // INT 0Eh = IRQ 6
+
+    // Detaching restores open bus for both I/O ports and extension ROM
+    assert!(m.data_bus.detach_cbus_device(slot).is_some());
+    assert_eq!(m.data_bus.read_port_u8(0xD000), 0xFF);
+    assert_eq!(m.data_bus.read8(0xD8000), 0xFF);
+}
+
+#[test]
+fn p20_cbus_ext_rom_overlap_is_rejected() {
+    use crate::machine::{CbusAction, CbusDevice, CbusIoCtx};
+
+    struct OverlapBoard(Vec<u8>);
+    impl CbusDevice for OverlapBoard {
+        fn name(&self) -> &str {
+            "Overlap Board"
+        }
+        fn io_ports(&self) -> &[u16] {
+            &[0xD100]
+        }
+        fn ext_rom(&self) -> Option<(u32, &[u8])> {
+            Some((0xCC000, &self.0)) // Collides with PC-9801-86 Sound ROM
+        }
+        fn reset(&mut self) {}
+        fn read_io8(&mut self, _port: u16, _ctx: CbusIoCtx) -> (u8, CbusAction) {
+            (0xFF, CbusAction::default())
+        }
+        fn write_io8(&mut self, _port: u16, _value: u8, _ctx: CbusIoCtx) -> CbusAction {
+            CbusAction::default()
+        }
+    }
+
+    let mut m = Machine::new();
+    m.init(make_p20_test_config(true));
+
+    let err = m
+        .data_bus
+        .attach_cbus_device(Box::new(OverlapBoard(vec![0xAA; 0x1000])))
+        .expect_err("overlapping extension ROM must be rejected");
+    assert!(err.contains("overlaps"), "unexpected error: {err}");
+    // Port 0xD100 must NOT remain registered after failed attach
+    assert_eq!(m.data_bus.read_port_u8(0xD100), 0xFF);
+}

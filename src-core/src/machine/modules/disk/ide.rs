@@ -126,11 +126,6 @@ impl Pc98Ide {
         self.irq_pending = false;
     }
 
-    #[inline]
-    fn primary_channel_selected(&self) -> bool {
-        (self.bank[1] & 0x01) == 0
-    }
-
     /// Consumes a pending IDE IRQ edge if interrupts are enabled (`nIEN == 0`).
     pub fn take_irq_request(&mut self) -> bool {
         if self.irq_pending && (self.ctrl & IDECTRL_NIEN) == 0 {
@@ -139,6 +134,29 @@ impl Pc98Ide {
         } else {
             false
         }
+    }
+
+    #[inline]
+    pub fn is_irq_asserted(&self) -> bool {
+        self.irq_pending
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn debug_summary(&self) -> String {
+        format!(
+            "phase={:?} drv={} bank={:02X}/{:02X} stat={:02X} irq={}",
+            self.phase,
+            self.selected_drive,
+            self.bank[0],
+            self.bank[1],
+            self.regs[self.selected_drive].status,
+            self.irq_pending
+        )
+    }
+
+    #[inline]
+    fn primary_channel_selected(&self) -> bool {
+        (self.bank[1] & 0x01) == 0
     }
 
     fn raise_irq(&mut self) {

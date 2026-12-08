@@ -31,12 +31,20 @@ const IRQ_NAMES: [&str; 16] = [
     "IRQ15 (Reserved)",
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DebugIoTarget {
+    #[default]
+    Onboard,
+    Cbus(u8),
+    Unmapped,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DebugIoStat {
     pub count: u64,
     pub first_val: u8,
     pub last_val: u8,
-    pub mapped: bool,
+    pub target: DebugIoTarget,
 }
 
 pub struct DebugProbe {
@@ -364,16 +372,28 @@ impl DebugProbe {
         );
         for &((port, is_write), st) in ios.iter().take(25) {
             let dir = if is_write { "OUT" } else { "IN " };
-            let mapped = if st.mapped { "mapped" } else { "UNMAPPED!" };
+            let status_buf: String;
+            let status: &str = match st.target {
+                DebugIoTarget::Onboard => "onboard",
+                DebugIoTarget::Cbus(slot) => {
+                    status_buf = format!("cbus#{slot}");
+                    &status_buf
+                }
+                DebugIoTarget::Unmapped => "UNMAPPED!",
+            };
             let _ = writeln!(
                 report,
                 "  0x{:04X} | {} | {:>10} |      0x{:02X} |     0x{:02X} | {}",
-                port, dir, st.count, st.first_val, st.last_val, mapped
+                port, dir, st.count, st.first_val, st.last_val, status
             );
         }
         let _ = writeln!(report);
 
-        let unmapped: Vec<_> = ios.iter().filter(|(_, st)| !st.mapped).collect();
+        let unmapped: Vec<_> = ios
+            .iter()
+            .filter(|(_, st)| st.target == DebugIoTarget::Unmapped)
+            .collect();
+
         let _ = writeln!(
             report,
             "### Unmapped I/O Port Accesses ({} entries)",

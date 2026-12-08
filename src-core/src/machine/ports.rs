@@ -3,6 +3,7 @@
 // Ported to Rust and modified from XTulator (`XTulator/ports.c`).
 // Original work: Copyright (C) 2020 Mike Chambers (GPL-2.0-or-later).
 
+use crate::machine::cbus::CbusSlotId;
 use crate::machine::chipset::pc98_sys::Pc98DipSw;
 use std::collections::HashMap;
 
@@ -43,15 +44,11 @@ pub enum PortsCalleeId {
     Pc98KbdWrite,
     Pc98MouseRead,
     Pc98MouseWrite,
-    Pc98Sound86Read,
-    Pc98Sound86Write,
     Pc98FdcRead,
     Pc98FdcWrite,
-    Pc98SasiRead,
-    Pc98SasiWrite,
-    Pc98SasiBiosTrapWrite,
-    Pc98IdeRead,
-    Pc98IdeWrite,
+    Pc98CbusRead(CbusSlotId),
+    Pc98CbusWrite(CbusSlotId),
+
     // --- PC-98 RS-232C stub (out of scope) ---
     Pc98Rs232cStubRead,
     Pc98Rs232cStubWrite,
@@ -142,6 +139,22 @@ impl Ports {
             Some(PortsCalleeId::Pc98DipSwWrite)
         } else {
             None
+        }
+    }
+
+    pub fn unregister_port(&mut self, portnum: u16) {
+        if portnum < 256 {
+            self.low_read8[portnum as usize] = None;
+            self.low_write8[portnum as usize] = None;
+        } else {
+            self.high_read8.remove(&portnum);
+            self.high_write8.remove(&portnum);
+        }
+    }
+
+    pub fn unregister_ports(&mut self, ports: &[u16]) {
+        for &port in ports {
+            self.unregister_port(port);
         }
     }
 }

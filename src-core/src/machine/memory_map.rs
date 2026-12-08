@@ -5,6 +5,7 @@
 // Extended to 24-bit (16MB) PC-9801 address space with up to 14.6MB extended RAM,
 // 15MB memory hole (port 0x043B), and 128KB memory bank windows (ports 0x0461/0x0463).
 
+use crate::machine::cbus::CbusSlotId;
 use crate::machine::modules::disk::sasi::DEFAULT_SASI_BIOS_ROM;
 use crate::types::{
     PC98_BIOS_ROM_SIZE, PC98_EXT_MEM_14M_KB, PC98_EXT_MEM_BLOCK_SIZE, PC98_EXT_MEM_MAX_BYTES,
@@ -16,6 +17,8 @@ pub const MEMORY_RANGE: usize = 0x100000;
 pub const MEMORY_MASK: u32 = 0x0FFFFF;
 pub const MEMORY_MASK_24: u32 = 0xFF_FFFF;
 pub const PC98_DEFAULT_MEMSW: [u8; 8] = [0x48, 0x05, 0x04, 0x00, 0x01, 0x00, 0x00, 0x6E];
+pub const PC98_EXT_ROM_MIN: usize = 0xC0000;
+pub const PC98_EXT_ROM_MAX: usize = 0xE0000;
 
 const PC98_EXT_RAM_START: u32 = 0x10_0000;
 const PC98_HOLE_15M_START: u32 = 0xF0_0000;
@@ -63,8 +66,7 @@ pub struct MemoryMap {
     initial_memsw: [u8; 8],
     bios_rom: Vec<u8>,
     itf_rom: Vec<u8>,
-    sound_rom: Option<Vec<u8>>,
-    sasi_rom: Option<Vec<u8>>,
+    ext_roms: Vec<ExtRomRegion>,
     a20_enabled: bool,
     ext_ram: Vec<u8>,
     initial_mem_hole_15m: bool,
@@ -99,8 +101,7 @@ impl MemoryMap {
             initial_memsw: PC98_DEFAULT_MEMSW,
             bios_rom: Vec::new(),
             itf_rom: Vec::new(),
-            sound_rom: None,
-            sasi_rom: None,
+            ext_roms: Vec::new(),
             a20_enabled: false,
             ext_ram: Vec::new(),
             initial_mem_hole_15m: false,
@@ -140,8 +141,7 @@ impl MemoryMap {
         self.itf_bank = true;
         self.analog_16color = false;
         self.msw_accessable = false;
-        self.sound_rom = None;
-        self.sasi_rom = None;
+        self.ext_roms.clear();
         self.a20_enabled = false;
         self.ext_ram.clear();
         self.mem_hole_15m = self.initial_mem_hole_15m;
@@ -363,13 +363,8 @@ impl MemoryMap {
         if addr >= PC98_BIOS_START {
             return Err(MemoryError::InvalidAddress);
         }
-        if self.sound_rom.is_some()
-            && (PC98_SOUND_ROM_START..PC98_SOUND_ROM_START + PC98_SOUND_ROM_SIZE).contains(&addr)
-        {
-            return Err(MemoryError::InvalidAddress);
-        }
-        if self.sasi_rom.is_some()
-            && (PC98_SASI_ROM_START..PC98_SASI_ROM_START + PC98_SASI_ROM_SIZE).contains(&addr)
+        if (PC98_EXT_ROM_MIN..PC98_EXT_ROM_MAX).contains(&addr)
+            && self.ext_roms.iter().any(|r| r.contains(addr))
         {
             return Err(MemoryError::InvalidAddress);
         }
@@ -459,14 +454,9 @@ impl MemoryMap {
                 false,
             ));
         }
-        if (PC98_SOUND_ROM_START..PC98_SOUND_ROM_START + PC98_SOUND_ROM_SIZE).contains(&addr) {
-            if let Some(ref rom) = self.sound_rom {
-                return Ok((rom[addr - PC98_SOUND_ROM_START], false));
-            }
-        }
-        if (PC98_SASI_ROM_START..PC98_SASI_ROM_START + PC98_SASI_ROM_SIZE).contains(&addr) {
-            if let Some(ref rom) = self.sasi_rom {
-                return Ok((rom[addr - PC98_SASI_ROM_START], false));
+        if (PC98_EXT_ROM_MIN..PC98_EXT_ROM_MAX).contains(&addr) {
+            if let Some(rom) = self.ext_roms.iter().find(|r| r.contains(addr)) {
+                return Ok((rom.data[addr - rom.base], false));
             }
         }
         if (PC98_GRAM_E_START..PC98_GRAM_E_START + PC98_GRAM_E_SIZE).contains(&addr) {
@@ -497,13 +487,89 @@ impl MemoryMap {
         }
     }
 
+    /// Registers a read-only extension ROM in `0xC0000..=0xDFFFF` owned by `slot`.
+    /// Rejects out-of-range regions and overlaps with other C-Bus slots.
+    pub fn register_ext_rom(
+        &mut self,
+        slot: CbusSlotId,
+        base: u32,
+        data: Vec<u8>,
+        label: &'static str,
+    ) -> Result<(), String> {
+        let base = base as usize;
+        if data.is_empty() {
+            return Err(format!("Extension ROM '{}' is empty", label));
+        }
+        let end = base
+            .checked_add(data.len())
+            .ok_or_else(|| format!("Extension ROM '{}' address overflow", label))?;
+        if base < PC98_EXT_ROM_MIN || end > PC98_EXT_ROM_MAX {
+            return Err(format!(
+                "Extension ROM '{}' (0x{:05X}..0x{:05X}) outside C-Bus ROM window 0x{:05X}..0x{:05X}",
+                label, base, end, PC98_EXT_ROM_MIN, PC98_EXT_ROM_MAX
+            ));
+        }
+        for existing in &self.ext_roms {
+            if existing.slot == slot && existing.base == base {
+                continue;
+            }
+            if base < existing.end() && end > existing.base {
+                return Err(format!(
+                    "Extension ROM '{}' (0x{:05X}..0x{:05X}) overlaps '{}' (slot {}, 0x{:05X}..0x{:05X})",
+                    label,
+                    base,
+                    end,
+                    existing.label,
+                    existing.slot.0,
+                    existing.base,
+                    existing.end()
+                ));
+            }
+        }
+        self.ext_roms
+            .retain(|r| !(r.slot == slot && r.base == base));
+        self.ext_roms.push(ExtRomRegion {
+            slot,
+            base,
+            data,
+            label,
+        });
+        Ok(())
+    }
+
+    pub fn unregister_ext_rom_by_slot(&mut self, slot: CbusSlotId) {
+        self.ext_roms.retain(|r| r.slot != slot);
+    }
+
+    pub fn has_ext_rom_for_slot(&self, slot: CbusSlotId) -> bool {
+        self.ext_roms.iter().any(|r| r.slot == slot)
+    }
+
+    pub fn ext_rom_range_for_slot(&self, slot: CbusSlotId) -> Option<(u32, u32)> {
+        self.ext_roms
+            .iter()
+            .find(|r| r.slot == slot)
+            .map(|r| (r.base as u32, r.data.len() as u32))
+    }
+
+    #[allow(dead_code)]
+    pub fn ext_roms(&self) -> &[ExtRomRegion] {
+        &self.ext_roms
+    }
+
     pub fn set_pc98_sound_rom(&mut self, sound_rom: &[u8]) {
         assert_eq!(
             sound_rom.len(),
             PC98_SOUND_ROM_SIZE,
             "sound.rom must be 16KB (0x4000 bytes)"
         );
-        self.sound_rom = Some(sound_rom.to_vec());
+        self.register_ext_rom(
+            CbusSlotId::SOUND86,
+            PC98_SOUND_ROM_START as u32,
+            sound_rom.to_vec(),
+            "PC-9801-86 Sound ROM",
+        )
+        .expect("Failed to map Sound ROM");
     }
 
     /// Installs NP2's minimal Sound BIOS stub at 0xCC000 + 0x2E00 when no `sound.rom` is provided.
@@ -511,11 +577,17 @@ impl MemoryMap {
         const DEF_SOUND_ROM: [u8; 9] = [0x01, 0x00, 0x00, 0x00, 0xD2, 0x00, 0x08, 0x00, 0xCB];
         let mut rom = vec![0u8; PC98_SOUND_ROM_SIZE];
         rom[0x2E00..0x2E00 + DEF_SOUND_ROM.len()].copy_from_slice(&DEF_SOUND_ROM);
-        self.sound_rom = Some(rom);
+        self.register_ext_rom(
+            CbusSlotId::SOUND86,
+            PC98_SOUND_ROM_START as u32,
+            rom,
+            "PC-9801-86 Default Sound ROM",
+        )
+        .expect("Failed to map default Sound ROM");
     }
 
     pub fn has_sasi_rom(&self) -> bool {
-        self.sasi_rom.is_some()
+        self.has_ext_rom_for_slot(CbusSlotId::SASI)
     }
 
     pub fn set_pc98_sasi_rom(&mut self, sasi_rom: &[u8]) {
@@ -524,7 +596,13 @@ impl MemoryMap {
             PC98_SASI_ROM_SIZE,
             "sasi.rom must be 4KB (0x1000 bytes)"
         );
-        self.sasi_rom = Some(sasi_rom.to_vec());
+        self.register_ext_rom(
+            CbusSlotId::SASI,
+            PC98_SASI_ROM_START as u32,
+            sasi_rom.to_vec(),
+            "SASI BIOS ROM",
+        )
+        .expect("Failed to map SASI ROM");
     }
 
     /// Installs the built-in minimal SASI BIOS extension ROM stub at `0xD0000`
@@ -532,11 +610,37 @@ impl MemoryMap {
     pub fn set_pc98_default_sasi_rom(&mut self) {
         let mut rom = vec![0xFFu8; PC98_SASI_ROM_SIZE];
         rom[..DEFAULT_SASI_BIOS_ROM.len()].copy_from_slice(&DEFAULT_SASI_BIOS_ROM);
-        self.sasi_rom = Some(rom);
+        self.register_ext_rom(
+            CbusSlotId::SASI,
+            PC98_SASI_ROM_START as u32,
+            rom,
+            "Default SASI BIOS ROM",
+        )
+        .expect("Failed to map default SASI ROM");
     }
 
     #[cfg(debug_assertions)]
     pub fn dump_memory(&self) -> &[u8] {
         &*self.memory
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ExtRomRegion {
+    pub slot: CbusSlotId,
+    pub base: usize,
+    pub data: Vec<u8>,
+    pub label: &'static str,
+}
+
+impl ExtRomRegion {
+    #[inline]
+    pub fn end(&self) -> usize {
+        self.base + self.data.len()
+    }
+
+    #[inline]
+    pub fn contains(&self, addr: usize) -> bool {
+        addr >= self.base && addr < self.end()
     }
 }

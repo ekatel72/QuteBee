@@ -1,3 +1,4 @@
+mod cbus;
 mod chipset;
 mod cpu;
 mod data_bus;
@@ -13,6 +14,7 @@ mod pc98_tests;
 mod ports;
 mod timing;
 
+pub use cbus::{CbusAction, CbusDevice, CbusDeviceKind, CbusIoCtx, CbusSlotId, CbusSlotInfo};
 pub use chipset::pc98_sys::PC98_DEFAULT_DIPSW;
 pub use cpu::CpuModel;
 pub use machine_definition::{

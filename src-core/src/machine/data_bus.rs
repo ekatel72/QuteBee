@@ -5,6 +5,7 @@
 
 use crate::{
     machine::{
+        cbus::{CbusAction, CbusDevice, CbusIoCtx, CbusManager, CbusSlotId, CbusSlotInfo},
         chipset::{
             i8237::I8237A,
             i8255::{Pc98Printer8255, Pc98SysPort8255},
@@ -21,14 +22,13 @@ use crate::{
         memory_map::MemoryMap,
         modules::{
             audio::{
-                pc98_sound86::{Pc98Sound86, Sound86Action, TimerUpdate},
+                pc98_sound86::{Sound86Action, TimerUpdate},
                 pcspeaker::{PcSpeaker, PC_SPEAKER_GATE_TIMER2, PC_SPEAKER_USE_TIMER2},
             },
             disk::{
                 fdc::{FddDriveStatus, Pc98Fdc},
                 hdd::{DiskActivityKind, HddError, HddImage, SasiDriveStatus, MAX_HDD_SECTOR_SIZE},
-                ide::{Pc98Ide, IDE_DATA_PORT, IDE_IRQ},
-                sasi::{Pc98Sasi, SASI_BIOS_TRAP_PORT, SASI_DMACH, SASI_IRQ},
+                sasi::{SASI_DMACH, SASI_IRQ},
             },
             input::pc98_kbd::{Pc98KbdAction, Pc98Keyboard},
             input::pc98_mouse::Pc98Mouse,
@@ -49,7 +49,7 @@ use anyhow::Result;
 use std::path::PathBuf;
 
 #[cfg(debug_assertions)]
-use crate::machine::debug_probe::DebugIoStat;
+use crate::machine::debug_probe::{DebugIoStat, DebugIoTarget};
 #[cfg(debug_assertions)]
 use std::collections::HashMap;
 
@@ -68,16 +68,12 @@ pub struct DataBus {
     pc98_video: Pc98Video,
     pc98_fdc: Pc98Fdc,
     pc98_fdc_timer_id: Option<u32>,
-    pc98_sasi: Pc98Sasi,
+    cbus: CbusManager,
     pc98_sasi_timer_id: Option<u32>,
-    pc98_ide: Pc98Ide,
     pc98_kbd: Pc98Keyboard,
     pc98_kbd_timer_id: Option<u32>,
     pc98_mouse: Pc98Mouse,
     pc98_mouse_timer_id: Option<u32>,
-    pc98_sound86: Pc98Sound86,
-    pc98_sound86_enabled: bool,
-    pc98_sound86_adpcm: bool,
     initial_dipsw: [u8; 3],
     pc98_opna_timer_a_id: Option<u32>,
     pc98_opna_timer_b_id: Option<u32>,
@@ -107,16 +103,12 @@ impl DataBus {
             pc98_video: Pc98Video::new(),
             pc98_fdc: Pc98Fdc::new(),
             pc98_fdc_timer_id: None,
-            pc98_sasi: Pc98Sasi::new(),
+            cbus: CbusManager::new(),
             pc98_sasi_timer_id: None,
-            pc98_ide: Pc98Ide::new(),
             pc98_kbd: Pc98Keyboard::new(),
             pc98_kbd_timer_id: None,
             pc98_mouse: Pc98Mouse::new(),
             pc98_mouse_timer_id: None,
-            pc98_sound86: Pc98Sound86::new(),
-            pc98_sound86_enabled: false,
-            pc98_sound86_adpcm: false,
             initial_dipsw: PC98_DEFAULT_DIPSW,
             pc98_opna_timer_a_id: None,
             pc98_opna_timer_b_id: None,
@@ -230,14 +222,19 @@ impl DataBus {
         if let Some(id) = self.pc98_sasi_timer_id {
             self.timing.disable_timer(id);
         }
-        if self.pc98_sasi.fire_delayed_irq() {
+        if self.cbus.sasi_mut().fire_delayed_irq()
+            && self
+                .cbus
+                .irq_router_mut()
+                .assert(CbusSlotId::SASI, SASI_IRQ)
+        {
             self.pic_pc98.doirq(SASI_IRQ);
         }
         self.sync_pc98_sasi_dreq_and_irq();
     }
 
     pub fn pc98_sasi_mount_image(&mut self, unit: usize, image: HddImage) -> Result<()> {
-        self.pc98_sasi.mount_image(unit, image)?;
+        self.cbus.sasi_mut().mount_image(unit, image)?;
         if !self.mem_map.has_sasi_rom() {
             self.mem_map.set_pc98_default_sasi_rom();
         }
@@ -245,19 +242,45 @@ impl DataBus {
     }
 
     pub fn pc98_hdd_statuses(&self) -> [SasiDriveStatus; 2] {
-        self.pc98_sasi.drive_statuses()
+        self.cbus.sasi().drive_statuses()
     }
 
     pub fn has_dirty_pc98_sasi(&self) -> bool {
-        self.pc98_sasi.has_dirty_disk()
+        self.cbus.sasi().has_dirty_disk()
     }
 
     pub fn flush_pc98_sasi_to_disk(&mut self) -> Result<()> {
-        self.pc98_sasi.flush_to_disk()
+        self.cbus.sasi_mut().flush_to_disk()
     }
 
     pub fn take_pc98_sasi_bios_trap(&mut self) -> bool {
-        self.pc98_sasi.take_bios_trap()
+        self.cbus.sasi_mut().take_bios_trap()
+    }
+
+    pub fn take_pc98_hdd_activity(&mut self) -> [DiskActivityKind; 2] {
+        self.cbus.sasi_mut().take_activity()
+    }
+
+    pub fn attach_cbus_device(
+        &mut self,
+        dev: Box<dyn CbusDevice>,
+    ) -> std::result::Result<CbusSlotId, String> {
+        self.cbus
+            .attach_custom(dev, &mut self.ports, &mut self.mem_map)
+    }
+
+    pub fn detach_cbus_device(&mut self, slot: CbusSlotId) -> Option<Box<dyn CbusDevice>> {
+        let (dev, cleared_irqs) =
+            self.cbus
+                .detach_custom(slot, &mut self.ports, &mut self.mem_map)?;
+        for irq in cleared_irqs {
+            self.pic_pc98.clear_irq(irq);
+        }
+        Some(dev)
+    }
+
+    pub fn cbus_slot_infos(&self) -> Vec<CbusSlotInfo> {
+        self.cbus.slot_infos(&self.mem_map)
     }
 
     /// Executes SASI `INT 1Bh` BIOS call trapped from `DEFAULT_SASI_BIOS_ROM` (`0x07EF`).
@@ -280,16 +303,16 @@ impl DataBus {
             // SASI 3: Initialize — update MEMW_DISK_EQUIP (0x055C..0x055D) for both SASI #0 and #1,
             // and unmask IRQ 9 on the Slave PIC (matching real SASI extension ROM initialization).
             let mut equip = self.read16(0x0055C);
-            equip = (equip & 0xF0FF) | self.pc98_sasi.bios_disk_equip_bits();
+            equip = (equip & 0xF0FF) | self.cbus.sasi_mut().bios_disk_equip_bits();
             self.write16(0x0055C, equip);
-            if self.pc98_sasi.has_any_drive() {
+            if self.cbus.sasi_mut().has_any_drive() {
                 let slave_imr = self.pic_pc98.read(0x0A);
                 self.pic_pc98.write(0x0A, slave_imr & !0x02);
             }
             0x00
         } else {
             let unit = (al & 0x0F) as usize;
-            match self.pc98_sasi.drive_geometry(unit) {
+            match self.cbus.sasi_mut().drive_geometry(unit) {
                 None => 0x60, // Not Ready
                 Some(geom) => {
                     let sec_size = geom.sector_size as usize;
@@ -341,7 +364,7 @@ impl DataBus {
                                     while remain > 0 {
                                         let r = remain.min(sec_size);
                                         if r < sec_size {
-                                            let _ = self.pc98_sasi.read_sector_direct(
+                                            let _ = self.cbus.sasi_mut().read_sector_direct(
                                                 unit,
                                                 pos,
                                                 &mut work[..sec_size],
@@ -351,7 +374,7 @@ impl DataBus {
                                             *slot = self.read8(addr);
                                             addr = addr.wrapping_add(1);
                                         }
-                                        match self.pc98_sasi.write_sector_direct(
+                                        match self.cbus.sasi_mut().write_sector_direct(
                                             unit,
                                             pos,
                                             &work[..sec_size],
@@ -394,7 +417,7 @@ impl DataBus {
                                     let mut work = [0u8; MAX_HDD_SECTOR_SIZE];
                                     while remain > 0 {
                                         let r = remain.min(sec_size);
-                                        match self.pc98_sasi.read_sector_direct(
+                                        match self.cbus.sasi_mut().read_sector_direct(
                                             unit,
                                             pos,
                                             &mut work[..sec_size],
@@ -435,7 +458,7 @@ impl DataBus {
                                 match calc_pos() {
                                     Err(e) => e,
                                     Ok(pos) => {
-                                        match self.pc98_sasi.format_track_direct(unit, pos) {
+                                        match self.cbus.sasi_mut().format_track_direct(unit, pos) {
                                             Ok(()) => 0x00,
                                             Err(HddError::WriteProtected) => 0x70,
                                             Err(HddError::OutOfRange) => 0x40,
@@ -464,8 +487,8 @@ impl DataBus {
 
     pub fn on_cpu_freq_changed(&mut self, cpu_freq_hz: u64) {
         self.pit8253.set_cpu_freq(cpu_freq_hz);
-        if self.pc98_sound86_enabled {
-            self.pc98_sound86.on_cpu_freq_changed(cpu_freq_hz);
+        if self.cbus.sound86_enabled() {
+            self.cbus.sound86_mut().on_cpu_freq_changed(cpu_freq_hz);
         }
     }
 
@@ -490,14 +513,15 @@ impl DataBus {
     pub fn set_audio_volumes(&mut self, volume: AudioVolumeConfig) {
         let vol = volume.clamped();
         self.audio_volumes = vol;
-        self.pc98_sound86.set_gains(vol.opna, vol.pcm86);
+        self.cbus.sound86_mut().set_gains(vol.opna, vol.pcm86);
     }
 
     pub fn init(&mut self, config: &MachineConfig) {
         self.ports.clear();
         self.timing.clear_timers();
         self.initial_dipsw = config.pc98.dipsw;
-        self.pc98_sound86_adpcm = config.pc98.sound86_adpcm;
+        self.cbus
+            .set_sound86_flags(config.pc98.enable_sound86, config.pc98.sound86_adpcm);
 
         let bios_data = config
             .pc98
@@ -545,7 +569,9 @@ impl DataBus {
         self.pc98_kbd.reset();
         self.pc98_mouse.reset();
         self.reset_pcspeaker_state();
-        self.pc98_sasi.reset();
+        self.cbus.irq_router_mut().reset();
+        self.cbus.sasi_mut().reset();
+        self.cbus.ide_mut().reset();
 
         if let Some(ref img) = config.pc98.fd0_data {
             self.pc98_fdc
@@ -567,19 +593,21 @@ impl DataBus {
                 )
                 .expect("Failed to mount PC-98 fd1 image");
         }
-        let _ = self.pc98_sasi.unmount(0);
-        let _ = self.pc98_sasi.unmount(1);
+        let _ = self.cbus.sasi_mut().unmount(0);
+        let _ = self.cbus.sasi_mut().unmount(1);
         if let Some(ref hd0) = config.pc98.hd0_path {
-            self.pc98_sasi
+            self.cbus
+                .sasi_mut()
                 .mount_file(0, hd0)
                 .expect("Failed to mount PC-98 hd0 (SASI #0) image");
         }
         if let Some(ref hd1) = config.pc98.hd1_path {
-            self.pc98_sasi
+            self.cbus
+                .sasi_mut()
                 .mount_file(1, hd1)
                 .expect("Failed to mount PC-98 hd1 (SASI #1) image");
         }
-        if self.pc98_sasi.has_extended_or_ide_drive() {
+        if self.cbus.sasi().has_extended_or_ide_drive() {
             if config.pc98.sasi_rom_data.is_some() {
                 log::warn!(
                     "Mounted HDD exceeds legacy SASI (<=40MB, 256B/sec); \
@@ -589,7 +617,7 @@ impl DataBus {
             self.mem_map.set_pc98_default_sasi_rom();
         } else if let Some(sasi_rom) = config.pc98.sasi_rom_data.as_deref() {
             self.mem_map.set_pc98_sasi_rom(sasi_rom);
-        } else if self.pc98_sasi.has_any_drive() {
+        } else if self.cbus.sasi().has_any_drive() {
             self.mem_map.set_pc98_default_sasi_rom();
         }
 
@@ -711,55 +739,30 @@ impl DataBus {
             Some(PortsCalleeId::Pc98FdcRead),
             Some(PortsCalleeId::Pc98FdcWrite),
         );
-        // --- PC-98 SASI HDD (0x80/0x82, DMA ch0, IRQ 9) + default SASI BIOS trap (0x07EF) ---
-        self.ports.register_ports(
-            Pc98Sasi::PC98_PORTS,
-            Some(PortsCalleeId::Pc98SasiRead),
-            Some(PortsCalleeId::Pc98SasiWrite),
-        );
-        self.ports.register_port(
-            SASI_BIOS_TRAP_PORT,
-            None,
-            Some(PortsCalleeId::Pc98SasiBiosTrapWrite),
-        );
-        // --- PC-98 IDE HDD (0x0430/0x0432, 0x0640-0x064E, 0x074C/0x074E, IRQ 9) ---
-        self.ports.register_ports(
-            Pc98Ide::PC98_PORTS,
-            Some(PortsCalleeId::Pc98IdeRead),
-            Some(PortsCalleeId::Pc98IdeWrite),
-        );
-
-        // --- PC-9801-86 Sound Board (YM2608 OPNA + 86PCM + Sound ROM) ---
-        self.pc98_sound86_enabled = config.pc98.enable_sound86;
-        if self.pc98_sound86_enabled {
+        // --- PC-9801-86 Sound Board ROM & state setup ---
+        if self.cbus.sound86_enabled() {
             if let Some(sound_rom) = config.pc98.sound_data.as_deref() {
                 self.mem_map.set_pc98_sound_rom(sound_rom);
             } else {
                 self.mem_map.set_pc98_default_sound_rom();
             }
-            self.pc98_sound86.reset(
+            let freq = self.timing.freq();
+            self.cbus.sound86_mut().reset(
                 config.pc98.sound86_adpcm,
                 config.pc98.sound86_irq,
                 &config.pc98.rhythm_wavs,
-                self.timing.freq(),
+                freq,
             );
             self.register_pc98_sound86_timers();
-
-            self.ports.register_ports(
-                Pc98Sound86::OPNA_PORTS,
-                Some(PortsCalleeId::Pc98Sound86Read),
-                Some(PortsCalleeId::Pc98Sound86Write),
-            );
-            self.ports.register_ports(
-                Pc98Sound86::PCM86_PORTS,
-                Some(PortsCalleeId::Pc98Sound86Read),
-                Some(PortsCalleeId::Pc98Sound86Write),
-            );
         } else {
             self.pc98_opna_timer_a_id = None;
             self.pc98_opna_timer_b_id = None;
             self.pc98_pcm86_timer_id = None;
         }
+
+        // --- Register all active C-Bus ports (SASI, IDE, Sound86, Custom slots) ---
+        self.cbus.register_custom_ext_roms(&mut self.mem_map);
+        self.cbus.register_ports(&mut self.ports);
         self.set_audio_volumes(config.pc98.volume);
     }
 
@@ -767,7 +770,7 @@ impl DataBus {
     /// Flushes dirty floppy writes before resetting hardware state.
     pub fn reset(&mut self, hard: bool) -> Result<()> {
         self.pc98_fdc.flush_to_disk()?;
-        self.pc98_sasi.flush_to_disk()?;
+        self.cbus.sasi_mut().flush_to_disk()?;
 
         let dipsw = if hard {
             self.initial_dipsw
@@ -788,14 +791,11 @@ impl DataBus {
         self.pc98_kbd.reset();
         self.pc98_mouse.reset();
         self.pc98_fdc.reset();
-        self.pc98_sasi.reset();
-        self.pc98_ide.reset();
+        self.cbus.reset(self.timing.freq());
         self.reset_pcspeaker_state();
         self.register_pc98_base_timers();
 
-        if self.pc98_sound86_enabled {
-            self.pc98_sound86
-                .reset_keep_samples(self.pc98_sound86_adpcm, self.timing.freq());
+        if self.cbus.sound86_enabled() {
             self.register_pc98_sound86_timers();
         } else {
             self.pc98_opna_timer_a_id = None;
@@ -856,10 +856,11 @@ impl DataBus {
                 *s *= beep_gain;
             }
         }
-        let mut out = if self.pc98_sound86_enabled {
+        let mut out = if self.cbus.sound86_enabled() {
             let cpu_cycles = self.timing.cycles();
             let cpu_freq = self.timing.freq();
-            self.pc98_sound86
+            self.cbus
+                .sound86_mut()
                 .drain_mixed_samples(cpu_cycles, cpu_freq, beep_samples)
         } else {
             beep_samples
@@ -877,8 +878,8 @@ impl DataBus {
         self.timing.reset_cycles(cpu_cycles);
         self.pit8253.reset_cpu_cycles(cpu_cycles);
         self.pcspeaker.reset_cpu_cycles(cpu_cycles);
-        if self.pc98_sound86_enabled {
-            self.pc98_sound86.on_reset_cycles(cpu_cycles);
+        if self.cbus.sound86_enabled() {
+            self.cbus.sound86_mut().on_reset_cycles(cpu_cycles);
         }
         self.last_pit_cpu_cycles = cpu_cycles;
     }
@@ -967,17 +968,37 @@ impl DataBus {
         self.write16(Self::segment_base(x) + y as u32, z);
     }
 
+    #[cfg(debug_assertions)]
+    #[inline]
+    fn classify_io_target(callee: Option<PortsCalleeId>) -> DebugIoTarget {
+        match callee {
+            Some(PortsCalleeId::Pc98CbusRead(slot)) | Some(PortsCalleeId::Pc98CbusWrite(slot)) => {
+                DebugIoTarget::Cbus(slot.0)
+            }
+            Some(_) => DebugIoTarget::Onboard,
+            None => DebugIoTarget::Unmapped,
+        }
+    }
+
+    #[inline]
+    fn cbus_io_ctx(&self) -> CbusIoCtx {
+        CbusIoCtx {
+            cpu_cycles: self.timing.cycles(),
+            cpu_freq: self.timing.freq(),
+        }
+    }
+
     pub fn read_port_u8(&mut self, portnum: u16) -> u8 {
         #[cfg(debug_assertions)]
-        let mapped = if self.debug_io_profiling {
-            self.ports.callee_id_r8(portnum).is_some()
+        let target = if self.debug_io_profiling {
+            Self::classify_io_target(self.ports.callee_id_r8(portnum))
         } else {
-            true
+            DebugIoTarget::Onboard
         };
         let val = self.read_port_u8_inner(portnum);
         #[cfg(debug_assertions)]
         if self.debug_io_profiling {
-            self.record_debug_io(portnum, false, val, mapped);
+            self.record_debug_io(portnum, false, val, target);
         }
         val
     }
@@ -1049,24 +1070,11 @@ impl DataBus {
                 PortsCalleeId::Pc98FdcRead => {
                     return self.pc98_fdc.read_port(portnum, self.pc98_sys.dipsw.sw[0]);
                 }
-                PortsCalleeId::Pc98SasiRead => {
-                    let val = self.pc98_sasi.read_port(portnum);
-                    self.sync_pc98_sasi_dreq_and_irq();
+                PortsCalleeId::Pc98CbusRead(slot) => {
+                    let ctx = self.cbus_io_ctx();
+                    let (val, action) = self.cbus.read_io8(slot, portnum, ctx);
+                    self.apply_cbus_action(slot, action);
                     return val;
-                }
-                PortsCalleeId::Pc98IdeRead => {
-                    let val = self.pc98_ide.read_port_u8(portnum, &mut self.pc98_sasi);
-                    if self.pc98_ide.take_irq_request() {
-                        self.pic_pc98.doirq(IDE_IRQ);
-                    }
-                    return val;
-                }
-                PortsCalleeId::Pc98Sound86Read => {
-                    return self.pc98_sound86.read_port(
-                        portnum,
-                        self.timing.cycles(),
-                        self.timing.freq(),
-                    );
                 }
                 _ => {}
             }
@@ -1075,12 +1083,16 @@ impl DataBus {
     }
 
     pub fn read_port_u16(&mut self, portnum: u16) -> u16 {
-        if portnum == IDE_DATA_PORT {
-            let val = self.pc98_ide.read_data_u16(&mut self.pc98_sasi);
-            if self.pc98_ide.take_irq_request() {
-                self.pic_pc98.doirq(IDE_IRQ);
+        if let Some(PortsCalleeId::Pc98CbusRead(slot)) = self.ports.callee_id_r8(portnum) {
+            let ctx = self.cbus_io_ctx();
+            if let Some((val, action)) = self.cbus.read_io16(slot, portnum, ctx) {
+                #[cfg(debug_assertions)]
+                if self.debug_io_profiling {
+                    self.record_debug_io(portnum, false, val as u8, DebugIoTarget::Cbus(slot.0));
+                }
+                self.apply_cbus_action(slot, action);
+                return val;
             }
-            return val;
         }
         let lo = self.read_port_u8(portnum) as u16;
         lo | ((self.read_port_u8(portnum.wrapping_add(1)) as u16) << 8)
@@ -1090,7 +1102,7 @@ impl DataBus {
         if let Some(id) = self.ports.callee_id_w8(portnum) {
             #[cfg(debug_assertions)]
             if self.debug_io_profiling {
-                self.record_debug_io(portnum, true, value, true);
+                self.record_debug_io(portnum, true, value, Self::classify_io_target(Some(id)));
             }
             match id {
                 PortsCalleeId::Pc98PicWrite => {
@@ -1212,51 +1224,37 @@ impl DataBus {
                     self.pc98_fdc.write_port(portnum, value);
                     self.pump_pc98_fdc_dma();
                 }
-                PortsCalleeId::Pc98SasiWrite => {
-                    self.pc98_sasi.write_port(portnum, value);
-                    self.pump_pc98_sasi_dma();
-                }
-                PortsCalleeId::Pc98IdeWrite => {
-                    self.pc98_ide
-                        .write_port_u8(portnum, value, &mut self.pc98_sasi);
-                    if self.pc98_ide.take_irq_request() {
-                        self.pic_pc98.doirq(IDE_IRQ);
-                    }
-                }
-                PortsCalleeId::Pc98SasiBiosTrapWrite => {
-                    self.pc98_sasi.write_bios_trap_port(value);
-                }
-                PortsCalleeId::Pc98Sound86Write => {
-                    let action = self.pc98_sound86.write_port(
-                        portnum,
-                        value,
-                        self.timing.cycles(),
-                        self.timing.freq(),
-                    );
-                    self.apply_pc98_sound86_action(action);
+                PortsCalleeId::Pc98CbusWrite(slot) => {
+                    let ctx = self.cbus_io_ctx();
+                    let action = self.cbus.write_io8(slot, portnum, value, ctx);
+                    self.apply_cbus_action(slot, action);
                 }
                 _ => {}
             }
         } else {
             #[cfg(debug_assertions)]
             if self.debug_io_profiling {
-                self.record_debug_io(portnum, true, value, false);
+                self.record_debug_io(portnum, true, value, DebugIoTarget::Unmapped);
             }
         }
     }
 
     pub fn write_port_u16(&mut self, portnum: u16, value: u16) {
-        if portnum == IDE_DATA_PORT {
-            self.pc98_ide.write_data_u16(value, &mut self.pc98_sasi);
-            if self.pc98_ide.take_irq_request() {
-                self.pic_pc98.doirq(IDE_IRQ);
+        if let Some(PortsCalleeId::Pc98CbusWrite(slot)) = self.ports.callee_id_w8(portnum) {
+            let ctx = self.cbus_io_ctx();
+            if let Some(action) = self.cbus.write_io16(slot, portnum, value, ctx) {
+                #[cfg(debug_assertions)]
+                if self.debug_io_profiling {
+                    self.record_debug_io(portnum, true, value as u8, DebugIoTarget::Cbus(slot.0));
+                }
+                self.apply_cbus_action(slot, action);
+                return;
             }
-            return;
         }
         if (portnum & 0xFFF1) == 0x04A0 {
             #[cfg(debug_assertions)]
             if self.debug_io_profiling {
-                self.record_debug_io(portnum, true, value as u8, true);
+                self.record_debug_io(portnum, true, value as u8, DebugIoTarget::Onboard);
             }
             self.pc98_video.write_egc_port_u16(portnum, value);
             return;
@@ -1293,23 +1291,23 @@ impl DataBus {
     }
 
     pub fn pc98_opna_timer_a_tick(&mut self) {
-        let action = self
-            .pc98_sound86
-            .on_timer_a(self.timing.cycles(), self.timing.freq());
+        let cycles = self.timing.cycles();
+        let freq = self.timing.freq();
+        let action = self.cbus.sound86_mut().on_timer_a(cycles, freq);
         self.apply_pc98_sound86_action(action);
     }
 
     pub fn pc98_opna_timer_b_tick(&mut self) {
-        let action = self
-            .pc98_sound86
-            .on_timer_b(self.timing.cycles(), self.timing.freq());
+        let cycles = self.timing.cycles();
+        let freq = self.timing.freq();
+        let action = self.cbus.sound86_mut().on_timer_b(cycles, freq);
         self.apply_pc98_sound86_action(action);
     }
 
     pub fn pc98_pcm86_irq_tick(&mut self) {
-        let action = self
-            .pc98_sound86
-            .on_pcm86_irq_timer(self.timing.cycles(), self.timing.freq());
+        let cycles = self.timing.cycles();
+        let freq = self.timing.freq();
+        let action = self.cbus.sound86_mut().on_pcm86_irq_timer(cycles, freq);
         self.apply_pc98_sound86_action(action);
     }
 
@@ -1320,10 +1318,6 @@ impl DataBus {
 
     pub fn take_pc98_fdd_activity(&mut self) -> [DiskActivityKind; 2] {
         self.pc98_fdc.take_activity()
-    }
-
-    pub fn take_pc98_hdd_activity(&mut self) -> [DiskActivityKind; 2] {
-        self.pc98_sasi.take_activity()
     }
 
     fn read_dma_u8(&mut self, addr24: u32) -> u8 {
@@ -1468,10 +1462,18 @@ impl DataBus {
         self.apply_pc98_sound86_timer(self.pc98_opna_timer_b_id, action.timer_b);
         self.apply_pc98_sound86_timer(self.pc98_pcm86_timer_id, action.pcm86_timer);
         if let Some(irq) = action.clear_irq {
-            self.pic_pc98.clear_irq(irq);
+            if self
+                .cbus
+                .irq_router_mut()
+                .deassert(CbusSlotId::SOUND86, irq)
+            {
+                self.pic_pc98.clear_irq(irq);
+            }
         }
         if let Some(irq) = action.raise_irq {
-            self.pic_pc98.doirq(irq);
+            if self.cbus.irq_router_mut().assert(CbusSlotId::SOUND86, irq) {
+                self.pic_pc98.doirq(irq);
+            }
         }
     }
 
@@ -1521,8 +1523,9 @@ impl DataBus {
     }
 
     fn sync_pc98_sasi_dreq_and_irq(&mut self) {
-        self.i8237.set_dreq(SASI_DMACH, self.pc98_sasi.dma_ready());
-        if self.pc98_sasi.take_irq_schedule() {
+        self.i8237
+            .set_dreq(SASI_DMACH, self.cbus.sasi().dma_ready());
+        if self.cbus.sasi_mut().take_irq_schedule() {
             if let Some(id) = self.pc98_sasi_timer_id {
                 self.timing.update_interval(id, PC98_SASI_INT_DELAY_CYCLES);
                 self.timing.enable_timer(id);
@@ -1533,7 +1536,7 @@ impl DataBus {
     fn pump_pc98_sasi_dma(&mut self) {
         self.sync_pc98_sasi_dreq_and_irq();
         let mut transferred = 0usize;
-        while self.pc98_sasi.dma_ready()
+        while self.cbus.sasi().dma_ready()
             && self.i8237.can_transfer(SASI_DMACH)
             && transferred < 0x1_0000
         {
@@ -1542,17 +1545,17 @@ impl DataBus {
             match mode {
                 0x00 => {
                     // Verify
-                    let _ = self.pc98_sasi.dma_read_byte();
+                    let _ = self.cbus.sasi_mut().dma_read_byte();
                 }
                 0x04 => {
                     // Write to memory (SASI -> RAM)
-                    let byte = self.pc98_sasi.dma_read_byte();
+                    let byte = self.cbus.sasi_mut().dma_read_byte();
                     self.write_dma_u8(addr, byte);
                 }
                 _ => {
                     // Read from memory (RAM -> SASI)
                     let byte = self.read_dma_u8(addr);
-                    self.pc98_sasi.dma_write_byte(byte);
+                    self.cbus.sasi_mut().dma_write_byte(byte);
                 }
             }
             transferred += 1;
@@ -1610,9 +1613,30 @@ impl DataBus {
             .record_direct_event(cycles, gate_val, enabled);
     }
 
+    fn apply_cbus_action(&mut self, slot: CbusSlotId, action: CbusAction) {
+        if let Some(sound_action) = action.sound86 {
+            self.apply_pc98_sound86_action(sound_action);
+        }
+        if let Some(irq) = action.deassert_irq {
+            if self.cbus.irq_router_mut().deassert(slot, irq) {
+                self.pic_pc98.clear_irq(irq);
+            }
+        }
+        if let Some(irq) = action.assert_irq {
+            if self.cbus.irq_router_mut().assert(slot, irq) {
+                self.pic_pc98.doirq(irq);
+            }
+        }
+        if action.pump_sasi_dma {
+            self.pump_pc98_sasi_dma();
+        } else if action.sync_sasi_dma {
+            self.sync_pc98_sasi_dreq_and_irq();
+        }
+    }
+
     #[cfg(debug_assertions)]
     #[inline]
-    fn record_debug_io(&mut self, portnum: u16, is_write: bool, val: u8, mapped: bool) {
+    fn record_debug_io(&mut self, portnum: u16, is_write: bool, val: u8, target: DebugIoTarget) {
         self.debug_io_stats
             .entry((portnum, is_write))
             .and_modify(|st| {
@@ -1623,7 +1647,7 @@ impl DataBus {
                 count: 1,
                 first_val: val,
                 last_val: val,
-                mapped,
+                target,
             });
     }
 
@@ -1667,7 +1691,7 @@ impl DataBus {
     #[cfg(debug_assertions)]
     pub fn debug_devices_summary(&self) -> String {
         format!(
-            "  PIC     : {}\n  GDC     : {}\n  FDC     : {}\n  DMAC    : {}\n  PIT     : {}\n  KBD     : {}\n  Mouse   : {}\n  Sound86 : enabled={} {}\n  ITF/A20 : itf_bank={} a20={}",
+            "  PIC     : {}\n  GDC     : {}\n  FDC     : {}\n  DMAC    : {}\n  PIT     : {}\n  KBD     : {}\n  Mouse   : {}\n  Sound86 : enabled={} {}\n  C-Bus   : {}\n  ITF/A20 : itf_bank={} a20={}",
             self.pic_pc98.debug_summary(),
             self.pc98_video.gdc.debug_summary(),
             self.pc98_fdc.debug_summary(),
@@ -1675,8 +1699,9 @@ impl DataBus {
             self.pit8253.debug_summary(),
             self.pc98_kbd.debug_summary(),
             self.pc98_mouse.debug_summary(),
-            self.pc98_sound86_enabled,
-            self.pc98_sound86.debug_summary(),
+            self.cbus.sound86_enabled(),
+            self.cbus.sound86().debug_summary(),
+            self.cbus.debug_summary(&self.mem_map),
             self.mem_map.is_itf_bank(),
             self.pc98_sys.cpu_ctrl.a20_enabled,
         )
