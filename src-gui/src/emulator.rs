@@ -4,8 +4,8 @@ use crate::cpal_audio::{AudioRingBuffer, CpalAudio};
 use anyhow::{anyhow, Result};
 use eframe::egui;
 use qutebee_core::emu_api::{
-    AudioVolumeConfig, CpuModel, DiskActivityKind, EmuCore, FddDriveStatus, ResetKind,
-    SasiDriveStatus, PC98_DEFAULT_DIPSW, PC98_DEFAULT_MEMSW,
+    AudioVolumeConfig, CpuModel, DiskActivityKind, EmuCore, FddDriveStatus, LoadedSoundFont,
+    ResetKind, SasiDriveStatus, PC98_DEFAULT_DIPSW, PC98_DEFAULT_MEMSW,
 };
 use qutebee_core::input_adapter::InputProcessor;
 use qutebee_core::machine::MachineConfig;
@@ -58,6 +58,9 @@ pub enum EmuCommand {
         held_keys: Vec<u8>,
     },
     ApplySettings(LiveSettingsUpdate),
+    SetSoundFont {
+        loaded: Option<LoadedSoundFont>,
+    },
     Shutdown,
 }
 
@@ -116,6 +119,9 @@ impl EmulatorRunner {
             .init_machine(machine_config)
             .map_err(|e| anyhow!("machine init failed: {e}"))?;
 
+        let initial_sf2_err = machine
+            .midi_sf2_error()
+            .map(|e| format!("MIDI SoundFont error: {e}"));
         let initial_status = EmuStatusSnapshot {
             fdd: machine.fdd_statuses(),
             hdd: machine.hdd_statuses(),
@@ -126,7 +132,7 @@ impl EmulatorRunner {
             clock_mhz: machine.clock_mhz(),
             cpu: machine.cpu_model(),
             ext_mem_kb: machine.ext_mem_kb(),
-            last_error: None,
+            last_error: initial_sf2_err,
         };
 
         let mut input_processor = InputProcessor::new();
@@ -223,6 +229,10 @@ impl EmulatorRunner {
         let cycles_per_sec = (clamped_mhz * 1_000_000.0).round() as u64;
         self.input_processor.set_max_cycles_per_sec(cycles_per_sec);
         self.send_command(EmuCommand::ApplySettings(update));
+    }
+
+    pub fn set_soundfont(&self, loaded: Option<LoadedSoundFont>) {
+        self.send_command(EmuCommand::SetSoundFont { loaded });
     }
 
     pub fn status_snapshot(&self) -> EmuStatusSnapshot {
@@ -427,6 +437,18 @@ impl EmulatorRunner {
                         machine.set_memsw(upd.memsw);
                         machine.set_audio_volumes(upd.volume);
                         clear_error = true;
+                        status_changed = true;
+                    }
+                    EmuCommand::SetSoundFont { loaded } => {
+                        match machine.set_midi_soundfont(loaded) {
+                            Ok(()) => {
+                                clear_error = true;
+                            }
+                            Err(e) => {
+                                log::error!("Failed to apply SoundFont: {e}");
+                                last_error = Some(format!("MIDI SoundFont error: {e}"));
+                            }
+                        }
                         status_changed = true;
                     }
                     EmuCommand::Shutdown => {

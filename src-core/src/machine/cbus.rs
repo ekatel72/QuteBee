@@ -7,7 +7,10 @@
 use crate::machine::{
     memory_map::MemoryMap,
     modules::{
-        audio::pc98_sound86::{Pc98Sound86, Sound86Action},
+        audio::{
+            pc98_mpu98ii::Pc98Mpu98ii,
+            pc98_sound86::{Pc98Sound86, Sound86Action, TimerUpdate},
+        },
         disk::{
             ide::{Pc98Ide, IDE_DATA_PORT, IDE_IRQ},
             sasi::{Pc98Sasi, SASI_BIOS_TRAP_PORT, SASI_DMACH, SASI_IRQ},
@@ -87,6 +90,7 @@ pub struct CbusIoCtx {
 #[derive(Debug, Default)]
 pub struct CbusAction {
     pub sound86: Option<Sound86Action>,
+    pub mpu98ii_timer: TimerUpdate,
     pub assert_irq: Option<u8>,
     pub deassert_irq: Option<u8>,
     pub sync_sasi_dma: bool,
@@ -228,6 +232,8 @@ pub struct CbusManager {
     sound86_adpcm: bool,
     sasi: Pc98Sasi,
     ide: Pc98Ide,
+    mpu98ii: Pc98Mpu98ii,
+    mpu98ii_enabled: bool,
     custom_slots: [Option<Box<dyn CbusDevice>>; CBUS_CUSTOM_SLOT_COUNT],
     irq_router: CbusIrqRouter,
 }
@@ -246,6 +252,8 @@ impl CbusManager {
             sound86_adpcm: false,
             sasi: Pc98Sasi::new(),
             ide: Pc98Ide::new(),
+            mpu98ii: Pc98Mpu98ii::new(),
+            mpu98ii_enabled: false,
             custom_slots: [None, None, None, None],
             irq_router: CbusIrqRouter::new(),
         }
@@ -291,6 +299,25 @@ impl CbusManager {
     #[inline]
     pub fn ide_mut(&mut self) -> &mut Pc98Ide {
         &mut self.ide
+    }
+
+    #[inline]
+    pub fn mpu98ii(&self) -> &Pc98Mpu98ii {
+        &self.mpu98ii
+    }
+
+    #[inline]
+    pub fn mpu98ii_mut(&mut self) -> &mut Pc98Mpu98ii {
+        &mut self.mpu98ii
+    }
+
+    #[inline]
+    pub fn mpu98ii_enabled(&self) -> bool {
+        self.mpu98ii_enabled
+    }
+
+    pub fn set_mpu98ii_enabled(&mut self, enabled: bool) {
+        self.mpu98ii_enabled = enabled;
     }
 
     #[allow(dead_code)]
@@ -339,6 +366,16 @@ impl CbusManager {
             );
         }
 
+        // Slot 3: Roland MPU-PC98II MIDI Board (only when enabled)
+        if self.mpu98ii_enabled {
+            let mpu_ports = self.mpu98ii.io_ports();
+            ports.register_ports(
+                &mpu_ports,
+                Some(PortsCalleeId::Pc98CbusRead(CbusSlotId::MPU98II)),
+                Some(PortsCalleeId::Pc98CbusWrite(CbusSlotId::MPU98II)),
+            );
+        }
+
         // Slots 4..8: Dynamic custom boards
         for (idx, maybe_dev) in self.custom_slots.iter().enumerate() {
             if let Some(dev) = maybe_dev {
@@ -361,6 +398,9 @@ impl CbusManager {
         if self.sound86_enabled {
             self.sound86
                 .reset_keep_samples(self.sound86_adpcm, cpu_freq_hz);
+        }
+        if self.mpu98ii_enabled {
+            self.mpu98ii.reset_keep_soundfont();
         }
         for dev in self.custom_slots.iter_mut().flatten() {
             dev.reset();
@@ -441,6 +481,19 @@ impl CbusManager {
                 let val = self.sound86.read_port(port, ctx.cpu_cycles, ctx.cpu_freq);
                 (val, CbusAction::default())
             }
+            CbusSlotId::MPU98II => {
+                if !self.mpu98ii_enabled {
+                    return (0xFF, CbusAction::default());
+                }
+                let (val, m_act) = self.mpu98ii.read_port(port, ctx.cpu_cycles, ctx.cpu_freq);
+                let action = CbusAction {
+                    assert_irq: m_act.raise_irq,
+                    deassert_irq: m_act.clear_irq,
+                    mpu98ii_timer: m_act.timer,
+                    ..Default::default()
+                };
+                (val, action)
+            }
             CbusSlotId::SASI => {
                 let was_irq = self.sasi.is_irq_asserted();
                 let val = self.sasi.read_port(port);
@@ -493,6 +546,20 @@ impl CbusManager {
                     .write_port(port, value, ctx.cpu_cycles, ctx.cpu_freq);
                 CbusAction {
                     sound86: Some(s86),
+                    ..Default::default()
+                }
+            }
+            CbusSlotId::MPU98II => {
+                if !self.mpu98ii_enabled {
+                    return CbusAction::default();
+                }
+                let m_act = self
+                    .mpu98ii
+                    .write_port(port, value, ctx.cpu_cycles, ctx.cpu_freq);
+                CbusAction {
+                    assert_irq: m_act.raise_irq,
+                    deassert_irq: m_act.clear_irq,
+                    mpu98ii_timer: m_act.timer,
                     ..Default::default()
                 }
             }
@@ -626,6 +693,23 @@ impl CbusManager {
             ext_rom: mem_map.ext_rom_range_for_slot(CbusSlotId::IDE),
         });
 
+        // Slot 3: MPU-PC98II
+        let mpu_ports = if self.mpu98ii_enabled {
+            self.mpu98ii.io_ports().to_vec()
+        } else {
+            Vec::new()
+        };
+        out.push(CbusSlotInfo {
+            slot: CbusSlotId::MPU98II,
+            kind: CbusDeviceKind::Mpu98ii,
+            name: "Roland MPU-PC98II MIDI I/F".to_string(),
+            enabled: self.mpu98ii_enabled,
+            irq: self.mpu98ii_enabled.then_some(self.mpu98ii.irq()),
+            dma_channel: None,
+            io_ports: mpu_ports,
+            ext_rom: None,
+        });
+
         // Slots 4..8: Custom devices
         for (idx, maybe_dev) in self.custom_slots.iter().enumerate() {
             if let Some(dev) = maybe_dev {
@@ -651,11 +735,13 @@ impl CbusManager {
         let mut s = String::new();
         let _ = write!(
             s,
-            "slot0[Sound86 en={} irq={}] slot1[SASI {}] slot2[IDE {}]",
+            "slot0[Sound86 en={} irq={}] slot1[SASI {}] slot2[IDE {}] slot3[MPU98II en={} {}]",
             self.sound86_enabled,
             self.sound86.irq(),
             self.sasi.debug_summary(),
             self.ide.debug_summary(),
+            self.mpu98ii_enabled,
+            self.mpu98ii.debug_summary(),
         );
         for (idx, maybe_dev) in self.custom_slots.iter().enumerate() {
             if let Some(dev) = maybe_dev {

@@ -28,6 +28,13 @@ pub const PC98_EXT_MEM_14M_KB: u32 = 14_336; // 14.0MB (0x100000..=0xEFFFFF, 112
 pub const PC98_EXT_MEM_MAX_KB: u32 = 14_976; // 14.6MB (0x100000..=0xF9FFFF, 117 * 128KB)
 pub const PC98_EXT_MEM_MAX_BYTES: usize = (PC98_EXT_MEM_MAX_KB as usize) * 1024; // 0xEA0000
 pub const PC98_EXT_MEM_PRESETS_KB: &[u32] = &[0, 1024, 2048, 4096, 8192, 14_336, 14_976];
+pub const PC98_MPU98II_DEFAULT_PORT: u16 = 0xE0D0;
+pub const PC98_MPU98II_DEFAULT_IRQ: u8 = 6;
+pub const PC98_MPU98II_IRQS: &[u8] = &[3, 5, 6, 12];
+pub const PC98_MPU98II_PORTS: &[u16] = &[
+    0xC0D0, 0xC4D0, 0xC8D0, 0xCCD0, 0xD0D0, 0xD4D0, 0xD8D0, 0xDCD0, 0xE0D0, 0xE4D0, 0xE8D0, 0xECD0,
+    0xF0D0, 0xF4D0, 0xF8D0,
+];
 
 #[cfg(debug_assertions)]
 use std::sync::atomic::AtomicBool;
@@ -49,6 +56,7 @@ pub enum TimerCalleeId {
     Pc98OpnaTimerB,
     Pc98Pcm86Irq,
     Pc98Mouse,
+    Pc98Mpu98ii,
 }
 
 pub struct Timer {
@@ -88,5 +96,24 @@ pub fn format_ext_mem_label(kb: u32) -> String {
         PC98_EXT_MEM_MAX_KB => "14.6 MB".to_string(),
         v if v.is_multiple_of(1024) => format!("{} MB", v / 1024),
         v => format!("{:.1} MB ({v} KB)", f64::from(v) / 1024.0),
+    }
+}
+
+/// Normalizes MPU-PC98II base I/O port to valid C-Bus DIP switch values (`0xC0D0..=0xF8D0`, step `0x0400`).
+#[inline]
+pub const fn normalize_mpu98ii_port(port: u16) -> u16 {
+    if port >= 0xC0D0 && port <= 0xF8D0 && (port & 0x03FF) == 0x00D0 {
+        port
+    } else {
+        PC98_MPU98II_DEFAULT_PORT
+    }
+}
+
+/// Normalizes MPU-PC98II IRQ to valid PC-9801 C-Bus INT lines (`3, 5, 6, 12`).
+#[inline]
+pub const fn normalize_mpu98ii_irq(irq: u8) -> u8 {
+    match irq {
+        3 | 5 | 6 | 12 => irq,
+        _ => PC98_MPU98II_DEFAULT_IRQ,
     }
 }

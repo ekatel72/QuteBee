@@ -7,8 +7,9 @@ use qutebee_core::emu_api::HddImage;
 use qutebee_core::machine::modules::audio::pc98_opna::RhythmGen;
 use qutebee_core::machine::{AudioVolumeConfig, MachineConfig, Pc98FddImage};
 use qutebee_core::types::{
-    generate_temp_path_in, normalize_ext_mem_kb, PC98_BIOS_ROM_SIZE, PC98_FONT_ROM_SIZE,
-    PC98_ITF_ROM_SIZE, PC98_SASI_ROM_SIZE, PC98_SOUND_ROM_SIZE,
+    generate_temp_path_in, normalize_ext_mem_kb, normalize_mpu98ii_irq, normalize_mpu98ii_port,
+    PC98_BIOS_ROM_SIZE, PC98_FONT_ROM_SIZE, PC98_ITF_ROM_SIZE, PC98_SASI_ROM_SIZE,
+    PC98_SOUND_ROM_SIZE,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -125,12 +126,16 @@ impl EditableConfig {
             3 | 10 | 12 | 13 => p.sound86_irq,
             _ => 12,
         };
+        p.mpu98ii_port = normalize_mpu98ii_port(p.mpu98ii_port);
+        p.mpu98ii_irq = normalize_mpu98ii_irq(p.mpu98ii_irq);
+        p.midi_sf2 = normalize_opt_path(&p.midi_sf2);
         let vol = p.volume.clamped();
         p.volume = AudioVolumeConfig {
             master: round2_f32(vol.master),
             opna: round2_f32(vol.opna),
             pcm86: round2_f32(vol.pcm86),
             beep: round2_f32(vol.beep),
+            midi: round2_f32(vol.midi),
         };
         // Strip transient runtime byte buffers / resolved paths so clones/comparisons remain light.
         p.bios_data = None;
@@ -143,6 +148,7 @@ impl EditableConfig {
         p.fd1_data = None;
         p.hd0_path = None;
         p.hd1_path = None;
+        p.midi_sf2_path = None;
 
         let sens = if out.ui.mouse_sensitivity.is_finite() {
             out.ui.mouse_sensitivity.clamp(0.1, 3.0)
@@ -220,10 +226,20 @@ impl EditableConfig {
         {
             changed.push("PC-9801-86 Sound Board");
         }
+        if a.machine.pc98.enable_mpu98ii != b.machine.pc98.enable_mpu98ii
+            || a.machine.pc98.mpu98ii_port != b.machine.pc98.mpu98ii_port
+            || a.machine.pc98.mpu98ii_irq != b.machine.pc98.mpu98ii_irq
+        {
+            changed.push("MPU-PC98II MIDI Board");
+        }
+        if a.machine.pc98.midi_sf2 != b.machine.pc98.midi_sf2 {
+            changed.push("MIDI SoundFont (.sf2)");
+        }
         if !approx_eq_f32(a.machine.pc98.volume.master, b.machine.pc98.volume.master)
             || !approx_eq_f32(a.machine.pc98.volume.opna, b.machine.pc98.volume.opna)
             || !approx_eq_f32(a.machine.pc98.volume.pcm86, b.machine.pc98.volume.pcm86)
             || !approx_eq_f32(a.machine.pc98.volume.beep, b.machine.pc98.volume.beep)
+            || !approx_eq_f32(a.machine.pc98.volume.midi, b.machine.pc98.volume.midi)
         {
             changed.push("Audio Volume Balance");
         }
@@ -255,6 +271,9 @@ impl EditableConfig {
             || a.machine.pc98.enable_sound86 != b.machine.pc98.enable_sound86
             || a.machine.pc98.sound86_irq != b.machine.pc98.sound86_irq
             || a.machine.pc98.sound86_adpcm != b.machine.pc98.sound86_adpcm
+            || a.machine.pc98.enable_mpu98ii != b.machine.pc98.enable_mpu98ii
+            || a.machine.pc98.mpu98ii_port != b.machine.pc98.mpu98ii_port
+            || a.machine.pc98.mpu98ii_irq != b.machine.pc98.mpu98ii_irq
     }
 
     /// Loads the base keymap from `ui.keymap_file` (falling back to built-in default if unset/missing).
@@ -410,6 +429,7 @@ impl ConfigStore {
         Self::load_pc98_roms(&base_dir, &mut machine)?;
         Self::load_pc98_floppies(&base_dir, &mut machine)?;
         Self::load_pc98_hdds(&base_dir, &mut machine)?;
+        Self::resolve_pc98_midi_sf2(&base_dir, &mut machine);
         Ok(machine)
     }
 
@@ -629,6 +649,17 @@ impl ConfigStore {
         Ok(())
     }
 
+    fn resolve_pc98_midi_sf2(base_dir: &Path, machine: &mut MachineConfig) {
+        machine.pc98.midi_sf2_path = machine.pc98.midi_sf2.as_ref().map(|entry| {
+            let p = Path::new(entry);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                base_dir.join(p)
+            }
+        });
+    }
+
     fn config_search_paths() -> Vec<PathBuf> {
         let mut candidates = Vec::new();
 
@@ -763,6 +794,16 @@ fn set_hex_byte_array(table: &mut Table, key: &str, bytes: &[u8]) {
     set_value_preserving_decor(table, key, val);
 }
 
+fn set_hex_u16(table: &mut Table, key: &str, val: u16) {
+    if let Some(existing) = table.get(key).and_then(Item::as_value) {
+        if existing.as_integer() == Some(i64::from(val)) {
+            return;
+        }
+    }
+    let parsed: Value = format!("0x{val:04X}").parse().expect("valid TOML hex u16");
+    set_value_preserving_decor(table, key, parsed);
+}
+
 fn apply_editable_to_doc(doc: &mut DocumentMut, cfg: &EditableConfig) {
     // Remove stale legacy [disk] fd0/fd1 entries if present so ejecting does not resurrect them.
     if let Some(disk_tbl) = doc.get_mut("disk").and_then(Item::as_table_mut) {
@@ -819,6 +860,14 @@ fn apply_editable_to_doc(doc: &mut DocumentMut, cfg: &EditableConfig) {
         Value::from(i64::from(pc98.sound86_irq)),
     );
     set_value_preserving_decor(pc98_tbl, "sound86_adpcm", Value::from(pc98.sound86_adpcm));
+    set_value_preserving_decor(pc98_tbl, "enable_mpu98ii", Value::from(pc98.enable_mpu98ii));
+    set_hex_u16(pc98_tbl, "mpu98ii_port", pc98.mpu98ii_port);
+    set_value_preserving_decor(
+        pc98_tbl,
+        "mpu98ii_irq",
+        Value::from(i64::from(pc98.mpu98ii_irq)),
+    );
+    set_opt_string(pc98_tbl, "midi_sf2", &pc98.midi_sf2);
 
     // [machine.pc98.volume]
     let vol_tbl = ensure_subtable(pc98_tbl, "volume");
@@ -841,6 +890,11 @@ fn apply_editable_to_doc(doc: &mut DocumentMut, cfg: &EditableConfig) {
         vol_tbl,
         "beep",
         Value::from(round2_f64(f64::from(pc98.volume.beep))),
+    );
+    set_value_preserving_decor(
+        vol_tbl,
+        "midi",
+        Value::from(round2_f64(f64::from(pc98.volume.midi))),
     );
 
     // [ui] (or preserve existing legacy [sdl] table if [ui] does not exist)
@@ -1117,5 +1171,46 @@ mouse_sensitivity = 0.75
         assert!(loaded
             .change_summary(&EditableConfig::default())
             .contains(&"Extended Memory (RAM)"));
+    }
+
+    #[test]
+    fn mpu98ii_and_midi_config_roundtrip_and_diff_detection() {
+        let base = EditableConfig::default();
+        let mut modified = base.clone();
+        modified.machine.pc98.enable_mpu98ii = true;
+        modified.machine.pc98.mpu98ii_port = 0xD0D0;
+        modified.machine.pc98.mpu98ii_irq = 5;
+        modified.machine.pc98.midi_sf2 =
+            Some("./bin98/sound_font2/Timbres of Heaven GM_GS_XG_SFX V 3.4 Final.sf2".to_string());
+        modified.machine.pc98.volume.midi = 0.80;
+
+        let summary = modified.change_summary(&base);
+        assert!(summary.contains(&"MPU-PC98II MIDI Board"));
+        assert!(summary.contains(&"MIDI SoundFont (.sf2)"));
+        assert!(summary.contains(&"Audio Volume Balance"));
+        assert!(modified.requires_restart_vs(&base));
+
+        // Changing only midi_sf2 or volume.midi must NOT require restart (live hot-swap)
+        let mut live_only = modified.clone();
+        live_only.machine.pc98.midi_sf2 = Some("./bin98/sound_font2/2MBGMGSMT.sf2".to_string());
+        live_only.machine.pc98.volume.midi = 0.65;
+        assert!(!live_only.requires_restart_vs(&modified));
+
+        let tmp =
+            generate_temp_path_in(&std::env::temp_dir(), "cfg_mpu98ii").with_extension("toml");
+        ConfigStore::save_atomic(&tmp, &modified).unwrap();
+        let raw = fs::read_to_string(&tmp).unwrap();
+        let loaded = ConfigStore::read_editable(&tmp).unwrap();
+        let _ = fs::remove_file(&tmp);
+
+        assert!(raw.contains("mpu98ii_port = 0xD0D0"));
+        assert!(loaded.machine.pc98.enable_mpu98ii);
+        assert_eq!(loaded.machine.pc98.mpu98ii_port, 0xD0D0);
+        assert_eq!(loaded.machine.pc98.mpu98ii_irq, 5);
+        assert_eq!(
+            loaded.machine.pc98.midi_sf2.as_deref(),
+            Some("./bin98/sound_font2/Timbres of Heaven GM_GS_XG_SFX V 3.4 Final.sf2")
+        );
+        assert!((loaded.machine.pc98.volume.midi - 0.80).abs() < 1e-3);
     }
 }

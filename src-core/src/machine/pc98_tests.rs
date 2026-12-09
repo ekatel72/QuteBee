@@ -1261,6 +1261,7 @@ fn pc98_p13_audio_volume_balance() {
         opna: 1.0,
         pcm86: 1.0,
         beep: 1.0,
+        midi: 1.0,
     });
     let mut events = VecDeque::new();
     m.execute_frame(&mut events);
@@ -2165,4 +2166,100 @@ fn p20_cbus_ext_rom_overlap_is_rejected() {
     assert!(err.contains("overlaps"), "unexpected error: {err}");
     // Port 0xD100 must NOT remain registered after failed attach
     assert_eq!(m.data_bus.read_port_u8(0xD100), 0xFF);
+}
+
+#[test]
+fn p19_mpu98ii_cbus_slot_io_irq_and_disabled_open_bus() {
+    use crate::machine::{CbusDeviceKind, CbusSlotId};
+
+    // 1. Disabled by default: 0xE0D0 / 0xE0D2 return 0xFF (open bus)
+    let mut cfg_off = make_p20_test_config(true);
+    cfg_off.pc98.enable_mpu98ii = false;
+    let mut m_off = Machine::new();
+    m_off.init(cfg_off);
+    assert_eq!(m_off.data_bus.read_port_u8(0xE0D0), 0xFF);
+    assert_eq!(m_off.data_bus.read_port_u8(0xE0D2), 0xFF);
+
+    // 2. Enabled on default port 0xE0D0 / IRQ 6 (INT 0Eh)
+    let mut cfg_on = make_p20_test_config(true);
+    cfg_on.pc98.enable_mpu98ii = true;
+    cfg_on.pc98.mpu98ii_port = 0xE0D0;
+    cfg_on.pc98.mpu98ii_irq = 6;
+    let mut m = Machine::new();
+    m.init(cfg_on);
+
+    // Verify Slot 3 metadata via CbusManager
+    let infos = m.data_bus.cbus_slot_infos();
+    let mpu_info = infos
+        .iter()
+        .find(|i| i.slot == CbusSlotId::MPU98II)
+        .expect("MPU98II slot info must exist");
+    assert_eq!(mpu_info.kind, CbusDeviceKind::Mpu98ii);
+    assert!(mpu_info.enabled);
+    assert_eq!(mpu_info.irq, Some(6));
+    assert_eq!(mpu_info.io_ports, vec![0xE0D0, 0xE0D2]);
+
+    // Unmask IRQ 6 on Master PIC (port 0x02)
+    m.data_bus.write_port_u8(0x02, 0x00);
+
+    // Status initially 0x80 (RX empty, TX ready)
+    assert_eq!(m.data_bus.read_port_u8(0xE0D2), 0x80);
+
+    // Enter UART mode (0x3F) -> status 0x00, IRQ 6 (INT 0Eh), Data 0xFE
+    m.data_bus.write_port_u8(0xE0D2, 0x3F);
+    assert_eq!(m.data_bus.read_port_u8(0xE0D2), 0x00);
+    assert_eq!(m.data_bus.pic8259_nextintr(), Some(0x0E));
+    assert_eq!(m.data_bus.read_port_u8(0xE0D0), 0xFE);
+    assert_eq!(m.data_bus.read_port_u8(0xE0D2), 0x80);
+
+    // Custom port 0xD0D0 + IRQ 5 (INT 0Dh)
+    let mut cfg_alt = make_p20_test_config(false);
+    cfg_alt.pc98.enable_mpu98ii = true;
+    cfg_alt.pc98.mpu98ii_port = 0xD0D0;
+    cfg_alt.pc98.mpu98ii_irq = 5;
+    let mut m_alt = Machine::new();
+    m_alt.init(cfg_alt);
+    m_alt.data_bus.write_port_u8(0x02, 0x00);
+    assert_eq!(m_alt.data_bus.read_port_u8(0xE0D2), 0xFF);
+    m_alt.data_bus.write_port_u8(0xD0D2, 0xFF);
+    assert_eq!(m_alt.data_bus.pic8259_nextintr(), Some(0x0D));
+    assert_eq!(m_alt.data_bus.read_port_u8(0xD0D0), 0xFE);
+}
+
+#[test]
+fn p19_mpu98ii_uart_midi_synthesizes_mixed_audio_if_sf2_present() {
+    let sf2_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../bin98/sound_font2/2MBGMGSMT.sf2");
+    if !sf2_path.is_file() {
+        return;
+    }
+
+    let mut cfg = make_p20_test_config(false);
+    cfg.pc98.enable_mpu98ii = true;
+    cfg.pc98.midi_sf2_path = Some(sf2_path);
+    let mut m = Machine::new();
+    m.init(cfg);
+    assert!(m.midi_sf2_error().is_none());
+
+    // Enter UART mode, send GM System On, Program 0, Note On C4 vel 120
+    m.data_bus.write_port_u8(0xE0D2, 0x3F);
+    assert_eq!(m.data_bus.read_port_u8(0xE0D0), 0xFE);
+    for b in [
+        0xF0, 0x7E, 0x7F, 0x09, 0x01, 0xF7, 0xC0, 0x00, 0x90, 60, 120,
+    ] {
+        m.data_bus.write_port_u8(0xE0D0, b);
+    }
+
+    let mut events = VecDeque::new();
+    let mut peak = 0.0f32;
+    for _ in 0..4 {
+        m.execute_frame(&mut events);
+        let samples = m.drain_audio_samples();
+        for s in samples {
+            peak = peak.max(s.abs());
+        }
+    }
+    assert!(
+        peak > 0.01,
+        "Expected audible MIDI output from MPU-PC98II, got peak={peak}"
+    );
 }

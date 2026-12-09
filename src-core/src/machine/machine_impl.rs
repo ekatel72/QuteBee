@@ -5,7 +5,10 @@
 
 use super::{
     cpu::{CpuFault, REG_BP, REG_SS},
-    modules::disk::{fdc::FddDriveStatus, hdd::SasiDriveStatus},
+    modules::{
+        audio::{pc98_mpu98ii::Mpu98iiStatus, sf2_synth::LoadedSoundFont},
+        disk::{fdc::FddDriveStatus, hdd::SasiDriveStatus},
+    },
     AudioVolumeConfig, Machine, ResetKind,
 };
 use crate::{
@@ -136,6 +139,21 @@ impl Machine {
 
     pub fn set_audio_volumes(&mut self, volume: AudioVolumeConfig) {
         self.data_bus.set_audio_volumes(volume);
+    }
+
+    pub fn set_midi_soundfont(
+        &mut self,
+        loaded: Option<LoadedSoundFont>,
+    ) -> std::result::Result<(), String> {
+        self.data_bus.set_midi_soundfont(loaded)
+    }
+
+    pub fn midi_sf2_error(&self) -> Option<String> {
+        self.data_bus.midi_sf2_error()
+    }
+
+    pub fn mpu98ii_status(&self) -> Mpu98iiStatus {
+        self.data_bus.mpu98ii_status()
     }
 
     pub fn take_fdd_activity(&mut self) -> [DiskActivityKind; 2] {
@@ -546,6 +564,9 @@ impl Machine {
                 }
                 TimerCalleeId::Pc98Pcm86Irq => {
                     self.data_bus.pc98_pcm86_irq_tick();
+                }
+                TimerCalleeId::Pc98Mpu98ii => {
+                    self.data_bus.pc98_mpu98ii_tick();
                 }
             }
         }

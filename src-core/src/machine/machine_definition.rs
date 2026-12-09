@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{
     speed_control::{clamp_clock_mhz, SpeedControl},
-    types::PC98_DEFAULT_SPEED,
+    types::{PC98_DEFAULT_SPEED, PC98_MPU98II_DEFAULT_IRQ, PC98_MPU98II_DEFAULT_PORT},
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -39,6 +39,7 @@ pub struct AudioVolumeConfig {
     pub opna: f32,
     pub pcm86: f32,
     pub beep: f32,
+    pub midi: f32,
 }
 
 impl Default for AudioVolumeConfig {
@@ -48,6 +49,7 @@ impl Default for AudioVolumeConfig {
             opna: 1.0,
             pcm86: 1.0,
             beep: 1.0,
+            midi: 1.0,
         }
     }
 }
@@ -66,6 +68,7 @@ impl AudioVolumeConfig {
             opna: clamp(self.opna),
             pcm86: clamp(self.pcm86),
             beep: clamp(self.beep),
+            midi: clamp(self.midi),
         }
     }
 }
@@ -97,6 +100,12 @@ pub struct Pc98Config {
     pub enable_sound86: bool,
     pub sound86_irq: u8,
     pub sound86_adpcm: bool,
+    /// Roland MPU-PC98II MIDI interface (C-Bus Slot 3).
+    pub enable_mpu98ii: bool,
+    pub mpu98ii_port: u16,
+    pub mpu98ii_irq: u8,
+    /// SoundFont 2 (`.sf2`) path relative to `config.toml` (or absolute).
+    pub midi_sf2: Option<String>,
     pub volume: AudioVolumeConfig,
     #[serde(skip)]
     pub bios_data: Option<Vec<u8>>,
@@ -118,6 +127,8 @@ pub struct Pc98Config {
     pub hd0_path: Option<PathBuf>,
     #[serde(skip)]
     pub hd1_path: Option<PathBuf>,
+    #[serde(skip)]
+    pub midi_sf2_path: Option<PathBuf>,
 }
 
 impl Default for Pc98Config {
@@ -142,6 +153,10 @@ impl Default for Pc98Config {
             enable_sound86: true,
             sound86_irq: 12,
             sound86_adpcm: false,
+            enable_mpu98ii: false,
+            mpu98ii_port: PC98_MPU98II_DEFAULT_PORT,
+            mpu98ii_irq: PC98_MPU98II_DEFAULT_IRQ,
+            midi_sf2: None,
             volume: AudioVolumeConfig::default(),
             bios_data: None,
             itf_data: None,
@@ -153,6 +168,7 @@ impl Default for Pc98Config {
             fd1_data: None,
             hd0_path: None,
             hd1_path: None,
+            midi_sf2_path: None,
         }
     }
 }

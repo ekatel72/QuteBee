@@ -22,8 +22,10 @@ use crate::{
         memory_map::MemoryMap,
         modules::{
             audio::{
+                pc98_mpu98ii::{Mpu98iiAction, Mpu98iiStatus},
                 pc98_sound86::{Sound86Action, TimerUpdate},
                 pcspeaker::{PcSpeaker, PC_SPEAKER_GATE_TIMER2, PC_SPEAKER_USE_TIMER2},
+                sf2_synth::LoadedSoundFont,
             },
             disk::{
                 fdc::{FddDriveStatus, Pc98Fdc},
@@ -78,6 +80,7 @@ pub struct DataBus {
     pc98_opna_timer_a_id: Option<u32>,
     pc98_opna_timer_b_id: Option<u32>,
     pc98_pcm86_timer_id: Option<u32>,
+    pc98_mpu98ii_timer_id: Option<u32>,
     audio_volumes: AudioVolumeConfig,
     last_pit_cpu_cycles: u64,
     #[cfg(debug_assertions)]
@@ -113,6 +116,7 @@ impl DataBus {
             pc98_opna_timer_a_id: None,
             pc98_opna_timer_b_id: None,
             pc98_pcm86_timer_id: None,
+            pc98_mpu98ii_timer_id: None,
             audio_volumes: AudioVolumeConfig::default(),
             last_pit_cpu_cycles: 0,
             #[cfg(debug_assertions)]
@@ -514,6 +518,7 @@ impl DataBus {
         let vol = volume.clamped();
         self.audio_volumes = vol;
         self.cbus.sound86_mut().set_gains(vol.opna, vol.pcm86);
+        self.cbus.mpu98ii_mut().set_gain(vol.midi);
     }
 
     pub fn init(&mut self, config: &MachineConfig) {
@@ -760,6 +765,28 @@ impl DataBus {
             self.pc98_pcm86_timer_id = None;
         }
 
+        // --- Roland MPU-PC98II MIDI Board & SoundFont 2 setup ---
+        self.cbus.set_mpu98ii_enabled(config.pc98.enable_mpu98ii);
+        if self.cbus.mpu98ii_enabled() {
+            let mpu = self.cbus.mpu98ii_mut();
+            mpu.configure(config.pc98.mpu98ii_port, config.pc98.mpu98ii_irq);
+            mpu.reset_keep_soundfont();
+            if let Some(ref sf2_path) = config.pc98.midi_sf2_path {
+                if let Err(err) = mpu.load_soundfont_path(sf2_path) {
+                    log::error!(
+                        "MPU-PC98II: Failed to load SoundFont '{}': {err}",
+                        sf2_path.display()
+                    );
+                }
+            } else {
+                mpu.clear_soundfont();
+            }
+            self.register_pc98_mpu98ii_timer();
+        } else {
+            self.cbus.mpu98ii_mut().clear_soundfont();
+            self.pc98_mpu98ii_timer_id = None;
+        }
+
         // --- Register all active C-Bus ports (SASI, IDE, Sound86, Custom slots) ---
         self.cbus.register_custom_ext_roms(&mut self.mem_map);
         self.cbus.register_ports(&mut self.ports);
@@ -801,6 +828,11 @@ impl DataBus {
             self.pc98_opna_timer_a_id = None;
             self.pc98_opna_timer_b_id = None;
             self.pc98_pcm86_timer_id = None;
+        }
+        if self.cbus.mpu98ii_enabled() {
+            self.register_pc98_mpu98ii_timer();
+        } else {
+            self.pc98_mpu98ii_timer_id = None;
         }
         self.last_pit_cpu_cycles = 0;
         Ok(())
@@ -856,15 +888,20 @@ impl DataBus {
                 *s *= beep_gain;
             }
         }
+        let cpu_cycles = self.timing.cycles();
+        let cpu_freq = self.timing.freq();
         let mut out = if self.cbus.sound86_enabled() {
-            let cpu_cycles = self.timing.cycles();
-            let cpu_freq = self.timing.freq();
             self.cbus
                 .sound86_mut()
                 .drain_mixed_samples(cpu_cycles, cpu_freq, beep_samples)
         } else {
             beep_samples
         };
+        if self.cbus.mpu98ii_enabled() {
+            self.cbus
+                .mpu98ii_mut()
+                .mix_into_samples(cpu_cycles, cpu_freq, &mut out);
+        }
         let master = self.audio_volumes.master;
         if (master - 1.0).abs() > f32::EPSILON {
             for s in &mut out {
@@ -880,6 +917,9 @@ impl DataBus {
         self.pcspeaker.reset_cpu_cycles(cpu_cycles);
         if self.cbus.sound86_enabled() {
             self.cbus.sound86_mut().on_reset_cycles(cpu_cycles);
+        }
+        if self.cbus.mpu98ii_enabled() {
+            self.cbus.mpu98ii_mut().on_reset_cycles(cpu_cycles);
         }
         self.last_pit_cpu_cycles = cpu_cycles;
     }
@@ -1320,6 +1360,57 @@ impl DataBus {
         self.pc98_fdc.take_activity()
     }
 
+    pub fn pc98_mpu98ii_tick(&mut self) {
+        let cycles = self.timing.cycles();
+        let freq = self.timing.freq();
+        let action = self.cbus.mpu98ii_mut().on_timer_tick(cycles, freq);
+        self.apply_pc98_mpu98ii_action(action);
+    }
+
+    pub fn set_midi_soundfont(
+        &mut self,
+        loaded: Option<LoadedSoundFont>,
+    ) -> std::result::Result<(), String> {
+        self.cbus.mpu98ii_mut().set_loaded_soundfont(loaded)
+    }
+
+    pub fn midi_sf2_error(&self) -> Option<String> {
+        self.cbus.mpu98ii().last_sf2_error().map(str::to_string)
+    }
+
+    pub fn mpu98ii_status(&self) -> Mpu98iiStatus {
+        self.cbus.mpu98ii().status(self.cbus.mpu98ii_enabled())
+    }
+
+    fn register_pc98_mpu98ii_timer(&mut self) {
+        let id = self.timing.add_timer(Timer {
+            interval: 1000,
+            previous: 0,
+            callee_id: TimerCalleeId::Pc98Mpu98ii,
+            enabled: false,
+            hz: 0,
+        });
+        self.pc98_mpu98ii_timer_id = Some(id);
+    }
+
+    fn apply_pc98_mpu98ii_action(&mut self, action: Mpu98iiAction) {
+        self.apply_pc98_sound86_timer(self.pc98_mpu98ii_timer_id, action.timer);
+        if let Some(irq) = action.clear_irq {
+            if self
+                .cbus
+                .irq_router_mut()
+                .deassert(CbusSlotId::MPU98II, irq)
+            {
+                self.pic_pc98.clear_irq(irq);
+            }
+        }
+        if let Some(irq) = action.raise_irq {
+            if self.cbus.irq_router_mut().assert(CbusSlotId::MPU98II, irq) {
+                self.pic_pc98.doirq(irq);
+            }
+        }
+    }
+
     fn read_dma_u8(&mut self, addr24: u32) -> u8 {
         match self.mem_map.read_phys(addr24) {
             Ok((value, is_vram)) => {
@@ -1617,6 +1708,9 @@ impl DataBus {
         if let Some(sound_action) = action.sound86 {
             self.apply_pc98_sound86_action(sound_action);
         }
+        if action.mpu98ii_timer != TimerUpdate::None {
+            self.apply_pc98_sound86_timer(self.pc98_mpu98ii_timer_id, action.mpu98ii_timer);
+        }
         if let Some(irq) = action.deassert_irq {
             if self.cbus.irq_router_mut().deassert(slot, irq) {
                 self.pic_pc98.clear_irq(irq);
@@ -1691,7 +1785,7 @@ impl DataBus {
     #[cfg(debug_assertions)]
     pub fn debug_devices_summary(&self) -> String {
         format!(
-            "  PIC     : {}\n  GDC     : {}\n  FDC     : {}\n  DMAC    : {}\n  PIT     : {}\n  KBD     : {}\n  Mouse   : {}\n  Sound86 : enabled={} {}\n  C-Bus   : {}\n  ITF/A20 : itf_bank={} a20={}",
+            "  PIC     : {}\n  GDC     : {}\n  FDC     : {}\n  DMAC    : {}\n  PIT     : {}\n  KBD     : {}\n  Mouse   : {}\n  Sound86 : enabled={} {}\n  MPU98II : enabled={} {}\n  C-Bus   : {}\n  ITF/A20 : itf_bank={} a20={}",
             self.pic_pc98.debug_summary(),
             self.pc98_video.gdc.debug_summary(),
             self.pc98_fdc.debug_summary(),
@@ -1701,6 +1795,8 @@ impl DataBus {
             self.pc98_mouse.debug_summary(),
             self.cbus.sound86_enabled(),
             self.cbus.sound86().debug_summary(),
+            self.cbus.mpu98ii_enabled(),
+            self.cbus.mpu98ii().debug_summary(),
             self.cbus.debug_summary(&self.mem_map),
             self.mem_map.is_itf_bank(),
             self.pc98_sys.cpu_ctrl.a20_enabled,

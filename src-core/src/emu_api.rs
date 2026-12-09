@@ -7,7 +7,8 @@ pub use crate::machine::modules::disk::hdd::{
     SASI_MAX_BYTES,
 };
 pub use crate::machine::{
-    AudioVolumeConfig, CpuModel, ResetKind, PC98_DEFAULT_DIPSW, PC98_DEFAULT_MEMSW,
+    clear_sf2_cache, load_sf2_file, probe_sf2_file, AudioVolumeConfig, CpuModel, LoadedSoundFont,
+    MidiMode, Mpu98iiStatus, ResetKind, Sf2Metadata, PC98_DEFAULT_DIPSW, PC98_DEFAULT_MEMSW,
 };
 use crate::machine::{Machine, MachineConfig};
 use crate::sync_state::{EmuInputEvent, FrameBuffer};
@@ -150,6 +151,18 @@ impl EmuCore {
 
     pub fn set_audio_volumes(&mut self, volume: AudioVolumeConfig) {
         self.inner.set_audio_volumes(volume);
+    }
+
+    pub fn set_midi_soundfont(&mut self, loaded: Option<LoadedSoundFont>) -> Result<(), String> {
+        self.inner.set_midi_soundfont(loaded)
+    }
+
+    pub fn midi_sf2_error(&self) -> Option<String> {
+        self.inner.midi_sf2_error()
+    }
+
+    pub fn mpu98ii_status(&self) -> Mpu98iiStatus {
+        self.inner.mpu98ii_status()
     }
 
     pub fn take_fdd_activity(&mut self) -> [DiskActivityKind; 2] {

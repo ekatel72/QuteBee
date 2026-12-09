@@ -20,12 +20,15 @@ use crate::emulator::{EmuStatusSnapshot, EmulatorRunner, LiveSettingsUpdate};
 use crate::settings_ui::{SettingsUiState, FDD_DIALOG_EXTENSIONS};
 use crate::soft_keyboard::SoftKeyboardState;
 use eframe::egui;
-use qutebee_core::emu_api::ResetKind;
+use qutebee_core::emu_api::{load_sf2_file, LoadedSoundFont, ResetKind};
 use qutebee_core::speed_control::clamp_clock_mhz;
 use qutebee_core::sync_state::EmuInputEvent;
 use std::fs;
 use std::io::Cursor;
 use std::path::PathBuf;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 const APP_NAME: &str = "QuteBee";
 const APP_ICON_ICNS: &[u8] = include_bytes!("../../assets/qutebee.icns");
@@ -48,6 +51,7 @@ enum AppMode {
 
 /// Pending FDD hot-swap request: (drive index, image path, image bytes, write-protected).
 type PendingFddSwap = (usize, Option<PathBuf>, Option<Vec<u8>>, bool);
+type Sf2LoadResult = Result<(PathBuf, LoadedSoundFont), String>;
 
 struct QuteBeeApp {
     mode: AppMode,
@@ -74,6 +78,7 @@ struct QuteBeeApp {
     soft_keyboard: SoftKeyboardState,
     pending_soft_events: Vec<EmuInputEvent>,
     pending_fdd_dialog: PendingFileDialog<usize>,
+    pending_sf2_load: Option<mpsc::Receiver<Sf2LoadResult>>,
     disk_creator: DiskCreatorDialog,
 }
 
@@ -122,6 +127,7 @@ impl QuteBeeApp {
             soft_keyboard: SoftKeyboardState::new(),
             pending_soft_events: Vec::new(),
             pending_fdd_dialog: PendingFileDialog::new(),
+            pending_sf2_load: None,
             disk_creator: DiskCreatorDialog::new(),
         }
     }
@@ -171,6 +177,7 @@ impl QuteBeeApp {
     fn restart_emulator(&mut self, ctx: &egui::Context) -> Result<(), String> {
         self.console.release_grab(ctx);
         self.pending_fdd_dialog.clear();
+        self.pending_sf2_load = None;
         let ticks = self.console.ticks_ms();
         let _ = self.soft_keyboard.release_all(ticks, false);
         if let Some(mut old_runner) = self.runner.take() {
@@ -294,6 +301,36 @@ impl QuteBeeApp {
                 memsw: draft.machine.pc98.memsw,
                 volume: draft.machine.pc98.volume,
             });
+
+            // Hot-swap MIDI SoundFont (.sf2) without restarting the emulator.
+            if draft.machine.pc98.enable_mpu98ii
+                && draft.machine.pc98.midi_sf2 != self.current_config.machine.pc98.midi_sf2
+            {
+                self.pending_sf2_load = None;
+                match draft.machine.pc98.midi_sf2.as_deref() {
+                    Some(entry) => {
+                        let path = ConfigStore::resolve_entry_path(&self.config_path, entry);
+                        let (tx, rx) = mpsc::channel::<Sf2LoadResult>();
+                        self.pending_sf2_load = Some(rx);
+                        let load_path = path.clone();
+                        if let Err(err) = thread::Builder::new()
+                            .name("qutebee-sf2-load".to_string())
+                            .spawn(move || {
+                                let res = load_sf2_file(&load_path).map(|sf| (load_path, sf));
+                                let _ = tx.send(res);
+                            })
+                        {
+                            self.pending_sf2_load = None;
+                            runner.set_last_error(format!(
+                                "Failed to spawn SoundFont loader thread: {err}"
+                            ));
+                        }
+                    }
+                    None => {
+                        runner.set_soundfont(None);
+                    }
+                }
+            }
         }
 
         self.console
@@ -738,6 +775,30 @@ impl eframe::App for QuteBeeApp {
             AppMode::Running => {
                 if let Some((drive, Some(path))) = self.pending_fdd_dialog.poll(&ctx) {
                     self.finish_open_floppy(drive, path);
+                }
+                if let Some(rx) = self.pending_sf2_load.as_ref() {
+                    match rx.try_recv() {
+                        Ok(Ok((path, loaded))) => {
+                            self.pending_sf2_load = None;
+                            log::info!("Hot-swapped MIDI SoundFont: {}", path.display());
+                            if let Some(runner) = self.runner.as_ref() {
+                                runner.set_soundfont(Some(loaded));
+                            }
+                        }
+                        Ok(Err(err)) => {
+                            self.pending_sf2_load = None;
+                            log::error!("MIDI SoundFont hot-swap failed: {err}");
+                            if let Some(runner) = self.runner.as_ref() {
+                                runner.set_last_error(format!("MIDI SoundFont error: {err}"));
+                            }
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {
+                            ctx.request_repaint_after(Duration::from_millis(50));
+                        }
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            self.pending_sf2_load = None;
+                        }
+                    }
                 }
 
                 let ui_modal_active = self.settings_open

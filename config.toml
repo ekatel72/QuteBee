@@ -34,12 +34,17 @@ ext_mem_kb = 0
 mem_hole_15m = false
 fd0 = "./bin98/msdos50/dos5_1.fdi"
 fd1 = "./bin98/msdos50/dos5_3.fdi"
+enable_mpu98ii = true
+mpu98ii_port = 0xE0D0
+mpu98ii_irq = 6
+midi_sf2 = "./bin98/sound_font2/2MBGMGSMT.sf2"
 
 [machine.pc98.volume]
 master = 1.0
 opna = 1.0
 pcm86 = 1.0
 beep = 1.0
+midi = 1.0
 
 [ui]
 mouse_sensitivity = 0.75

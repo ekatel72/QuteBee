@@ -21,5 +21,12 @@ pub use machine_definition::{
     AudioVolumeConfig, Machine, MachineConfig, Pc98Config, Pc98FddImage, ResetKind,
 };
 pub use memory_map::PC98_DEFAULT_MEMSW;
+pub use modules::audio::{
+    pc98_mpu98ii::Mpu98iiStatus,
+    sf2_synth::{
+        clear_sf2_cache, load_sf2_file, probe_sf2_file, LoadedSoundFont, MidiDecodedEvent,
+        MidiEventRecord, MidiMode, MidiRawByteRecord, Sf2Metadata,
+    },
+};
 pub use ports::PortsCalleeId;
 pub use timing::Timing;

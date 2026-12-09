@@ -33,3 +33,7 @@ PC-9801 hardware register behaviors, I/O maps, and timings were researched and v
 - **Neko Project II / NP2kai** (`MIT` / `GPL-2.0`) — PC-9801 chipset, GDC/GRCG/EGC, uPD765A FDC, keyboard, uPD4990, and PC-9801-86 (OPNA/86PCM) behavior reference.
 - **MAME** (`BSD-3-Clause`) — NEC V30 cycle timing table (`devices/cpu/nec/necinstr.hxx`) and PC-98 keyboard reference.
 ```
+
+## 4. Direct Rust Crate Dependencies with Notable Attribution
+
+- **rustysynth** (`MIT`, ported from MeltySynth by Nobuaki Tanaka) — Pure-Rust SoundFont 2 (`.sf2`) synthesizer used for MPU-PC98II GM / GS / XG MIDI output (`src-core/src/machine/modules/audio/sf2_synth.rs`).
