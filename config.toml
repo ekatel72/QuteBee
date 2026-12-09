@@ -28,16 +28,16 @@ memsw = [
 enable_sound86 = true
 sound86_irq = 12
 sound86_adpcm = false
-hd0 = "./bin98/ide_1gb.img"
+hd0 = "./bin98/np128.thd"
 cpu = "v30"
 ext_mem_kb = 0
 mem_hole_15m = false
-fd0 = "./bin98/msdos50/dos5_1.fdi"
-fd1 = "./bin98/msdos50/dos5_3.fdi"
 enable_mpu98ii = true
 mpu98ii_port = 0xE0D0
 mpu98ii_irq = 6
-midi_sf2 = "./bin98/sound_font2/2MBGMGSMT.sf2"
+midi_sf2 = "./bin98/sound_font2/Yamaha XG.sf2"
+io_wait_enabled = true
+pit_clock_8mhz = false
 
 [machine.pc98.volume]
 master = 1.0

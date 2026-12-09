@@ -16,6 +16,7 @@ mod timing;
 
 pub use cbus::{CbusAction, CbusDevice, CbusDeviceKind, CbusIoCtx, CbusSlotId, CbusSlotInfo};
 pub use chipset::pc98_sys::PC98_DEFAULT_DIPSW;
+pub use chipset::upd4990::{RtcClockSource, RtcDateTime};
 pub use cpu::CpuModel;
 pub use machine_definition::{
     AudioVolumeConfig, Machine, MachineConfig, Pc98Config, Pc98FddImage, ResetKind,
@@ -28,5 +29,6 @@ pub use modules::audio::{
         MidiEventRecord, MidiMode, MidiRawByteRecord, Sf2Metadata,
     },
 };
+pub use modules::video::pc98_gdc::GdcTimingParams;
 pub use ports::PortsCalleeId;
 pub use timing::Timing;

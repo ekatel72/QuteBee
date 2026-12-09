@@ -188,6 +188,12 @@ impl EditableConfig {
         if !approx_eq_f64(a.machine.clock_mhz, b.machine.clock_mhz) {
             changed.push("CPU Clock");
         }
+        if a.machine.pc98.io_wait_enabled != b.machine.pc98.io_wait_enabled {
+            changed.push("Hardware I/O Wait States");
+        }
+        if a.machine.pc98.pit_clock_8mhz != b.machine.pc98.pit_clock_8mhz {
+            changed.push("PIT Base Clock (10MHz / 8MHz)");
+        }
         if a.machine.pc98.bios_rom != b.machine.pc98.bios_rom
             || a.machine.pc98.itf_rom != b.machine.pc98.itf_rom
             || a.machine.pc98.font_rom != b.machine.pc98.font_rom
@@ -274,6 +280,7 @@ impl EditableConfig {
             || a.machine.pc98.enable_mpu98ii != b.machine.pc98.enable_mpu98ii
             || a.machine.pc98.mpu98ii_port != b.machine.pc98.mpu98ii_port
             || a.machine.pc98.mpu98ii_irq != b.machine.pc98.mpu98ii_irq
+            || a.machine.pc98.pit_clock_8mhz != b.machine.pc98.pit_clock_8mhz
     }
 
     /// Loads the base keymap from `ui.keymap_file` (falling back to built-in default if unset/missing).
@@ -832,6 +839,12 @@ fn apply_editable_to_doc(doc: &mut DocumentMut, cfg: &EditableConfig) {
         Value::from(i64::from(pc98.ext_mem_kb)),
     );
     set_value_preserving_decor(pc98_tbl, "mem_hole_15m", Value::from(pc98.mem_hole_15m));
+    set_value_preserving_decor(
+        pc98_tbl,
+        "io_wait_enabled",
+        Value::from(pc98.io_wait_enabled),
+    );
+    set_value_preserving_decor(pc98_tbl, "pit_clock_8mhz", Value::from(pc98.pit_clock_8mhz));
     set_opt_string(pc98_tbl, "bios_rom", &pc98.bios_rom);
     set_opt_string(pc98_tbl, "itf_rom", &pc98.itf_rom);
     set_opt_string(pc98_tbl, "font_rom", &pc98.font_rom);

@@ -9,6 +9,8 @@ struct Pic8259A {
     imr: u8,
     irr: u8,
     isr: u8,
+    /// Physical IRQ input line states (bit i == 1 while line i is asserted).
+    irq_line: u8,
     icw_step: u8,
     icw: [u8; 5usize],
     int_offset: u8,
@@ -23,6 +25,7 @@ impl Pic8259A {
         self.imr = 0;
         self.irr = 0;
         self.isr = 0;
+        self.irq_line = 0;
         self.icw = [0; 5];
         self.int_offset = 8;
         self.icw_step = 5;
@@ -32,9 +35,26 @@ impl Pic8259A {
         self.poll_mode = false;
     }
 
+    #[inline]
+    fn is_level_triggered(&self) -> bool {
+        (self.icw[1] & 0x08) != 0
+    }
+
+    #[inline]
+    fn is_sfnm(&self) -> bool {
+        (self.icw[4] & 0x10) != 0
+    }
+
+    #[inline]
+    fn sync_level_irr(&mut self) {
+        if self.is_level_triggered() {
+            self.irr |= self.irq_line;
+        }
+    }
+
     fn init_pc98_master(&mut self) {
         self.reset_common();
-        // NP2 def_master: ICW1=0x11, ICW2=0x08, ICW3=0x80 (slave on IR7), ICW4=0x1D
+        // NP2 def_master: ICW1=0x11, ICW2=0x08, ICW3=0x80 (slave on IR7), ICW4=0x1D (SFNM+8086)
         self.icw = [0, 0x11, 0x08, 0x80, 0x1D];
         self.int_offset = 0x08;
         self.imr = 0x7D;
@@ -102,6 +122,7 @@ impl Pic8259A {
                 self.priority_base = 0;
                 self.special_mask_mode = false;
                 self.poll_mode = false;
+                self.sync_level_irr();
             } else if (value & 0x08) == 0 {
                 // OCW2
                 match value & 0xE0 {
@@ -129,6 +150,7 @@ impl Pic8259A {
                     }
                     _ => {}
                 }
+                self.sync_level_irr();
             } else {
                 // OCW3
                 if (value & 0x04) != 0 {
@@ -222,23 +244,63 @@ impl DualPic8259 {
         }
     }
 
+    /// Asserts `irqnum` (edge pulse compatible: always latches IRR even if already high).
     pub fn doirq(&mut self, irqnum: u8) {
         #[cfg(debug_assertions)]
         if (irqnum as usize) < 16 {
             self.irq_raised[irqnum as usize] += 1;
         }
         if irqnum < 8 {
-            self.master.irr |= 1u8 << irqnum;
+            let bit = 1u8 << irqnum;
+            self.master.irq_line |= bit;
+            self.master.irr |= bit;
         } else if irqnum < 16 {
-            self.slave.irr |= 1u8 << (irqnum - 8);
+            let bit = 1u8 << (irqnum - 8);
+            self.slave.irq_line |= bit;
+            self.slave.irr |= bit;
+        }
+    }
+
+    /// Drives the physical IRQ input line level.
+    /// In edge-triggered mode (`LTIM=0`), only a 0->1 transition latches IRR.
+    /// In level-triggered mode (`LTIM=1`), IRR stays latched while `high == true`.
+    #[allow(dead_code)]
+    pub fn set_irq_line(&mut self, irqnum: u8, high: bool) {
+        let pic = if irqnum < 8 {
+            &mut self.master
+        } else if irqnum < 16 {
+            &mut self.slave
+        } else {
+            return;
+        };
+        let bit = 1u8 << (irqnum & 7);
+        let was_high = (pic.irq_line & bit) != 0;
+        if high {
+            pic.irq_line |= bit;
+            if !was_high || pic.is_level_triggered() {
+                pic.irr |= bit;
+                #[cfg(debug_assertions)]
+                {
+                    self.irq_raised[irqnum as usize] += 1;
+                }
+            }
+        } else {
+            pic.irq_line &= !bit;
+            if pic.is_level_triggered() {
+                pic.irr &= !bit;
+            }
         }
     }
 
     pub fn clear_irq(&mut self, irqnum: u8) {
         if irqnum < 8 {
-            self.master.irr &= !(1u8 << irqnum);
+            let bit = 1u8 << irqnum;
+            self.master.irq_line &= !bit;
+            self.master.irr &= !bit;
         } else if irqnum < 16 {
-            self.slave.irr &= !(1u8 << (irqnum - 8));
+            let bit = 1u8 << (irqnum - 8);
+            self.slave.irq_line &= !bit;
+            self.slave.irr &= !bit;
         }
     }
 
@@ -274,6 +336,9 @@ impl DualPic8259 {
     }
 
     pub fn nextintr(&mut self) -> Option<u8> {
+        self.master.sync_level_irr();
+        self.slave.sync_level_irr();
+
         let sir = self.slave.irr & !self.slave.imr;
         let slave_irq_line = self.slave.icw[3] & 7;
         let slave_bit = 1u8 << slave_irq_line;
@@ -298,6 +363,16 @@ impl DualPic8259 {
             let bit = 1u8 << m_num;
             if (master_cand & bit) != 0 {
                 if (self.master.icw[3] & bit) != 0 {
+                    // Cascade line (IR7 on PC-9801):
+                    // In normal Fully Nested Mode (SFNM=0), master ISR bit7 blocks any further
+                    // slave interrupts until master EOI. In SFNM (ICW4 bit4=1, PC-98 default 0x1D),
+                    // higher-priority slave interrupts are permitted to nest.
+                    if (self.master.isr & bit) != 0
+                        && !self.master.is_sfnm()
+                        && !self.master.special_mask_mode
+                    {
+                        return None;
+                    }
                     if sir == 0 {
                         return None;
                     }
@@ -320,7 +395,9 @@ impl DualPic8259 {
                             if (self.slave.icw[4] & 0x02) == 0 {
                                 self.slave.isr |= s_bit;
                             }
-                            self.slave.irr &= !s_bit;
+                            if !self.slave.is_level_triggered() {
+                                self.slave.irr &= !s_bit;
+                            }
                             #[cfg(debug_assertions)]
                             {
                                 self.irq_delivered[(8 + s_num) as usize] += 1;
@@ -337,7 +414,9 @@ impl DualPic8259 {
                 if (self.master.icw[4] & 0x02) == 0 {
                     self.master.isr |= bit;
                 }
-                self.master.irr &= !bit;
+                if !self.master.is_level_triggered() {
+                    self.master.irr &= !bit;
+                }
                 #[cfg(debug_assertions)]
                 {
                     self.irq_delivered[m_num as usize] += 1;
@@ -422,5 +501,75 @@ mod tests {
         assert_eq!(pic.nextintr(), None);
         pic.write(0x02, 0x00);
         assert_eq!(pic.nextintr(), Some(0x13));
+    }
+
+    #[test]
+    fn pc98_dual_pic_sfnm_allows_higher_slave_nesting_and_non_sfnm_blocks() {
+        // 1. Default PC-98 Master ICW4 = 0x1D (SFNM=1):
+        let mut pic = DualPic8259::new();
+        pic.write(0x02, 0x00); // unmask master
+        pic.write(0x0A, 0x00); // unmask slave
+
+        // Deliver lower-priority slave IRQ 12 (Sound86 -> INT 14h)
+        pic.doirq(12);
+        assert_eq!(pic.nextintr(), Some(0x14));
+        assert!(pic.is_in_service(7));
+        assert!(pic.is_in_service(12));
+
+        // While IRQ 12 is in service, higher-priority slave IRQ 9 (SASI/IDE -> INT 11h) MUST nest!
+        pic.doirq(9);
+        assert_eq!(pic.nextintr(), Some(0x11));
+        assert!(pic.is_in_service(9));
+
+        // Lower-priority slave IRQ 13 (Mouse) while IRQ 9 & 12 are in service MUST NOT nest.
+        pic.doirq(13);
+        assert_eq!(pic.nextintr(), None);
+
+        // Slave EOI for IRQ 9 -> IRQ 12 still in service on slave, so IRQ 13 still blocked.
+        pic.write(0x08, 0x20);
+        assert!(!pic.is_in_service(9));
+        assert!(pic.is_in_service(12));
+        assert_eq!(pic.nextintr(), None);
+
+        // Slave EOI for IRQ 12 -> slave ISR empty -> Master EOI -> IRQ 13 now delivered.
+        pic.write(0x08, 0x20);
+        pic.write(0x00, 0x20);
+        assert_eq!(pic.nextintr(), Some(0x15));
+
+        // 2. Re-init Master with ICW4 = 0x0D (SFNM=0): slave nesting MUST be blocked.
+        pic.write(0x00, 0x11);
+        pic.write(0x02, 0x08);
+        pic.write(0x02, 0x80);
+        pic.write(0x02, 0x0D); // SFNM=0
+        pic.write(0x02, 0x00);
+        pic.write(0x0A, 0x00);
+
+        pic.doirq(12);
+        assert_eq!(pic.nextintr(), Some(0x14));
+        pic.doirq(9);
+        assert_eq!(pic.nextintr(), None, "SFNM=0 must block nested slave IRQ");
+    }
+
+    #[test]
+    fn pc98_pic_level_vs_edge_trigger_mode() {
+        let mut pic = DualPic8259::new();
+        // Configure Master with LTIM=1 (ICW1 = 0x19: level-triggered)
+        pic.write(0x00, 0x19);
+        pic.write(0x02, 0x08);
+        pic.write(0x02, 0x80);
+        pic.write(0x02, 0x1D);
+        pic.write(0x02, 0x00);
+
+        // Assert IRQ 3 line high
+        pic.set_irq_line(3, true);
+        assert_eq!(pic.nextintr(), Some(0x0B));
+        // EOI while line is STILL high -> level trigger must re-deliver IRQ 3!
+        pic.write(0x00, 0x20);
+        assert_eq!(pic.nextintr(), Some(0x0B));
+
+        // Lower IRQ 3 line before EOI -> must NOT re-deliver
+        pic.set_irq_line(3, false);
+        pic.write(0x00, 0x20);
+        assert_eq!(pic.nextintr(), None);
     }
 }

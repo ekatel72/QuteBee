@@ -300,6 +300,7 @@ impl QuteBeeApp {
                 dipsw: draft.machine.pc98.dipsw,
                 memsw: draft.machine.pc98.memsw,
                 volume: draft.machine.pc98.volume,
+                io_wait_enabled: draft.machine.pc98.io_wait_enabled,
             });
 
             // Hot-swap MIDI SoundFont (.sf2) without restarting the emulator.
@@ -384,6 +385,7 @@ impl QuteBeeApp {
                         dipsw: self.current_config.machine.pc98.dipsw,
                         memsw: self.current_config.machine.pc98.memsw,
                         volume: self.current_config.machine.pc98.volume,
+                        io_wait_enabled: self.current_config.machine.pc98.io_wait_enabled,
                     });
                 }
             }

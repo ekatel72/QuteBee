@@ -8,8 +8,12 @@ pub const PC98_CLOCK_MAX_MHZ: f64 = 100.0;
 pub const PC98_DEFAULT_FREQUENCY: u64 = 10_000_000;
 pub const PC98_FB_WIDTH: u32 = 640;
 pub const PC98_FB_HEIGHT: u32 = 400;
-pub const PC98_VSYNC_HZ: f64 = 56.4;
-pub const PC98_VSYNC_TICK_HZ: f64 = PC98_VSYNC_HZ * 10.0; // 564.0Hz
+/// Standard PC-9801 24.83kHz mode vertical refresh rate (2,631,575 Hz / 106 / 440 ≈ 56.4229 Hz).
+pub const PC98_VSYNC_HZ_24K: f64 = 2_631_575.0 / (106.0 * 440.0);
+/// Standard PC-9801 15.98kHz mode vertical refresh rate (1,789,772.5 Hz / 112 / 260 ≈ 61.4620 Hz).
+pub const PC98_VSYNC_HZ_15K: f64 = 1_789_772.5 / (112.0 * 260.0);
+/// Nominal PC-9801 24.83kHz VSYNC frequency (for default pacing).
+pub const PC98_VSYNC_HZ: f64 = PC98_VSYNC_HZ_24K;
 pub const PC98_BIOS_ROM_SIZE: usize = 0x18000; // 96KB (0xE8000-0xFFFFF)
 pub const PC98_ITF_ROM_SIZE: usize = 0x08000; // 32KB (0xF8000-0xFFFFF overlay)
 pub const PC98_FONT_ROM_SIZE: usize = 0x46800; // 288,768 bytes
@@ -22,6 +26,8 @@ pub const SAMPLE_RATE: f64 = 48000.0;
 pub const FPS: u64 = 60;
 pub const AUDIO_FRAMES_PER_VIDEO_FRAME: usize = (SAMPLE_RATE / FPS as f64) as usize; // 800
 pub const AUDIO_SAMPLES_PER_VIDEO_FRAME: usize = AUDIO_FRAMES_PER_VIDEO_FRAME * 2; // 1600
+/// Upper bound of audio frames generated within one video frame (covers down to ~20 Hz VSYNC safely).
+pub const MAX_AUDIO_FRAMES_PER_VIDEO_FRAME: usize = 2400;
 pub const PC98_EXT_MEM_BLOCK_KB: u32 = 128;
 pub const PC98_EXT_MEM_BLOCK_SIZE: usize = (PC98_EXT_MEM_BLOCK_KB as usize) * 1024; // 0x20000
 pub const PC98_EXT_MEM_14M_KB: u32 = 14_336; // 14.0MB (0x100000..=0xEFFFFF, 112 * 128KB)
@@ -45,7 +51,7 @@ pub static DEBUG2_FIRED: AtomicBool = AtomicBool::new(false);
 
 static TEMP_PATH_SEQ: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimerCalleeId {
     I8253,
     Pc98Vsync,
@@ -59,12 +65,31 @@ pub enum TimerCalleeId {
     Pc98Mpu98ii,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimerMode {
+    /// Re-arms automatically at `interval_f64` with sub-cycle fractional accumulation.
+    Periodic,
+    /// Fires once when `cpu_cycles >= next_fire`, then disables itself automatically.
+    OneShot,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub struct Timer {
+    pub mode: TimerMode,
+    /// Integer cycle interval (used when `hz_f64 == 0.0` or as cached floor).
     pub interval: u64,
-    pub previous: u64,
+    /// Exact floating-point cycle interval (`cpu_freq / hz_f64` or `interval as f64`).
+    pub interval_f64: f64,
+    /// Sub-cycle fractional accumulator to eliminate integer truncation drift.
+    pub frac_cycles: f64,
+    /// Cycle stamp of the last fire (or enable) for `Periodic` rescheduling.
+    pub last_fire: u64,
+    /// Absolute CPU cycle at which this timer will next fire.
+    pub next_fire: u64,
     pub enabled: bool,
     pub callee_id: TimerCalleeId,
-    pub hz: u64,
+    /// Target frequency in Hz (`> 0.0` means auto-scaled on `Timing::set_freq`).
+    pub hz_f64: f64,
 }
 
 pub fn generate_temp_path_in(dir: &Path, prefix: &str) -> PathBuf {

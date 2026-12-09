@@ -11,7 +11,7 @@ use qutebee_core::input_adapter::InputProcessor;
 use qutebee_core::machine::MachineConfig;
 use qutebee_core::speed_control::clamp_clock_mhz;
 use qutebee_core::sync_state::{EmuInputEvent, EmuInputKind, FrameBuffer};
-use qutebee_core::types::{AUDIO_SAMPLES_PER_VIDEO_FRAME, FPS, PC98_DEFAULT_SPEED};
+use qutebee_core::types::{MAX_AUDIO_FRAMES_PER_VIDEO_FRAME, PC98_DEFAULT_SPEED, SAMPLE_RATE};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{
@@ -36,6 +36,7 @@ pub struct LiveSettingsUpdate {
     pub dipsw: [u8; 3],
     pub memsw: [u8; 8],
     pub volume: AudioVolumeConfig,
+    pub io_wait_enabled: bool,
 }
 
 pub enum EmuCommand {
@@ -136,6 +137,7 @@ impl EmulatorRunner {
         };
 
         let mut input_processor = InputProcessor::new();
+        input_processor.set_frame_rate_hz(machine.target_frame_rate_hz());
         input_processor.set_max_cycles_per_sec(machine.max_cycles_per_sec());
 
         let mut audio = CpalAudio::new();
@@ -329,10 +331,11 @@ impl EmulatorRunner {
         audio_ring: Arc<AudioRingBuffer>,
         egui_ctx: egui::Context,
     ) {
-        let silence = vec![0.0f32; AUDIO_SAMPLES_PER_VIDEO_FRAME];
-        audio_ring.write(&silence);
+        let silence = vec![0.0f32; MAX_AUDIO_FRAMES_PER_VIDEO_FRAME * 2];
+        let initial_pad_samples =
+            ((SAMPLE_RATE / machine.target_frame_rate_hz()).ceil() as usize * 2).min(silence.len());
+        audio_ring.write(&silence[..initial_pad_samples]);
 
-        let target_frame_duration = Duration::from_secs_f64(1.0 / FPS as f64);
         let mut next_frame_time = Instant::now();
         let mut local_events: VecDeque<EmuInputEvent> = VecDeque::new();
         let mut dirty_since: Option<Instant> = None;
@@ -436,6 +439,7 @@ impl EmulatorRunner {
                         machine.set_dipsw(upd.dipsw);
                         machine.set_memsw(upd.memsw);
                         machine.set_audio_volumes(upd.volume);
+                        machine.set_io_wait_enabled(upd.io_wait_enabled);
                         clear_error = true;
                         status_changed = true;
                     }
@@ -561,11 +565,15 @@ impl EmulatorRunner {
             emulated_frames.fetch_add(1, Ordering::Release);
             egui_ctx.request_repaint();
 
+            let frame_hz = machine.target_frame_rate_hz().clamp(20.0, 120.0);
+            let min_audio_samples =
+                ((SAMPLE_RATE / frame_hz).ceil() as usize * 2).min(silence.len());
+
             let samples = machine.drain_audio_samples();
             audio_ring.write(&samples);
             let current_len = audio_ring.len();
-            if current_len < AUDIO_SAMPLES_PER_VIDEO_FRAME {
-                let padding = AUDIO_SAMPLES_PER_VIDEO_FRAME - current_len;
+            if current_len < min_audio_samples {
+                let padding = min_audio_samples - current_len;
                 audio_ring.write(&silence[..padding]);
             }
 
@@ -573,6 +581,7 @@ impl EmulatorRunner {
                 break;
             }
 
+            let target_frame_duration = Duration::from_secs_f64(1.0 / frame_hz);
             next_frame_time += target_frame_duration;
             let now = Instant::now();
             if let Some(remaining) = next_frame_time.checked_duration_since(now) {

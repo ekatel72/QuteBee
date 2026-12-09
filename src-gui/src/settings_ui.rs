@@ -382,6 +382,20 @@ impl SettingsUiState {
 
         ui.add_space(12.0);
         ui.separator();
+        ui.heading("Timing & Hardware Accuracy");
+        ui.checkbox(
+            &mut cfg.machine.pc98.io_wait_enabled,
+            "Enable PC-9801 I/O wait states (OUT 5Fh ~0.6us, C-Bus wait, DMA bus hold)",
+        );
+        ui.small("Can be toggled live to test timing-sensitive software.");
+        ui.add_space(4.0);
+        ui.checkbox(
+            &mut cfg.machine.pc98.pit_clock_8mhz,
+            "Use 8MHz-series PIT base clock (1.9968 MHz, port 0x42 bit5=1; restart required)",
+        );
+
+        ui.add_space(12.0);
+        ui.separator();
         ui.heading("Input / UI");
         ui.add_space(4.0);
         ui.horizontal(|ui| {

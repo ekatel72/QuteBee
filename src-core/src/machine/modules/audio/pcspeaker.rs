@@ -6,7 +6,7 @@
 use std::collections::VecDeque;
 
 use crate::machine::chipset::pit8253::Transition;
-use crate::types::{FPS, SAMPLE_RATE};
+use crate::types::{MAX_AUDIO_FRAMES_PER_VIDEO_FRAME, SAMPLE_RATE};
 
 #[cfg(debug_assertions)]
 #[allow(unused)]
@@ -28,7 +28,7 @@ const SINC_FILTER_QUALITY: usize =
 const SINC_LUT_SIZE: usize = SINC_FILTER_QUALITY * SINC_OVERSAMPLING_FACTOR; // =4800
 const WAVEFORM_HEADROOM: usize = 64;
 const WAVEFORM_SIZE: usize =
-    ((SAMPLE_RATE as usize) / (FPS as usize)) + SINC_FILTER_QUALITY + WAVEFORM_HEADROOM; // =1014
+    MAX_AUDIO_FRAMES_PER_VIDEO_FRAME + SINC_FILTER_QUALITY + WAVEFORM_HEADROOM; // =2614
 const SINC_AMPLITUDE_FADE: f32 = 0.999f32;
 const REFERENCE_SAMPLE_RATE: f64 = 32000.0;
 const REFERENCE_CUTOFF_MARGIN: f64 = 0.2;

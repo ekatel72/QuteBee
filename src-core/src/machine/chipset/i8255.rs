@@ -99,6 +99,16 @@ impl Pc98Printer8255 {
         self.is_v30 = is_v30;
     }
 
+    pub fn set_8mhz(&mut self, is_8mhz: bool) {
+        self.is_8mhz = is_8mhz;
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub fn is_8mhz(&self) -> bool {
+        self.is_8mhz
+    }
+
     pub fn read_port(&self, portnum: u16, dipsw: &[u8; 3]) -> u8 {
         match (portnum >> 1) & 3 {
             // 0x40: Port A
@@ -166,9 +176,12 @@ mod pc98_tests {
     }
 
     #[test]
-    fn pc98_printer_port42_returns_v30_10mhz_id() {
-        let prt = Pc98Printer8255::new();
+    fn pc98_printer_port42_reflects_8mhz_clock_flag() {
+        let mut prt = Pc98Printer8255::new();
         let dipsw = [0x3E, 0xE3, 0x7B];
-        assert_eq!(prt.read_port(0x42, &dipsw), 0x96);
+        assert_eq!(prt.read_port(0x42, &dipsw) & 0x20, 0x00);
+        prt.set_8mhz(true);
+        assert_eq!(prt.read_port(0x42, &dipsw) & 0x20, 0x20);
+        assert_eq!(prt.read_port(0x42, &dipsw), 0xB6);
     }
 }

@@ -6,7 +6,7 @@
 #[cfg(debug_assertions)]
 use super::debug_probe::DebugProbe;
 use super::{
-    chipset::pc98_sys::PC98_DEFAULT_DIPSW,
+    chipset::{pc98_sys::PC98_DEFAULT_DIPSW, upd4990::RtcClockSource},
     cpu::{Cpu, CpuModel},
     data_bus::DataBus,
     memory_map::PC98_DEFAULT_MEMSW,
@@ -106,6 +106,12 @@ pub struct Pc98Config {
     pub mpu98ii_irq: u8,
     /// SoundFont 2 (`.sf2`) path relative to `config.toml` (or absolute).
     pub midi_sf2: Option<String>,
+    /// Emulate PC-9801 hardware I/O wait states (`OUT 5Fh` ~0.6us, onboard I/O, C-Bus I/O, DMA bus hold).
+    pub io_wait_enabled: bool,
+    /// Select 8MHz-series PIT base clock (1.9968MHz + port 0x42 bit5=1) instead of 5/10MHz-series (2.4576MHz).
+    pub pit_clock_8mhz: bool,
+    /// NEC uPD4990A RTC clock source (`HostLocal` for interactive use, `Deterministic` for replay/analysis).
+    pub rtc_clock: RtcClockSource,
     pub volume: AudioVolumeConfig,
     #[serde(skip)]
     pub bios_data: Option<Vec<u8>>,
@@ -157,6 +163,9 @@ impl Default for Pc98Config {
             mpu98ii_port: PC98_MPU98II_DEFAULT_PORT,
             mpu98ii_irq: PC98_MPU98II_DEFAULT_IRQ,
             midi_sf2: None,
+            io_wait_enabled: true,
+            pit_clock_8mhz: false,
+            rtc_clock: RtcClockSource::HostLocal,
             volume: AudioVolumeConfig::default(),
             bios_data: None,
             itf_data: None,

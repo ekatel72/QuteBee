@@ -76,8 +76,24 @@ impl Pc98Video {
         self.cgrom.load_v98_font(font_data);
     }
 
-    pub fn tick_vsync(&mut self) -> bool {
-        self.gdc.tick_vsync()
+    pub fn on_vsync_edge(&mut self, cpu_cycles: u64, cpu_freq: u64) -> (bool, u64) {
+        self.gdc.on_vsync_edge(cpu_cycles, cpu_freq)
+    }
+
+    pub fn next_vsync_cycle(&self, cpu_cycles: u64, cpu_freq: u64) -> u64 {
+        self.gdc.next_vsync_cycle(cpu_cycles, cpu_freq)
+    }
+
+    pub fn frame_rate_hz(&self) -> f64 {
+        self.gdc.frame_rate_hz()
+    }
+
+    pub fn on_cpu_freq_changed(&mut self, cpu_cycles: u64, old_freq: u64, new_freq: u64) {
+        self.gdc.on_cpu_freq_changed(cpu_cycles, old_freq, new_freq);
+    }
+
+    pub fn sync_frame_origin(&mut self, cpu_cycles: u64) {
+        self.gdc.sync_frame_origin(cpu_cycles);
     }
 
     #[inline]
@@ -91,7 +107,7 @@ impl Pc98Video {
         let gram = &mut self.gram;
         let grcg = &self.grcg;
         let egc = &mut self.egc;
-        self.gdc.slave.process_fifo_with(true, &mut |op| {
+        self.gdc.slave.process_fifo_with(true, 0, 0, &mut |op| {
             let egc_opt = if egc_active { Some(&mut *egc) } else { None };
             pc98_gdc_draw::execute_op(gram, bank, grcg, egc_opt, op);
         });
@@ -110,7 +126,13 @@ impl Pc98Video {
             })
     }
 
-    pub fn write_gdc_port(&mut self, portnum: u16, value: u8) -> GdcWriteEffect {
+    pub fn write_gdc_port(
+        &mut self,
+        portnum: u16,
+        value: u8,
+        cpu_cycles: u64,
+        cpu_freq: u64,
+    ) -> GdcWriteEffect {
         if portnum == 0xA6 || portnum == 0x6A {
             self.flush_slave_fifo();
         }
@@ -119,10 +141,12 @@ impl Pc98Video {
         let gram = &mut self.gram;
         let grcg = &self.grcg;
         let egc = &mut self.egc;
-        let eff = self.gdc.write_port_with(portnum, value, &mut |op| {
-            let egc_opt = if egc_active { Some(&mut *egc) } else { None };
-            pc98_gdc_draw::execute_op(gram, bank, grcg, egc_opt, op);
-        });
+        let eff = self
+            .gdc
+            .write_port_with(portnum, value, cpu_cycles, cpu_freq, &mut |op| {
+                let egc_opt = if egc_active { Some(&mut *egc) } else { None };
+                pc98_gdc_draw::execute_op(gram, bank, grcg, egc_opt, op);
+            });
         if let Some(ank16) = eff.ank16_mode {
             self.cgrom.set_ank16_mode(ank16);
         }
@@ -626,7 +650,7 @@ mod tests {
         let mut video = Pc98Video::new();
         video.reset(&[0x3E, 0xE3, 0x7B]);
         video.load_font(&make_test_font());
-        video.write_gdc_port(0x62, 0x0D);
+        video.write_gdc_port(0x62, 0x0D, 0, 10_000_000);
 
         let mut tvram = vec![0u8; 0x4000];
         tvram[0] = 0x41;
@@ -649,7 +673,7 @@ mod tests {
         assert_eq!(fb[16], BG_COLOR);
         assert_eq!(fb[17], 0xFF00_FF00);
 
-        video.write_gdc_port(0x6E, 0x01);
+        video.write_gdc_port(0x6E, 0x01, 0, 10_000_000);
         video.render(&tvram);
         let (fb2, _, _, _) = video.texture_data();
         assert_eq!(fb2[0], 0xFFFF_FFFF);
@@ -663,20 +687,20 @@ mod tests {
         video.load_font(&make_test_font());
 
         // 400-line graphic mode + analog 16-color + Slave CSRFORM lr=1 + START
-        video.write_gdc_port(0x68, 0x08); // clear bit4 (400-line graphics)
-        video.write_gdc_port(0x6A, 0x01); // analog 16-color
-        video.write_gdc_port(0xA2, 0x4B); // CSRFORM
-        video.write_gdc_port(0xA0, 0x00); // lr = 1
-        video.write_gdc_port(0xA0, 0x00);
-        video.write_gdc_port(0xA0, 0x00);
-        video.write_gdc_port(0xA2, 0x0D); // Slave START
-        video.write_gdc_port(0x62, 0x0D); // Master START
+        video.write_gdc_port(0x68, 0x08, 0, 10_000_000); // clear bit4 (400-line graphics)
+        video.write_gdc_port(0x6A, 0x01, 0, 10_000_000); // analog 16-color
+        video.write_gdc_port(0xA2, 0x4B, 0, 10_000_000); // CSRFORM
+        video.write_gdc_port(0xA0, 0x00, 0, 10_000_000); // lr = 1
+        video.write_gdc_port(0xA0, 0x00, 0, 10_000_000);
+        video.write_gdc_port(0xA0, 0x00, 0, 10_000_000);
+        video.write_gdc_port(0xA2, 0x0D, 0, 10_000_000); // Slave START
+        video.write_gdc_port(0x62, 0x0D, 0, 10_000_000); // Master START
 
         // Set palette entry 13 (B=1, R=0, G=1, E=1) to custom GRB = (0xA, 0xF, 0x3) -> 0xFFFFAA33
-        video.write_gdc_port(0xA8, 13);
-        video.write_gdc_port(0xAA, 0x0A); // G
-        video.write_gdc_port(0xAC, 0x0F); // R
-        video.write_gdc_port(0xAE, 0x03); // B
+        video.write_gdc_port(0xA8, 13, 0, 10_000_000);
+        video.write_gdc_port(0xAA, 0x0A, 0, 10_000_000); // G
+        video.write_gdc_port(0xAC, 0x0F, 0, 10_000_000); // R
+        video.write_gdc_port(0xAE, 0x03, 0, 10_000_000); // B
 
         // Write pixel 0..7 on row 0 of bank 0 with color 13 (B=1, G=1, E=1)
         video.write_gram_u8(0xA8000, 0xFF); // B
@@ -685,7 +709,7 @@ mod tests {
         video.write_gram_u8(0xE0000, 0xFF); // E
 
         // Switch access bank to 1 and write color 1 (Blue) at row 0
-        video.write_gdc_port(0xA6, 1);
+        video.write_gdc_port(0xA6, 1, 0, 10_000_000);
         video.write_gram_u8(0xA8000, 0xFF); // B=1 on bank 1
 
         // Text 'A' (0x41, solid 0xFF white) at col 1 (x=8..15), col 0 left blank
@@ -702,7 +726,7 @@ mod tests {
         assert_eq!(fb[15], 0xFFFF_FFFF);
 
         // Switch display bank to 1: x=0..7 should show default analog palette 1 (0xFF000077)
-        video.write_gdc_port(0xA4, 1);
+        video.write_gdc_port(0xA4, 1, 0, 10_000_000);
         video.render(&tvram);
         let (fb1, _, _, _) = video.texture_data();
         assert_eq!(fb1[0], 0xFF00_0077);

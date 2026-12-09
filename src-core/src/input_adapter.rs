@@ -15,6 +15,7 @@ pub struct InputProcessor {
     cycles_per_frame: u64,
     accumulated_cycles: u64,
     start_ticks: u64,
+    frame_rate_hz: f64,
     // Store the repeat fire tick. The index should be emu_scan_code.
     keyboard_state: [Option<u64>; 0x80],
     pending_events: Vec<EmuInputEvent>,
@@ -36,6 +37,7 @@ impl InputProcessor {
             cycles_per_frame: PC98_DEFAULT_FREQUENCY / FPS,
             accumulated_cycles: 0,
             start_ticks: 0,
+            frame_rate_hz: FPS as f64,
             keyboard_state: [None; 0x80],
             pending_events: Vec::new(),
             quit_requested: false,
@@ -145,7 +147,16 @@ impl InputProcessor {
 
     pub fn set_max_cycles_per_sec(&mut self, cycles: u64) {
         self.max_cycles_per_sec = cycles;
-        self.cycles_per_frame = cycles / FPS;
+        self.cycles_per_frame = ((cycles as f64) / self.frame_rate_hz).round().max(1.0) as u64;
+    }
+
+    pub fn set_frame_rate_hz(&mut self, hz: f64) {
+        if hz.is_finite() && hz > 0.0 {
+            self.frame_rate_hz = hz.clamp(20.0, 120.0);
+            self.cycles_per_frame = ((self.max_cycles_per_sec as f64) / self.frame_rate_hz)
+                .round()
+                .max(1.0) as u64;
+        }
     }
 
     pub fn reset_cycle_counter(&mut self) {

@@ -15,7 +15,7 @@ use crate::{
             },
             pic8259::DualPic8259,
             pit8253::{Pit8253, Pit8253Response},
-            upd4990::Upd4990,
+            upd4990::{RtcClockSource, Upd4990},
         },
         cpu::CpuModel,
         machine_definition::{AudioVolumeConfig, MachineConfig},
@@ -43,8 +43,8 @@ use crate::{
         timing::Timing,
     },
     types::{
-        normalize_ext_mem_kb, Timer, TimerCalleeId, PC98_FDC_INT_DELAY_CYCLES, PC98_KBD_XFER_HZ,
-        PC98_SASI_INT_DELAY_CYCLES, PC98_VSYNC_TICK_HZ, SAMPLE_RATE,
+        normalize_ext_mem_kb, TimerCalleeId, PC98_FDC_INT_DELAY_CYCLES, PC98_KBD_XFER_HZ,
+        PC98_SASI_INT_DELAY_CYCLES, SAMPLE_RATE,
     },
 };
 use anyhow::Result;
@@ -68,6 +68,10 @@ pub struct DataBus {
     upd4990: Upd4990,
     pc98_sys: Pc98SystemIo,
     pc98_video: Pc98Video,
+    pc98_pit_timer_id: Option<u32>,
+    pc98_vsync_timer_id: Option<u32>,
+    io_wait_enabled: bool,
+    pending_bus_cycles: u64,
     pc98_fdc: Pc98Fdc,
     pc98_fdc_timer_id: Option<u32>,
     cbus: CbusManager,
@@ -104,6 +108,10 @@ impl DataBus {
             upd4990: Upd4990::new(),
             pc98_sys: Pc98SystemIo::new(PC98_DEFAULT_DIPSW),
             pc98_video: Pc98Video::new(),
+            pc98_pit_timer_id: None,
+            pc98_vsync_timer_id: None,
+            io_wait_enabled: true,
+            pending_bus_cycles: 0,
             pc98_fdc: Pc98Fdc::new(),
             pc98_fdc_timer_id: None,
             cbus: CbusManager::new(),
@@ -156,8 +164,14 @@ impl DataBus {
     }
 
     pub fn pc98_vsync_tick(&mut self) {
-        if self.pc98_video.tick_vsync() {
+        let cycles = self.timing.cycles();
+        let freq = self.timing.freq();
+        let (raise_irq2, next_cycle) = self.pc98_video.on_vsync_edge(cycles, freq);
+        if raise_irq2 {
             self.pic_pc98.doirq(2);
+        }
+        if let Some(id) = self.pc98_vsync_timer_id {
+            self.timing.schedule_at(id, next_cycle);
         }
     }
 
@@ -489,11 +503,22 @@ impl DataBus {
         self.write8(stack_addr(0x16), flags_lo);
     }
 
-    pub fn on_cpu_freq_changed(&mut self, cpu_freq_hz: u64) {
-        self.pit8253.set_cpu_freq(cpu_freq_hz);
+    pub fn on_cpu_freq_changed(&mut self, old_freq_hz: u64, new_freq_hz: u64) {
+        let cycles = self.timing.cycles();
+        // Flush elapsed virtual time / counters at old frequency before switching!
+        self.upd4990.advance_time(cycles, old_freq_hz);
+        let trailing = self.pit8253.sync_pit2_to(cycles);
+        self.pcspeaker.add_transitions(&trailing);
+        self.accumulate_pit_elapsed_samples_at_freq(cycles, old_freq_hz);
+
+        self.pit8253.set_cpu_freq(new_freq_hz);
+        self.pc98_video
+            .on_cpu_freq_changed(cycles, old_freq_hz, new_freq_hz);
         if self.cbus.sound86_enabled() {
-            self.cbus.sound86_mut().on_cpu_freq_changed(cpu_freq_hz);
+            self.cbus.sound86_mut().on_cpu_freq_changed(new_freq_hz);
         }
+        self.reschedule_pit_ch0();
+        self.reschedule_pc98_vsync();
     }
 
     pub fn dipsw(&self) -> [u8; 3] {
@@ -547,11 +572,16 @@ impl DataBus {
             self.pc98_video.load_font(font_data);
         }
 
+        self.io_wait_enabled = config.pc98.io_wait_enabled;
+        self.pending_bus_cycles = 0;
         self.pic_pc98.init();
+        self.pit8253.set_base_freq_8mhz(config.pc98.pit_clock_8mhz);
         self.pit8253.init(&mut self.timing);
         self.i8237.init();
         self.sysport_pc98.reset();
         self.printer_pc98.reset();
+        self.printer_pc98.set_8mhz(config.pc98.pit_clock_8mhz);
+        self.upd4990.set_clock_source(config.pc98.rtc_clock);
         self.upd4990.reset();
         self.pc98_sys.reset(config.pc98.dipsw);
         let is_i286 = config.pc98.cpu == CpuModel::I286;
@@ -805,15 +835,18 @@ impl DataBus {
             self.pc98_sys.dipsw.sw
         };
 
+        self.pending_bus_cycles = 0;
         self.timing.clear_timers();
         self.mem_map.reset(hard);
         self.pc98_video.reset(&dipsw);
+        self.pc98_video.sync_frame_origin(0);
         self.pic_pc98.init();
         self.pit8253.init(&mut self.timing);
         self.i8237.init();
         self.sysport_pc98.reset();
         self.printer_pc98.reset();
         self.upd4990.reset();
+        self.upd4990.reset_cpu_cycles(0);
         self.pc98_sys.reset(dipsw);
         self.pc98_kbd.reset();
         self.pc98_mouse.reset();
@@ -868,6 +901,7 @@ impl DataBus {
         let res = self.pit8253.tick(cpu_cycles);
         self.pcspeaker.add_transitions(&res.transitions);
         self.accumulate_pit_elapsed_samples(cpu_cycles);
+        self.reschedule_pit_ch0();
         res
     }
 
@@ -912,9 +946,12 @@ impl DataBus {
     }
 
     pub fn reset_cycles(&mut self, cpu_cycles: u64) {
+        self.timing
+            .set_frame_rate_hz(self.pc98_video.frame_rate_hz());
         self.timing.reset_cycles(cpu_cycles);
         self.pit8253.reset_cpu_cycles(cpu_cycles);
         self.pcspeaker.reset_cpu_cycles(cpu_cycles);
+        self.upd4990.reset_cpu_cycles(cpu_cycles);
         if self.cbus.sound86_enabled() {
             self.cbus.sound86_mut().on_reset_cycles(cpu_cycles);
         }
@@ -1029,9 +1066,13 @@ impl DataBus {
     }
 
     pub fn read_port_u8(&mut self, portnum: u16) -> u8 {
+        let callee = self.ports.callee_id_r8(portnum);
+        self.pending_bus_cycles = self
+            .pending_bus_cycles
+            .saturating_add(self.io_wait_cycles(portnum, false, callee));
         #[cfg(debug_assertions)]
         let target = if self.debug_io_profiling {
-            Self::classify_io_target(self.ports.callee_id_r8(portnum))
+            Self::classify_io_target(callee)
         } else {
             DebugIoTarget::Onboard
         };
@@ -1123,9 +1164,13 @@ impl DataBus {
     }
 
     pub fn read_port_u16(&mut self, portnum: u16) -> u16 {
-        if let Some(PortsCalleeId::Pc98CbusRead(slot)) = self.ports.callee_id_r8(portnum) {
+        let callee = self.ports.callee_id_r8(portnum);
+        if let Some(PortsCalleeId::Pc98CbusRead(slot)) = callee {
             let ctx = self.cbus_io_ctx();
             if let Some((val, action)) = self.cbus.read_io16(slot, portnum, ctx) {
+                self.pending_bus_cycles = self
+                    .pending_bus_cycles
+                    .saturating_add(self.io_wait_cycles(portnum, false, callee));
                 #[cfg(debug_assertions)]
                 if self.debug_io_profiling {
                     self.record_debug_io(portnum, false, val as u8, DebugIoTarget::Cbus(slot.0));
@@ -1139,7 +1184,11 @@ impl DataBus {
     }
 
     pub fn write_port_u8(&mut self, portnum: u16, value: u8) {
-        if let Some(id) = self.ports.callee_id_w8(portnum) {
+        let callee = self.ports.callee_id_w8(portnum);
+        self.pending_bus_cycles = self
+            .pending_bus_cycles
+            .saturating_add(self.io_wait_cycles(portnum, true, callee));
+        if let Some(id) = callee {
             #[cfg(debug_assertions)]
             if self.debug_io_profiling {
                 self.record_debug_io(portnum, true, value, Self::classify_io_target(Some(id)));
@@ -1156,6 +1205,7 @@ impl DataBus {
                     }
                     self.pcspeaker.add_transitions(&res.transitions);
                     self.accumulate_pit_elapsed_samples(cpu_cycles);
+                    self.reschedule_pit_ch0();
                 }
                 PortsCalleeId::Pc98DmacWritePort => {
                     self.i8237.write_port(portnum, value);
@@ -1180,7 +1230,8 @@ impl DataBus {
                     self.printer_pc98.write_port(portnum, value);
                 }
                 PortsCalleeId::Pc98RtcWrite => {
-                    self.upd4990.write_port(value);
+                    self.upd4990
+                        .write_port(value, self.timing.cycles(), self.timing.freq());
                 }
                 PortsCalleeId::Pc98NmiWrite => {
                     self.pc98_sys.nmi.write(portnum, value);
@@ -1217,12 +1268,20 @@ impl DataBus {
                     self.pc98_sys.artic.write(portnum, value);
                 }
                 PortsCalleeId::Pc98GdcWrite => {
-                    let eff = self.pc98_video.write_gdc_port(portnum, value);
+                    let eff = self.pc98_video.write_gdc_port(
+                        portnum,
+                        value,
+                        self.timing.cycles(),
+                        self.timing.freq(),
+                    );
                     if let Some(analog_16color) = eff.analog_16color {
                         self.mem_map.set_analog_16color(analog_16color);
                     }
                     if let Some(msw_accessable) = eff.msw_accessable {
                         self.mem_map.set_msw_accessable(msw_accessable);
+                    }
+                    if eff.timing_changed {
+                        self.reschedule_pc98_vsync();
                     }
                 }
                 PortsCalleeId::Pc98GrcgWrite => {
@@ -1280,9 +1339,13 @@ impl DataBus {
     }
 
     pub fn write_port_u16(&mut self, portnum: u16, value: u16) {
-        if let Some(PortsCalleeId::Pc98CbusWrite(slot)) = self.ports.callee_id_w8(portnum) {
+        let callee = self.ports.callee_id_w8(portnum);
+        if let Some(PortsCalleeId::Pc98CbusWrite(slot)) = callee {
             let ctx = self.cbus_io_ctx();
             if let Some(action) = self.cbus.write_io16(slot, portnum, value, ctx) {
+                self.pending_bus_cycles = self
+                    .pending_bus_cycles
+                    .saturating_add(self.io_wait_cycles(portnum, true, callee));
                 #[cfg(debug_assertions)]
                 if self.debug_io_profiling {
                     self.record_debug_io(portnum, true, value as u8, DebugIoTarget::Cbus(slot.0));
@@ -1292,6 +1355,11 @@ impl DataBus {
             }
         }
         if (portnum & 0xFFF1) == 0x04A0 {
+            self.pending_bus_cycles = self.pending_bus_cycles.saturating_add(self.io_wait_cycles(
+                portnum,
+                true,
+                Some(PortsCalleeId::Pc98EgcWrite),
+            ));
             #[cfg(debug_assertions)]
             if self.debug_io_profiling {
                 self.record_debug_io(portnum, true, value as u8, DebugIoTarget::Onboard);
@@ -1382,15 +1450,108 @@ impl DataBus {
         self.cbus.mpu98ii().status(self.cbus.mpu98ii_enabled())
     }
 
-    fn register_pc98_mpu98ii_timer(&mut self) {
-        let id = self.timing.add_timer(Timer {
-            interval: 1000,
-            previous: 0,
-            callee_id: TimerCalleeId::Pc98Mpu98ii,
-            enabled: false,
-            hz: 0,
-        });
-        self.pc98_mpu98ii_timer_id = Some(id);
+    /// Enables or disables PC-9801 hardware I/O wait states and DMA bus-hold cycle accounting.
+    pub fn set_io_wait_enabled(&mut self, enabled: bool) {
+        self.io_wait_enabled = enabled;
+    }
+
+    #[inline]
+    pub fn io_wait_enabled(&self) -> bool {
+        self.io_wait_enabled
+    }
+
+    /// Consumes bus wait cycles (I/O waits + DMA bus-hold) accumulated during the last instruction.
+    #[inline]
+    pub fn take_pending_bus_cycles(&mut self) -> u64 {
+        std::mem::take(&mut self.pending_bus_cycles)
+    }
+
+    /// Switches PIT base clock (`1.9968MHz` vs `2.4576MHz`) and port `0x42` bit5 together.
+    pub fn set_system_clock_8mhz(&mut self, is_8mhz: bool) {
+        self.pit8253.set_base_freq_8mhz(is_8mhz);
+        self.printer_pc98.set_8mhz(is_8mhz);
+        self.reschedule_pit_ch0();
+    }
+
+    pub fn set_rtc_clock_source(&mut self, source: RtcClockSource) {
+        self.upd4990.set_clock_source(source);
+        self.upd4990.reset_cpu_cycles(self.timing.cycles());
+    }
+
+    #[inline]
+    pub fn target_frame_rate_hz(&self) -> f64 {
+        self.timing.frame_rate_hz()
+    }
+
+    /// Hardware `OUT 5Fh, AL` wait (~0.6us, independent of CPU clock speed).
+    #[inline]
+    fn wait_cycles_for_ns(&self, ns: u64, min_cycles: u64) -> u64 {
+        let freq = self.timing.freq();
+        if freq == 0 {
+            return min_cycles;
+        }
+        let cycles = ((freq as u128) * (ns as u128)).div_ceil(1_000_000_000) as u64;
+        cycles.max(min_cycles)
+    }
+
+    /// Computes I/O wait cycles for an 8-bit or native 16-bit port access.
+    #[inline]
+    fn io_wait_cycles(&self, portnum: u16, is_write: bool, callee: Option<PortsCalleeId>) -> u64 {
+        if !self.io_wait_enabled {
+            return 0;
+        }
+        // PC-9801 dedicated ~0.6us hardware wait port (`OUT 5Fh, AL`)
+        if is_write && portnum == 0x005F {
+            return self.wait_cycles_for_ns(600, 1);
+        }
+        match callee {
+            // C-Bus expansion slot (~0.6us external bus cycle, minimum 4 cycles)
+            Some(PortsCalleeId::Pc98CbusRead(_)) | Some(PortsCalleeId::Pc98CbusWrite(_)) => {
+                self.wait_cycles_for_ns(600, 4)
+            }
+            // Fast CPU/A20/ITF/memory-bank control ports (minimal onboard wait)
+            Some(PortsCalleeId::Pc98CpuCtrlRead)
+            | Some(PortsCalleeId::Pc98CpuCtrlWrite)
+            | Some(PortsCalleeId::Pc98NecIoRead)
+            | Some(PortsCalleeId::Pc98NecIoWrite) => self.wait_cycles_for_ns(200, 1),
+            // Standard onboard peripheral chips (PIC/PIT/DMAC/PPI/GDC/FDC/KBD/Mouse/RTC)
+            Some(_) => self.wait_cycles_for_ns(400, 2),
+            // Unmapped I/O port probe (bus timeout / default decode cycle)
+            None => self.wait_cycles_for_ns(400, 2),
+        }
+    }
+
+    /// Bus-hold CPU cycles per DMA byte transferred (~0.8us = 4-5 DMAC clocks, min 4 cycles).
+    #[inline]
+    fn dma_cycles_per_byte(&self) -> u64 {
+        if !self.io_wait_enabled {
+            return 0;
+        }
+        self.wait_cycles_for_ns(800, 4)
+    }
+
+    fn reschedule_pit_ch0(&mut self) {
+        let Some(id) = self.pc98_pit_timer_id else {
+            return;
+        };
+        let now = self.timing.cycles();
+        if let Some(target) = self.pit8253.next_irq0_cycle(now) {
+            self.timing.schedule_at(id, target);
+        } else {
+            self.timing.disable_timer(id);
+        }
+    }
+
+    fn reschedule_pc98_vsync(&mut self) {
+        let Some(id) = self.pc98_vsync_timer_id else {
+            return;
+        };
+        let now = self.timing.cycles();
+        let freq = self.timing.freq();
+        let target = self.pc98_video.next_vsync_cycle(now, freq);
+        self.timing
+            .set_frame_rate_hz(self.pc98_video.frame_rate_hz());
+        self.timing.schedule_at(id, target);
     }
 
     fn apply_pc98_mpu98ii_action(&mut self, action: Mpu98iiAction) {
@@ -1449,84 +1610,56 @@ impl DataBus {
     }
 
     fn register_pc98_base_timers(&mut self) {
-        let vsync_id = self.timing.add_timer(Timer {
-            interval: 564,
-            previous: 0,
-            callee_id: TimerCalleeId::Pc98Vsync,
-            enabled: true,
-            hz: 0,
-        });
-        self.timing
-            .update_interval_freq(vsync_id, PC98_VSYNC_TICK_HZ);
+        let pit_id = self.timing.add_oneshot_timer(TimerCalleeId::I8253);
+        self.pc98_pit_timer_id = Some(pit_id);
+        self.reschedule_pit_ch0();
 
-        let fdc_timer_id = self.timing.add_timer(Timer {
-            interval: 1000,
-            previous: 0,
-            callee_id: TimerCalleeId::Pc98FdcInt,
-            enabled: false,
-            hz: 0,
-        });
-        self.timing
-            .update_interval(fdc_timer_id, PC98_FDC_INT_DELAY_CYCLES);
+        let vsync_id = self.timing.add_oneshot_timer(TimerCalleeId::Pc98Vsync);
+        self.pc98_vsync_timer_id = Some(vsync_id);
+        self.pc98_video.sync_frame_origin(self.timing.cycles());
+        self.reschedule_pc98_vsync();
+
+        let fdc_timer_id = self.timing.add_oneshot_timer(TimerCalleeId::Pc98FdcInt);
         self.pc98_fdc_timer_id = Some(fdc_timer_id);
 
-        let sasi_timer_id = self.timing.add_timer(Timer {
-            interval: 4000,
-            previous: 0,
-            callee_id: TimerCalleeId::Pc98SasiInt,
-            enabled: false,
-            hz: 0,
-        });
-        self.timing
-            .update_interval(sasi_timer_id, PC98_SASI_INT_DELAY_CYCLES);
+        let sasi_timer_id = self.timing.add_oneshot_timer(TimerCalleeId::Pc98SasiInt);
         self.pc98_sasi_timer_id = Some(sasi_timer_id);
 
-        let kbd_timer_id = self.timing.add_timer(Timer {
-            interval: 1920,
-            previous: 0,
-            callee_id: TimerCalleeId::Pc98Kbd,
-            enabled: false,
-            hz: 0,
-        });
-        self.timing
-            .update_interval_freq(kbd_timer_id, PC98_KBD_XFER_HZ);
+        let kbd_timer_id =
+            self.timing
+                .add_periodic_freq_timer(TimerCalleeId::Pc98Kbd, PC98_KBD_XFER_HZ, false);
         self.pc98_kbd_timer_id = Some(kbd_timer_id);
 
-        let mouse_timer_id = self.timing.add_timer(Timer {
-            interval: 120,
-            previous: 0,
-            callee_id: TimerCalleeId::Pc98Mouse,
-            enabled: true,
-            hz: 0,
-        });
+        let mouse_timer_id =
+            self.timing
+                .add_periodic_freq_timer(TimerCalleeId::Pc98Mouse, 120.0, true);
         self.pc98_mouse_timer_id = Some(mouse_timer_id);
     }
 
     fn register_pc98_sound86_timers(&mut self) {
-        let opna_ta_id = self.timing.add_timer(Timer {
-            interval: 1000,
-            previous: 0,
-            callee_id: TimerCalleeId::Pc98OpnaTimerA,
-            enabled: false,
-            hz: 0,
-        });
-        let opna_tb_id = self.timing.add_timer(Timer {
-            interval: 1000,
-            previous: 0,
-            callee_id: TimerCalleeId::Pc98OpnaTimerB,
-            enabled: false,
-            hz: 0,
-        });
-        let pcm86_id = self.timing.add_timer(Timer {
-            interval: 1000,
-            previous: 0,
-            callee_id: TimerCalleeId::Pc98Pcm86Irq,
-            enabled: false,
-            hz: 0,
-        });
-        self.pc98_opna_timer_a_id = Some(opna_ta_id);
-        self.pc98_opna_timer_b_id = Some(opna_tb_id);
-        self.pc98_pcm86_timer_id = Some(pcm86_id);
+        self.pc98_opna_timer_a_id = Some(self.timing.add_periodic_cycle_timer(
+            TimerCalleeId::Pc98OpnaTimerA,
+            1000,
+            false,
+        ));
+        self.pc98_opna_timer_b_id = Some(self.timing.add_periodic_cycle_timer(
+            TimerCalleeId::Pc98OpnaTimerB,
+            1000,
+            false,
+        ));
+        self.pc98_pcm86_timer_id = Some(self.timing.add_periodic_cycle_timer(
+            TimerCalleeId::Pc98Pcm86Irq,
+            1000,
+            false,
+        ));
+    }
+
+    fn register_pc98_mpu98ii_timer(&mut self) {
+        self.pc98_mpu98ii_timer_id = Some(self.timing.add_periodic_cycle_timer(
+            TimerCalleeId::Pc98Mpu98ii,
+            1000,
+            false,
+        ));
     }
 
     fn apply_pc98_sound86_timer(&mut self, timer_id: Option<u32>, upd: TimerUpdate) {
@@ -1576,8 +1709,7 @@ impl DataBus {
 
         if self.pc98_fdc.take_irq_schedule().is_some() {
             if let Some(id) = self.pc98_fdc_timer_id {
-                self.timing.update_interval(id, PC98_FDC_INT_DELAY_CYCLES);
-                self.timing.enable_timer(id);
+                self.timing.schedule_after(id, PC98_FDC_INT_DELAY_CYCLES);
             }
         }
     }
@@ -1610,6 +1742,10 @@ impl DataBus {
             }
             transferred += 1;
         }
+        if transferred > 0 {
+            let hold = (transferred as u64).saturating_mul(self.dma_cycles_per_byte());
+            self.pending_bus_cycles = self.pending_bus_cycles.saturating_add(hold);
+        }
         self.sync_pc98_fdc_dreq_and_irq();
     }
 
@@ -1618,8 +1754,7 @@ impl DataBus {
             .set_dreq(SASI_DMACH, self.cbus.sasi().dma_ready());
         if self.cbus.sasi_mut().take_irq_schedule() {
             if let Some(id) = self.pc98_sasi_timer_id {
-                self.timing.update_interval(id, PC98_SASI_INT_DELAY_CYCLES);
-                self.timing.enable_timer(id);
+                self.timing.schedule_after(id, PC98_SASI_INT_DELAY_CYCLES);
             }
         }
     }
@@ -1651,6 +1786,10 @@ impl DataBus {
             }
             transferred += 1;
         }
+        if transferred > 0 {
+            let hold = (transferred as u64).saturating_mul(self.dma_cycles_per_byte());
+            self.pending_bus_cycles = self.pending_bus_cycles.saturating_add(hold);
+        }
         self.sync_pc98_sasi_dreq_and_irq();
     }
 
@@ -1660,6 +1799,10 @@ impl DataBus {
 
     fn accumulate_pit_elapsed_samples(&mut self, cpu_cycles: u64) {
         let cpu_freq = self.timing.freq();
+        self.accumulate_pit_elapsed_samples_at_freq(cpu_cycles, cpu_freq);
+    }
+
+    fn accumulate_pit_elapsed_samples_at_freq(&mut self, cpu_cycles: u64, cpu_freq: u64) {
         let pit_elapsed_cpu = cpu_cycles.saturating_sub(self.last_pit_cpu_cycles);
         self.last_pit_cpu_cycles = cpu_cycles;
         let pit_elapsed_samples = if cpu_freq == 0 {

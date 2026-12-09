@@ -109,16 +109,33 @@ impl Machine {
     }
 
     pub fn set_clock_mhz(&mut self, clock_mhz: f64) -> f64 {
+        let old_freq = self.spd_ctrl.max_cycles_per_sec();
         let applied = self
             .spd_ctrl
             .set_speed(clock_mhz, self.data_bus.timing_mut());
-        self.data_bus
-            .on_cpu_freq_changed(self.spd_ctrl.max_cycles_per_sec());
+        let new_freq = self.spd_ctrl.max_cycles_per_sec();
+        self.data_bus.on_cpu_freq_changed(old_freq, new_freq);
         applied
     }
 
     pub fn clock_mhz(&self) -> f64 {
         self.spd_ctrl.clock_mhz()
+    }
+
+    pub fn target_frame_rate_hz(&self) -> f64 {
+        self.data_bus.target_frame_rate_hz()
+    }
+
+    pub fn set_io_wait_enabled(&mut self, enabled: bool) {
+        self.data_bus.set_io_wait_enabled(enabled);
+    }
+
+    pub fn io_wait_enabled(&self) -> bool {
+        self.data_bus.io_wait_enabled()
+    }
+
+    pub fn set_rtc_clock_source(&mut self, source: super::RtcClockSource) {
+        self.data_bus.set_rtc_clock_source(source);
     }
 
     pub fn dipsw(&self) -> [u8; 3] {
@@ -523,6 +540,10 @@ impl Machine {
                 let ss = self.cpu.seg_regs(REG_SS);
                 let bp = self.cpu.reg16(REG_BP);
                 self.data_bus.exec_pc98_sasi_bios(ss, bp);
+            }
+            let extra_bus_cycles = self.data_bus.take_pending_bus_cycles();
+            if extra_bus_cycles > 0 {
+                self.cpu.add_cycles(extra_bus_cycles);
             }
             self.data_bus.update_timing(self.cpu.cycles());
             loop_count += 1;

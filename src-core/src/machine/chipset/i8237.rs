@@ -31,6 +31,7 @@ impl I8237Channel {
 pub struct I8237A {
     chan: [I8237Channel; 4usize],
     flipflop: u8,
+    command: u8,
     bound: [u8; 4],
     dma_1mb_boundary: bool,
 }
@@ -47,6 +48,7 @@ impl I8237A {
         I8237A {
             chan: std::array::from_fn(|_| I8237Channel::new()),
             flipflop: 0,
+            command: 0,
             bound: [0; 4],
             dma_1mb_boundary: true,
         }
@@ -54,9 +56,15 @@ impl I8237A {
 
     pub fn init(&mut self) {
         self.chan = std::array::from_fn(|_| I8237Channel::new());
+        self.command = 0;
         self.bound = [0; 4];
         self.dma_1mb_boundary = true;
         self.reset();
+    }
+
+    #[inline]
+    pub fn controller_disabled(&self) -> bool {
+        (self.command & 0x04) != 0
     }
 
     pub fn set_1mb_boundary(&mut self, enable_1mb: bool) {
@@ -78,9 +86,38 @@ impl I8237A {
         } else {
             0xFF_0000
         };
-        let byte_addr = (self.chan[ch].page & page_mask) | (self.chan[ch].addr & 0xFFFF);
+        let cur_addr = self.chan[ch].addr & 0xFFFF;
+        let byte_addr = (self.chan[ch].page & page_mask) | cur_addr;
+
         let inc = self.chan[ch].addrinc as i32;
-        self.chan[ch].addr = ((self.chan[ch].addr as i32).wrapping_add(inc) & 0xFFFF) as u32;
+        let next_raw = (cur_addr as i32) + inc;
+        let carry: i32 = if next_raw > 0xFFFF {
+            1
+        } else if next_raw < 0 {
+            -1
+        } else {
+            0
+        };
+        self.chan[ch].addr = (next_raw & 0xFFFF) as u32;
+
+        // PC-9801 DMAC Boundary Register (port 0x29):
+        //   mode 0 / 2: 64KB boundary wrap (no carry to page register; standard 8237A)
+        //   mode 1    : 128KB boundary (carry/borrow toggles page bit 16 only)
+        //   mode 3    : 1MB / 16MB linear (full carry/borrow into page register within page_mask)
+        if carry != 0 {
+            match (self.bound[ch] >> 2) & 0x03 {
+                1 => {
+                    let p_lo = (((self.chan[ch].page >> 16) as i32).wrapping_add(carry) & 1) as u32;
+                    self.chan[ch].page = (self.chan[ch].page & !0x01_0000) | (p_lo << 16);
+                }
+                3 => {
+                    let page_num = ((self.chan[ch].page >> 16) as i32).wrapping_add(carry) as u32;
+                    self.chan[ch].page = (page_num << 16) & page_mask;
+                }
+                _ => {}
+            }
+        }
+
         self.chan[ch].count = self.chan[ch].count.wrapping_sub(1);
 
         let is_last_transfer = if self.chan[ch].count == 0xFFFF {
@@ -106,6 +143,9 @@ impl I8237A {
     }
 
     pub fn can_transfer(&self, ch: u8) -> bool {
+        if self.controller_disabled() {
+            return false;
+        }
         let ch = ch as usize;
         if ch >= self.chan.len() {
             return false;
@@ -127,6 +167,7 @@ impl I8237A {
             ch.masked = 1;
             ch.terminal = 0;
         }
+        self.command = 0;
         self.flipflop = 0;
     }
 
@@ -184,6 +225,7 @@ impl I8237A {
                 self.flipflop ^= 1;
             }
             0x08 => {
+                self.command = value;
                 log::debug!("DMAC command register = {:#04X}", value);
             }
             0x09 => {
@@ -259,11 +301,22 @@ impl I8237A {
 
     #[cfg(debug_assertions)]
     pub fn debug_summary(&self) -> String {
-        let mut s = format!("1mb_bound={} ff={}", self.dma_1mb_boundary, self.flipflop);
+        let mut s = format!(
+            "cmd={:02X} 1mb_bound={} ff={}",
+            self.command, self.dma_1mb_boundary, self.flipflop
+        );
         for (i, ch) in self.chan.iter().enumerate() {
             s.push_str(&format!(
-                " | ch{}(pg={:06X} addr={:04X} cnt={:04X} mode={:02X} mask={} dreq={} tc={})",
-                i, ch.page, ch.addr, ch.count, ch.mode, ch.masked, ch.dreq, ch.terminal
+                " | ch{}(pg={:06X} addr={:04X} cnt={:04X} mode={:02X} bnd={} mask={} dreq={} tc={})",
+                i,
+                ch.page,
+                ch.addr,
+                ch.count,
+                ch.mode,
+                (self.bound[i] >> 2) & 3,
+                ch.masked,
+                ch.dreq,
+                ch.terminal
             ));
         }
         s
@@ -327,5 +380,61 @@ mod tests {
         dma.set_1mb_boundary(false);
         let (addr_24, _) = dma.next_address(0);
         assert_eq!(addr_24, 0x15_1235);
+    }
+
+    #[test]
+    fn pc98_dmac_command_disable_and_boundary_modes() {
+        let mut dma = I8237A::new();
+        dma.init();
+        dma.set_1mb_boundary(false);
+
+        // Configure ch0 at 0x02_FFFF, count=3 bytes
+        dma.write_page(0x27, 0x02);
+        dma.write_port(0x19, 0x00);
+        dma.write_port(0x01, 0xFF);
+        dma.write_port(0x01, 0xFF);
+        dma.write_port(0x03, 0x03);
+        dma.write_port(0x03, 0x00);
+        dma.write_port(0x15, 0x00); // unmask ch0
+        dma.set_dreq(0, true);
+        assert!(dma.can_transfer(0));
+
+        // Command Register bit2 (0x04) disables all DMA transfers
+        dma.write_port(0x11, 0x04);
+        assert!(dma.controller_disabled());
+        assert!(!dma.can_transfer(0));
+
+        // Clearing bit2 re-enables DMA transfers
+        dma.write_port(0x11, 0x00);
+        assert!(dma.can_transfer(0));
+
+        // Default mode 0 (64KB boundary): 0x02_FFFF -> wraps to 0x02_0000
+        let (a0, _) = dma.next_address(0);
+        let (a1, _) = dma.next_address(0);
+        assert_eq!(a0, 0x02_FFFF);
+        assert_eq!(a1, 0x02_0000);
+
+        // Mode 3 (linear / 16MB boundary) via port 0x29: ch0 = 0x0C (mode=3, ch=0)
+        dma.write_bound(0x0C);
+        dma.write_page(0x27, 0x02);
+        dma.write_port(0x19, 0x00);
+        dma.write_port(0x01, 0xFF);
+        dma.write_port(0x01, 0xFF);
+        let (b0, _) = dma.next_address(0);
+        let (b1, _) = dma.next_address(0);
+        assert_eq!(b0, 0x02_FFFF);
+        assert_eq!(b1, 0x03_0000);
+
+        // Mode 1 (128KB boundary) via port 0x29: ch0 = 0x04 (mode=1, ch=0)
+        // Page 0x03 (bit16=1) overflows -> toggles bit16 to 0 -> page 0x02
+        dma.write_bound(0x04);
+        dma.write_page(0x27, 0x03);
+        dma.write_port(0x19, 0x00);
+        dma.write_port(0x01, 0xFF);
+        dma.write_port(0x01, 0xFF);
+        let (c0, _) = dma.next_address(0);
+        let (c1, _) = dma.next_address(0);
+        assert_eq!(c0, 0x03_FFFF);
+        assert_eq!(c1, 0x02_0000);
     }
 }

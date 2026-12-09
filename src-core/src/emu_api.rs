@@ -7,8 +7,9 @@ pub use crate::machine::modules::disk::hdd::{
     SASI_MAX_BYTES,
 };
 pub use crate::machine::{
-    clear_sf2_cache, load_sf2_file, probe_sf2_file, AudioVolumeConfig, CpuModel, LoadedSoundFont,
-    MidiMode, Mpu98iiStatus, ResetKind, Sf2Metadata, PC98_DEFAULT_DIPSW, PC98_DEFAULT_MEMSW,
+    clear_sf2_cache, load_sf2_file, probe_sf2_file, AudioVolumeConfig, CpuModel, GdcTimingParams,
+    LoadedSoundFont, MidiMode, Mpu98iiStatus, ResetKind, RtcClockSource, RtcDateTime, Sf2Metadata,
+    PC98_DEFAULT_DIPSW, PC98_DEFAULT_MEMSW,
 };
 use crate::machine::{Machine, MachineConfig};
 use crate::sync_state::{EmuInputEvent, FrameBuffer};
@@ -171,6 +172,22 @@ impl EmuCore {
 
     pub fn take_hdd_activity(&mut self) -> [DiskActivityKind; 2] {
         self.inner.take_hdd_activity()
+    }
+
+    pub fn target_frame_rate_hz(&self) -> f64 {
+        self.inner.target_frame_rate_hz()
+    }
+
+    pub fn set_io_wait_enabled(&mut self, enabled: bool) {
+        self.inner.set_io_wait_enabled(enabled);
+    }
+
+    pub fn io_wait_enabled(&self) -> bool {
+        self.inner.io_wait_enabled()
+    }
+
+    pub fn set_rtc_clock_source(&mut self, source: RtcClockSource) {
+        self.inner.set_rtc_clock_source(source);
     }
 }
 
