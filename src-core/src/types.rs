@@ -42,11 +42,9 @@ pub const PC98_MPU98II_PORTS: &[u16] = &[
     0xF0D0, 0xF4D0, 0xF8D0,
 ];
 
-#[cfg(debug_assertions)]
 use std::sync::atomic::AtomicBool;
 #[cfg(debug_assertions)]
 pub static LOGGING_ENABLED: AtomicBool = AtomicBool::new(false);
-#[cfg(debug_assertions)]
 pub static DEBUG2_FIRED: AtomicBool = AtomicBool::new(false);
 
 static TEMP_PATH_SEQ: AtomicU64 = AtomicU64::new(0);

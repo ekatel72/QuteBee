@@ -3,6 +3,8 @@
 // NEC PC-9801 GRCG (Graphic Charger) emulation (ports 0x7C mode, 0x7E tile).
 // Behavior referenced from NP2 (`io/crtc.c`, `mem/memvram.c`).
 
+use crate::machine::snapshot::GrcgSnapshot;
+
 pub const PC98_GRAM_PLANE_SIZE: usize = 0x8000; // 32KB per plane
 pub const PC98_GRAM_PLANES: usize = 4; // 0=B, 1=R, 2=G, 3=E
 pub const PC98_GRAM_PAGES: usize = 2; // 2 display/access banks
@@ -38,6 +40,15 @@ impl Pc98Grcg {
         self.modereg = 0;
         self.tile = [0; PC98_GRAM_PLANES];
         self.tile_counter = 0;
+    }
+
+    pub fn snapshot(&self) -> GrcgSnapshot {
+        GrcgSnapshot {
+            modereg: self.modereg,
+            tile: self.tile,
+            tile_counter: self.tile_counter as u8,
+            _pad: 0,
+        }
     }
 
     #[inline]

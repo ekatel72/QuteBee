@@ -3,7 +3,6 @@
 // Ported to Rust and modified from XTulator (`XTulator/machine.c`, `machine.h`).
 // Original work: Copyright (C) 2020 Mike Chambers (GPL-2.0-or-later).
 
-#[cfg(debug_assertions)]
 use super::debug_probe::DebugProbe;
 use super::{
     chipset::{pc98_sys::PC98_DEFAULT_DIPSW, upd4990::RtcClockSource},
@@ -212,8 +211,8 @@ pub struct Machine {
     pub data_bus: DataBus,
     pub spd_ctrl: SpeedControl,
     pub cpu: Cpu,
-    #[cfg(debug_assertions)]
     pub(super) debug_probe: DebugProbe,
+    pub(super) frame_number: u64,
 }
 
 impl Default for Machine {
@@ -228,12 +227,14 @@ impl Machine {
             data_bus: DataBus::new(),
             spd_ctrl: SpeedControl::new(),
             cpu: Cpu::new(),
-            #[cfg(debug_assertions)]
             debug_probe: DebugProbe::new(),
+            frame_number: 0,
         }
     }
 
     pub fn init(&mut self, config: MachineConfig) {
+        self.debug_probe.cancel();
+        self.frame_number = 0;
         self.spd_ctrl
             .set_speed(config.clock_mhz, self.data_bus.timing_mut());
         self.cpu.set_cpu_model(config.pc98.cpu);

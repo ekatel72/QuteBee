@@ -190,7 +190,6 @@ impl Pc98Keyboard {
         }
     }
 
-    #[cfg(debug_assertions)]
     pub fn debug_summary(&self) -> String {
         format!(
             "stat={:02X} cmd={:02X} mode={:02X} data={:02X} buf={} ctr={} timer={} ctrl_mode={:02X} req_param={}",

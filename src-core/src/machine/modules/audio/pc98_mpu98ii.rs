@@ -11,6 +11,7 @@ use super::pc98_sound86::TimerUpdate;
 use super::sf2_synth::{
     LoadedSoundFont, MidiEventRecord, MidiMode, MidiRawByteRecord, Sf2Metadata, Sf2Synth,
 };
+use crate::machine::snapshot::Mpu98iiStatusSnapshot;
 use crate::types::{
     normalize_mpu98ii_irq, normalize_mpu98ii_port, PC98_MPU98II_DEFAULT_IRQ,
     PC98_MPU98II_DEFAULT_PORT,
@@ -461,7 +462,28 @@ impl Pc98Mpu98ii {
         action
     }
 
-    #[cfg(debug_assertions)]
+    pub fn status_snapshot(&self, enabled: bool) -> Mpu98iiStatusSnapshot {
+        let midi_mode = match self.synth.midi_mode() {
+            MidiMode::Gm => 0,
+            MidiMode::Gs => 1,
+            MidiMode::Xg => 2,
+        };
+        Mpu98iiStatusSnapshot {
+            enabled: u8::from(enabled),
+            irq: self.irq,
+            uart_mode: u8::from(self.mode == MpuMode::Uart),
+            midi_mode,
+            irq_asserted: u8::from(self.irq_asserted),
+            clock_to_host: u8::from(self.clock_to_host),
+            base_port: self.base_port,
+            tempo: self.tempo,
+            sf2_loaded: u8::from(self.synth.soundfont_metadata().is_some()),
+            timebase: self.timebase,
+            rx_fifo_len: self.rx_fifo.len().min(u16::MAX as usize) as u16,
+            _pad: 0,
+        }
+    }
+
     pub fn debug_summary(&self) -> String {
         format!(
             "port=0x{:04X} irq={} mode={:?} std={} sf2={}",

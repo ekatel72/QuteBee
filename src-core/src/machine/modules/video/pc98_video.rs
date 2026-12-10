@@ -11,6 +11,7 @@ use super::{
     pc98_gdc_draw,
     pc98_grcg::{Pc98Gram, Pc98Grcg, PC98_GRAM_PAGES, PC98_GRAM_PLANES, PC98_GRAM_PLANE_SIZE},
 };
+use crate::machine::snapshot::GdcSnapshot;
 use crate::types::{PC98_FB_HEIGHT, PC98_FB_WIDTH};
 
 const TEXT_COLS_MAX: usize = 80;
@@ -269,6 +270,167 @@ impl Pc98Video {
             PC98_FB_WIDTH,
             PC98_FB_HEIGHT,
         )
+    }
+
+    /// Side-effect-free read of a single 32KB G-RAM plane (`bank`: 0..2, `plane`: 0=B, 1=R, 2=G, 3=E).
+    /// Does not flush Slave GDC FIFO or modify GRCG/EGC latch state.
+    pub fn read_gram_plane(
+        &self,
+        bank: usize,
+        plane: usize,
+    ) -> Option<&[u8; PC98_GRAM_PLANE_SIZE]> {
+        self.gram.get(bank)?.get(plane)
+    }
+
+    /// Side-effect-free G-RAM byte inspection at physical address `0xA8000..=0xBFFFF` or `0xE0000..=0xE7FFF`
+    /// using the current GDC `access_bank`. Bypasses GRCG TCR and EGC shifter state.
+    pub fn peek_gram_u8(&self, addr32: u32) -> u8 {
+        let Some((plane, offset)) = Self::decode_gram_addr(addr32) else {
+            return 0xFF;
+        };
+        let bank = (self.gdc.access_bank & 1) as usize;
+        self.gram[bank][plane][offset & 0x7FFF]
+    }
+
+    /// Side-effect-free G-RAM byte overwrite using the current GDC `access_bank`.
+    /// Bypasses GRCG TDW/RMW and EGC ROP logic.
+    pub fn poke_gram_u8(&mut self, addr32: u32, value: u8) {
+        let Some((plane, offset)) = Self::decode_gram_addr(addr32) else {
+            return;
+        };
+        let bank = (self.gdc.access_bank & 1) as usize;
+        self.gram[bank][plane][offset & 0x7FFF] = value;
+    }
+
+    pub fn snapshot(&self, cpu_cycles: u64, cpu_freq: u64) -> GdcSnapshot {
+        let grcg = self.grcg.snapshot();
+        let egc = self
+            .egc
+            .snapshot(self.gdc.is_egc_enabled(), self.is_egc_active());
+        self.gdc
+            .snapshot(cpu_cycles, cpu_freq, grcg, egc, &self.crtc)
+    }
+
+    /// Extracts visible text lines currently displayed on the PC-9801 text screen as UTF-8 strings.
+    ///
+    /// Respects Master GDC display enable, 40/80-column mode, scroll partitions, pitch,
+    /// `TXTATR_ST` visibility attribute, ANK (ASCII / half-width Katakana / PC-98 box-drawing
+    /// & NEC symbols), and JIS X 0208 / NEC Row 13 / IBM-extension Kanji via `encoding_rs::SHIFT_JIS`.
+    /// Completely side-effect free (`&self`).
+    pub fn read_text_screen_lines(
+        &self,
+        tvram: &[u8],
+        include_when_display_off: bool,
+    ) -> Vec<String> {
+        if tvram.len() < 0x4000 {
+            return Vec::new();
+        }
+        if !include_when_display_off && !self.gdc.is_display_enabled() {
+            return Vec::new();
+        }
+
+        let double_scan = self.gdc.is_200line_mode();
+        let active_height: usize = if double_scan { 200 } else { 400 };
+        let row_scanlines = ((self.gdc.master.para[GDC_CSRFORM] & 0x1F) as usize + 1).max(1);
+        let total_rows = active_height.div_ceil(row_scanlines).clamp(1, 50);
+
+        let is_40col = self.gdc.is_40col_mode();
+        let cols: usize = if is_40col { 40 } else { 80 };
+        let col_step: usize = if is_40col { 2 } else { 1 };
+        let semi_graph = self.gdc.is_semi_graph_mode();
+        let bitac = self.gdc.bitac_mask();
+
+        let raw_pitch = self.gdc.master.pitch();
+        let pitch = if raw_pitch == 0 { 80 } else { raw_pitch };
+
+        let mut scrp: usize = 0;
+        let (mut esi, first_scroll) = self.gdc.master.scroll_partition(0);
+        let mut scroll_rem = if first_scroll == 0 {
+            1024
+        } else {
+            first_scroll
+        };
+
+        let mut lines = Vec::with_capacity(total_rows);
+
+        for _row in 0..total_rows {
+            let mut line = String::with_capacity(cols);
+            let mut edi = esi;
+            let mut kanji_2nd = false;
+            let mut gaiji_half = false;
+            let mut last_gaiji_code: u16 = 0;
+
+            for _x in 0..cols {
+                let ch_lo = tvram[edi * 2];
+                let ch_hi = tvram[edi * 2 + 1];
+                let attr = tvram[0x2000 + edi * 2];
+
+                if kanji_2nd {
+                    kanji_2nd = false;
+                } else if (attr & TXTATR_ST) == 0 {
+                    // Secret / hidden attribute bit (bit 0 == 0): rendered blank on real hardware.
+                    gaiji_half = false;
+                    line.push(' ');
+                } else if (ch_hi & bitac) == 0 {
+                    gaiji_half = false;
+                    if (attr & TXTATR_BG) != 0 && semi_graph {
+                        line.push(match ch_lo {
+                            0x00 => ' ',
+                            0xFF => '█',
+                            _ => '▒',
+                        });
+                    } else {
+                        line.push(decode_pc98_ank(ch_lo));
+                    }
+                } else {
+                    let ku = ch_lo & 0x7F;
+                    let ten = ch_hi & 0x7F;
+                    if ku == 0x56 || ku == 0x57 {
+                        // User-defined Gaiji (2 cells when paired)
+                        let code = ((ten as u16) << 8) | (ku as u16);
+                        if gaiji_half && code == last_gaiji_code {
+                            gaiji_half = false;
+                        } else {
+                            gaiji_half = true;
+                            last_gaiji_code = code;
+                            line.push('〓');
+                        }
+                    } else if (0x09..0x0C).contains(&ku) {
+                        // Single-cell NEC half-width special kanji area
+                        gaiji_half = false;
+                        line.push(decode_pc98_half_kanji(ku, ten));
+                    } else {
+                        gaiji_half = false;
+                        kanji_2nd = true;
+                        let jis1 = ku.wrapping_add(0x20);
+                        let jis2 = ten;
+                        line.push(decode_pc98_jis(jis1, jis2));
+                    }
+                }
+
+                edi = (edi + col_step) & 0x0FFF;
+            }
+
+            lines.push(line.trim_end_matches(' ').to_string());
+
+            esi = (esi + pitch) & 0x0FFF;
+            if scroll_rem <= row_scanlines {
+                scrp = (scrp + 1) & 3;
+                let (next_esi, next_lines) = self.gdc.master.scroll_partition(scrp);
+                esi = next_esi;
+                scroll_rem = if next_lines == 0 { 1024 } else { next_lines };
+            } else {
+                scroll_rem -= row_scanlines;
+            }
+        }
+
+        lines
+    }
+
+    /// Returns the entire current PC-9801 text screen as a single UTF-8 string (`\n`-separated rows).
+    /// Returns an empty string when text display is disabled.
+    pub fn read_text_screen_utf8(&self, tvram: &[u8]) -> String {
+        self.read_text_screen_lines(tvram, false).join("\n")
     }
 
     pub fn render(&mut self, tvram: &[u8]) {
@@ -629,6 +791,75 @@ impl Pc98Video {
             }
         }
     }
+}
+
+/// Authentic NEC PC-9801 ANK 0x80..=0x9F block / box-drawing table (verified against PC-9801 CG-ROM).
+const PC98_ANK_80_9F: [char; 32] = [
+    '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█', // 0x80..=0x87
+    '▏', '▎', '▍', '▌', '▋', '▊', '▉', '┼', // 0x88..=0x8F
+    '┴', '┬', '┤', '├', '▔', '─', '│', '▕', // 0x90..=0x97
+    '┌', '┐', '└', '┘', '╭', '╮', '╰', '╯', // 0x98..=0x9F
+];
+
+/// Authentic NEC PC-9801 ANK 0xE0..=0xFF symbols & kanji-unit glyphs (verified against PC-9801 CG-ROM).
+const PC98_ANK_E0_FF: [char; 32] = [
+    '═', '╞', '╪', '╡', '◢', '◣', '◥', '◤', // 0xE0..=0xE7
+    '♠', '♥', '♦', '♣', '●', '○', '╱', '╲', // 0xE8..=0xEF
+    '╳', '円', '年', '月', '日', '時', '分', '秒', // 0xF0..=0xF7
+    ' ', ' ', ' ', ' ', '\\', ' ', ' ', ' ', // 0xF8..=0xFF
+];
+
+#[inline]
+fn decode_pc98_ank(b: u8) -> char {
+    match b {
+        0x00 | 0x20 => ' ',
+        0x21..=0x7E => b as char,
+        0x80..=0x9F => PC98_ANK_80_9F[(b - 0x80) as usize],
+        0xA1..=0xDF => char::from_u32(0xFF61 + (b - 0xA1) as u32).unwrap_or(' '),
+        0xE0..=0xFF => PC98_ANK_E0_FF[(b - 0xE0) as usize],
+        _ => ' ',
+    }
+}
+
+#[inline]
+fn decode_pc98_half_kanji(ku: u8, ten: u8) -> char {
+    // NEC PC-9801 half-width extended symbols (ku 0x09..=0x0B):
+    // 0x09 (JIS 0x29): half-width ASCII/kana/graphics mirror in some BIOS modes
+    if ku == 0x09 && (0x21..=0x7E).contains(&ten) {
+        return ten as char;
+    }
+    ' '
+}
+
+#[inline]
+fn jis_to_sjis(jis1: u8, jis2: u8) -> Option<[u8; 2]> {
+    if !(0x21..=0x7E).contains(&jis1) || !(0x21..=0x7E).contains(&jis2) {
+        return None;
+    }
+    let s1 = if jis1 <= 0x5E {
+        ((jis1 - 0x21) >> 1) + 0x81
+    } else {
+        ((jis1 - 0x5F) >> 1) + 0xE0
+    };
+    let s2 = if (jis1 & 1) != 0 {
+        let v = jis2 + 0x1F;
+        if v >= 0x7F {
+            v + 1
+        } else {
+            v
+        }
+    } else {
+        jis2 + 0x7E
+    };
+    Some([s1, s2])
+}
+
+fn decode_pc98_jis(jis1: u8, jis2: u8) -> char {
+    let Some(sjis) = jis_to_sjis(jis1, jis2) else {
+        return ' ';
+    };
+    let (cow, _had_errors) = encoding_rs::SHIFT_JIS.decode_without_bom_handling(&sjis);
+    cow.chars().next().unwrap_or(' ')
 }
 
 #[cfg(test)]

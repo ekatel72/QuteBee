@@ -18,6 +18,7 @@
 
 use super::hdd::{HddGeometry, IDE_SECTOR_SIZE, MAX_HDD_SECTOR_SIZE};
 use super::sasi::Pc98Sasi;
+use crate::machine::snapshot::IdeStatusSnapshot;
 
 pub const IDE_IRQ: u8 = 9;
 pub const IDE_DATA_PORT: u16 = 0x0640;
@@ -141,7 +142,6 @@ impl Pc98Ide {
         self.irq_pending
     }
 
-    #[cfg(debug_assertions)]
     pub fn debug_summary(&self) -> String {
         format!(
             "phase={:?} drv={} bank={:02X}/{:02X} stat={:02X} irq={}",
@@ -537,6 +537,28 @@ impl Pc98Ide {
                 }
             }
             _ => {}
+        }
+    }
+
+    pub fn status_snapshot(&self) -> IdeStatusSnapshot {
+        let phase = match self.phase {
+            IdePhase::Idle => 0,
+            IdePhase::ReadPio => 1,
+            IdePhase::WritePio => 2,
+        };
+        IdeStatusSnapshot {
+            phase,
+            selected_drive: self.selected_drive as u8,
+            ctrl: self.ctrl,
+            irq_pending: u8::from(self.irq_pending),
+            bank: self.bank,
+            status_master: self.regs[0].status,
+            status_slave: self.regs[1].status,
+            error_master: self.regs[0].error,
+            error_slave: self.regs[1].error,
+            _pad: 0,
+            cur_lba: self.cur_lba,
+            sectors_remaining: self.sectors_remaining,
         }
     }
 }

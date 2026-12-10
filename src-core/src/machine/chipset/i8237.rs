@@ -4,6 +4,8 @@
 // Original work: Copyright (C) 2020 Mike Chambers (GPL-2.0-or-later).
 // PC-98 DMAC port/page mapping referenced from NP2 (`io/dmac.c`).
 
+use crate::machine::snapshot::{DmacChannelSnapshot, DmacSnapshot};
+
 #[derive(Debug, Default, Copy, Clone)]
 struct I8237Channel {
     page: u32,
@@ -299,7 +301,35 @@ impl I8237A {
         ret
     }
 
-    #[cfg(debug_assertions)]
+    pub fn snapshot(&self) -> DmacSnapshot {
+        let ch_snap = |idx: usize| {
+            let c = self.chan[idx];
+            DmacChannelSnapshot {
+                page: c.page,
+                addr: c.addr,
+                reload_addr: c.reloadaddr,
+                count: c.count,
+                reload_count: c.reloadcount,
+                addr_inc: c.addrinc,
+                mode: c.mode,
+                autoinit: c.autoinit,
+                masked: c.masked,
+                dreq: c.dreq,
+                terminal: c.terminal,
+                bound: self.bound[idx],
+                _pad: 0,
+            }
+        };
+        DmacSnapshot {
+            channels: [ch_snap(0), ch_snap(1), ch_snap(2), ch_snap(3)],
+            flipflop: self.flipflop,
+            command: self.command,
+            dma_1mb_boundary: u8::from(self.dma_1mb_boundary),
+            controller_disabled: u8::from(self.controller_disabled()),
+            _pad: 0,
+        }
+    }
+
     pub fn debug_summary(&self) -> String {
         let mut s = format!(
             "cmd={:02X} 1mb_bound={} ff={}",

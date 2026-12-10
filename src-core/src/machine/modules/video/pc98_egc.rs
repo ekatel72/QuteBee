@@ -4,6 +4,7 @@
 // Behavior referenced from NP2 (`io/egc.c`, `io/egc.h`, `mem/memegc.c`, `mem/x86/memegc.x86`).
 
 use super::pc98_grcg::{Pc98Gram, PC98_GRAM_PLANES};
+use crate::machine::snapshot::EgcSnapshot;
 
 const EGC_BUF_PAD: usize = 8;
 const EGC_BUF_SPAN: usize = 528; // 4096 bits / 8 + 16 bytes margin
@@ -171,6 +172,24 @@ impl Pc98Egc {
         self.shift_reset();
         self.srcmask = [0xFF, 0xFF];
         self.mask2 = [0xFF, 0xFF];
+    }
+
+    pub fn snapshot(&self, enabled: bool, active: bool) -> EgcSnapshot {
+        EgcSnapshot {
+            access: self.access,
+            fgbg: self.fgbg,
+            ope: self.ope,
+            fg: self.fg,
+            bg: self.bg,
+            sft: self.sft,
+            leng: self.leng,
+            mask: self.mask,
+            enabled: u8::from(enabled),
+            active: u8::from(active),
+            func: self.func,
+            _pad: 0,
+            remain: self.remain as u32,
+        }
     }
 
     #[inline]

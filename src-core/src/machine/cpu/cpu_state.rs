@@ -8,6 +8,9 @@ use super::i286_types::{
     CpuModel, DescriptorTableReg, PrefetchQueue, RepResumeState, SegmentCache, CYCLES_286,
     MSW_UPPER_ONES,
 };
+use crate::machine::snapshot::{
+    CpuSnapshot, DescriptorTableSnapshot, SegmentCacheSnapshot, CPU_MODEL_I286, CPU_MODEL_V30,
+};
 
 pub(super) const CYCLES_V30: [u64; 212] = [
     50, 39, /* exception, IRET */
@@ -606,6 +609,97 @@ impl Cpu {
     }
 
     #[inline]
+    pub(crate) fn peek_rep_resume(&self) -> Option<RepResumeState> {
+        self.rep_resume
+    }
+
+    /// Computes the current 24-bit physical PC (`CS.base + IP`) without side effects.
+    #[inline]
+    pub fn current_phys_pc(&self) -> u32 {
+        match self.cpu_model {
+            CpuModel::V30 => {
+                (((self.seg_regs[REG_CS] as u32) << 4).wrapping_add(self.ip as u32)) & 0x0F_FFFF
+            }
+            CpuModel::I286 => self.seg_cache[REG_CS].base.wrapping_add(self.ip as u32) & 0xFF_FFFF,
+        }
+    }
+
+    /// Computes the 24-bit physical address for an arbitrary `(cs_base, offset)` under current CPU model.
+    #[inline]
+    pub fn phys_pc_at(&self, offset: u16) -> u32 {
+        match self.cpu_model {
+            CpuModel::V30 => {
+                (((self.seg_regs[REG_CS] as u32) << 4).wrapping_add(offset as u32)) & 0x0F_FFFF
+            }
+            CpuModel::I286 => self.seg_cache[REG_CS].base.wrapping_add(offset as u32) & 0xFF_FFFF,
+        }
+    }
+
+    /// Captures a C-ABI-friendly POD snapshot of CPU architectural & hidden 80286 state.
+    pub fn snapshot(&self) -> CpuSnapshot {
+        let to_seg = |c: SegmentCache| SegmentCacheSnapshot {
+            base: c.base,
+            limit: c.limit,
+            access: c.access,
+            valid: u8::from(c.valid),
+        };
+        let (prefetch_bytes, prefetch_len) = self.prefetch.peek_bytes();
+        CpuSnapshot {
+            ax: self.regs[REG_AX],
+            cx: self.regs[REG_CX],
+            dx: self.regs[REG_DX],
+            bx: self.regs[REG_BX],
+            sp: self.regs[REG_SP],
+            bp: self.regs[REG_BP],
+            si: self.regs[REG_SI],
+            di: self.regs[REG_DI],
+            es: self.seg_regs[REG_ES],
+            cs: self.seg_regs[REG_CS],
+            ss: self.seg_regs[REG_SS],
+            ds: self.seg_regs[REG_DS],
+            ip: self.ip,
+            first_ip: self.first_ip,
+            flags: self.build_flags_word(),
+            msw: self.msw,
+            ldtr: self.ldtr,
+            tr: self.tr,
+            cpu_model: match self.cpu_model {
+                CpuModel::V30 => CPU_MODEL_V30,
+                CpuModel::I286 => CPU_MODEL_I286,
+            },
+            cpl: self.cpl,
+            hlt_state: u8::from(self.hlt_state),
+            trap_toggle: u8::from(self.trap_toggle),
+            protected_mode: u8::from(self.is_protected_mode()),
+            rep_type: self.rep_type,
+            prefetch_len,
+            _pad0: 0,
+            prefetch_bytes,
+            _pad1: 0,
+            phys_pc: self.current_phys_pc(),
+            gdtr: DescriptorTableSnapshot {
+                base: self.gdtr.base,
+                limit: self.gdtr.limit,
+                _pad: 0,
+            },
+            idtr: DescriptorTableSnapshot {
+                base: self.idtr.base,
+                limit: self.idtr.limit,
+                _pad: 0,
+            },
+            seg_cache: [
+                to_seg(self.seg_cache[REG_ES]),
+                to_seg(self.seg_cache[REG_CS]),
+                to_seg(self.seg_cache[REG_SS]),
+                to_seg(self.seg_cache[REG_DS]),
+            ],
+            ldtr_cache: to_seg(self.ldtr_cache),
+            tr_cache: to_seg(self.tr_cache),
+            cycles: self.cycles,
+        }
+    }
+
+    #[inline]
     pub(crate) fn set_current_opcode(&mut self, opcode: u8) {
         self.current_opcode = opcode;
     }
@@ -765,7 +859,6 @@ impl Cpu {
         )
     }
 
-    #[cfg(debug_assertions)]
     pub(crate) fn debug_snapshot(&self) -> String {
         let fl = self.build_flags_word();
         format!(

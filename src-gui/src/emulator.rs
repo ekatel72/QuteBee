@@ -10,7 +10,7 @@ use qutebee_core::emu_api::{
 use qutebee_core::input_adapter::InputProcessor;
 use qutebee_core::machine::MachineConfig;
 use qutebee_core::speed_control::clamp_clock_mhz;
-use qutebee_core::sync_state::{EmuInputEvent, EmuInputKind, FrameBuffer};
+use qutebee_core::sync_state::{EmuInputEvent, EmuInputKind, FrameBuffer, FrameCaptureOptions};
 use qutebee_core::types::{MAX_AUDIO_FRAMES_PER_VIDEO_FRAME, PC98_DEFAULT_SPEED, SAMPLE_RATE};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -282,12 +282,9 @@ impl EmulatorRunner {
             }
         }
         if self.input_processor.debug2_pressed() {
-            #[cfg(debug_assertions)]
-            {
-                use qutebee_core::types::DEBUG2_FIRED;
-                DEBUG2_FIRED.store(true, Ordering::Relaxed);
-                log::debug!("[EMU] F12 fired");
-            }
+            use qutebee_core::types::DEBUG2_FIRED;
+            DEBUG2_FIRED.store(true, Ordering::Relaxed);
+            log::info!("[EMU] F12 probe triggered");
         }
 
         let new_events = self.input_processor.events();
@@ -466,14 +463,15 @@ impl EmulatorRunner {
                 break;
             }
 
-            // 2. Execute one video frame.
+            // 2. Execute one video frame and collect the unified `FrameOutput` package.
             {
                 let mut shared = lock_unpoisoned(&input_events);
                 local_events.extend(shared.drain(..));
             }
-            machine.execute_frame_with_events(&mut local_events);
+            let frame_out =
+                machine.run_frame_output(&mut local_events, FrameCaptureOptions::default());
 
-            // 3. Debounced auto-flush when guest writes to a floppy image.
+            // 3. Debounced auto-flush when guest writes to a floppy/HDD image.
             if machine.has_dirty_disk() {
                 let started = *dirty_since.get_or_insert_with(Instant::now);
                 if started.elapsed() >= AUTO_FLUSH_DELAY {
@@ -519,8 +517,8 @@ impl EmulatorRunner {
                 }
                 out
             };
-            let cur_fdd_act = update_hold(&mut fdd_hold, machine.take_fdd_activity());
-            let cur_hdd_act = update_hold(&mut hdd_hold, machine.take_hdd_activity());
+            let cur_fdd_act = update_hold(&mut fdd_hold, frame_out.fdd_activity);
+            let cur_hdd_act = update_hold(&mut hdd_hold, frame_out.hdd_activity);
 
             // 4. Publish status snapshot when state, activity, or error changes.
             let cur_statuses = machine.fdd_statuses();
@@ -560,17 +558,15 @@ impl EmulatorRunner {
                 }
             }
 
-            let fb = machine.render_screen();
-            *lock_unpoisoned(&latest_frame) = Some(fb);
+            *lock_unpoisoned(&latest_frame) = Some(frame_out.framebuffer);
             emulated_frames.fetch_add(1, Ordering::Release);
             egui_ctx.request_repaint();
 
-            let frame_hz = machine.target_frame_rate_hz().clamp(20.0, 120.0);
+            let frame_hz = frame_out.target_frame_rate_hz.clamp(20.0, 120.0);
             let min_audio_samples =
                 ((SAMPLE_RATE / frame_hz).ceil() as usize * 2).min(silence.len());
 
-            let samples = machine.drain_audio_samples();
-            audio_ring.write(&samples);
+            audio_ring.write(&frame_out.audio_samples);
             let current_len = audio_ring.len();
             if current_len < min_audio_samples {
                 let padding = min_audio_samples - current_len;

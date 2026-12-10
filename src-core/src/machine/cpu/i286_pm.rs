@@ -39,21 +39,18 @@ impl Cpu {
     pub fn refill_prefetch(&mut self, databus: &mut DataBus) {
         let ip = self.ip;
         if self.cpu_model == CpuModel::V30 {
-            // NEC V30 has a 20-bit external address bus (A0..A19) and a 6-byte FIFO.
             let cs_base = (self.seg_regs[REG_CS] as u32) << 4;
             self.prefetch.refill(cs_base, 0xFFFF, ip, false, |phys| {
-                databus.read8(phys & 0x0F_FFFF)
+                databus.read8_fetch(phys & 0x0F_FFFF)
             });
             return;
         }
         let cs = self.seg_cache[REG_CS];
         let pm = self.is_protected_mode();
         self.prefetch
-            .refill(cs.base, cs.limit, ip, pm, |phys| databus.read8(phys));
+            .refill(cs.base, cs.limit, ip, pm, |phys| databus.read8_fetch(phys));
     }
 
-    /// Fetches one instruction stream byte at `CS:IP` through the 6-byte Prefetch
-    /// Instruction Queue (shared by NEC V30 and Intel 80286) and advances `IP` by 1.
     #[inline]
     pub(crate) fn fetch_code_u8(&mut self, databus: &mut DataBus) -> u8 {
         if self.cpu_model == CpuModel::V30 {
@@ -62,7 +59,7 @@ impl Cpu {
             let b = self
                 .prefetch
                 .pop(cs_base, 0xFFFF, ip, false, |phys| {
-                    databus.read8(phys & 0x0F_FFFF)
+                    databus.read8_fetch(phys & 0x0F_FFFF)
                 })
                 .unwrap_or(0);
             self.ip = self.ip.wrapping_add(1);
@@ -80,7 +77,7 @@ impl Cpu {
         let ip = self.ip;
         match self
             .prefetch
-            .pop(cs.base, cs.limit, ip, pm, |phys| databus.read8(phys))
+            .pop(cs.base, cs.limit, ip, pm, |phys| databus.read8_fetch(phys))
         {
             Some(b) => {
                 self.ip = self.ip.wrapping_add(1);
@@ -1146,6 +1143,12 @@ impl Cpu {
         if self.faulted {
             return;
         }
+        databus.record_software_int(
+            vector,
+            self.regs[REG_AX],
+            self.seg_regs[REG_CS],
+            self.first_ip,
+        );
         if self.cpu_model == CpuModel::V30 {
             self.int_call(databus, vector);
             return;

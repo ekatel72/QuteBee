@@ -174,7 +174,6 @@ impl Pc98Mouse {
         action
     }
 
-    #[cfg(debug_assertions)]
     pub fn debug_summary(&self) -> String {
         format!(
             "portA={:02X} portB={:02X} portC={:02X}(mask={}) mode={:02X} timing={} irq_armed={} btn={:02X} xy=({},{}) latch=({},{})",

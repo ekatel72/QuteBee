@@ -6,41 +6,284 @@ pub use crate::machine::modules::disk::hdd::{
     DiskActivityKind, HddGeometry, HddImage, HddImageFormat, HddInterface, SasiDriveStatus,
     SASI_MAX_BYTES,
 };
+pub use crate::machine::modules::video::pc98_grcg::PC98_GRAM_PLANE_SIZE;
 pub use crate::machine::{
-    clear_sf2_cache, load_sf2_file, probe_sf2_file, AudioVolumeConfig, CpuModel, GdcTimingParams,
-    LoadedSoundFont, MidiMode, Mpu98iiStatus, ResetKind, RtcClockSource, RtcDateTime, Sf2Metadata,
-    PC98_DEFAULT_DIPSW, PC98_DEFAULT_MEMSW,
+    clear_sf2_cache, load_sf2_file, probe_sf2_file, AudioVolumeConfig, CbusSlotSnapshot,
+    CbusSnapshot, CpuModel, CpuSnapshot, DebugProbe, DescriptorTableSnapshot, DmaDirection,
+    DmaTransferEvent, DmacChannelSnapshot, DmacSnapshot, EgcSnapshot, ExecutionLimit,
+    ExecutionObserver, GdcSnapshot, GdcTimingParams, GdcUnitSnapshot, GrcgSnapshot,
+    IdeStatusSnapshot, InstructionEvent, InstructionPostEvent, IoAccessEvent, IoTarget,
+    IrqDeliveredEvent, IrqEvent, LoadedSoundFont, MemoryAccessEvent, MidiMode, Mpu98iiStatus,
+    Mpu98iiStatusSnapshot, NoopObserver, ObserverControl, PicSnapshot, PicUnitSnapshot,
+    PitChannelSnapshot, PitSnapshot, PpiSnapshot, ResetKind, RtcClockSource, RtcDateTime,
+    RunOptions, RunResult, SasiStatusSnapshot, SegmentCacheSnapshot, Sf2Metadata, SoftwareIntEvent,
+    Sound86StatusSnapshot, StopReason, SysIoSnapshot, SystemSnapshot, CBUS_KIND_CUSTOM,
+    CBUS_KIND_EMPTY, CBUS_KIND_IDE, CBUS_KIND_MPU98II, CBUS_KIND_SASI, CBUS_KIND_SOUND86,
+    CPU_MODEL_I286, CPU_MODEL_V30, PC98_DEFAULT_DIPSW, PC98_DEFAULT_MEMSW, PROFILE_FRAMES,
+    SNAPSHOT_CBUS_MAX_SLOTS, SNAPSHOT_NONE_U8,
 };
 use crate::machine::{Machine, MachineConfig};
-use crate::sync_state::{EmuInputEvent, FrameBuffer};
+pub use crate::sync_state::{
+    EmuInputEvent, EmuInputKind, FrameBuffer, FrameCaptureOptions, FrameOutput, FramePalette,
+};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 
 pub struct EmuCore {
     inner: Machine,
+    pending_inputs: VecDeque<EmuInputEvent>,
 }
 
 impl EmuCore {
     pub fn new() -> Self {
         Self {
             inner: Machine::new(),
+            pending_inputs: VecDeque::new(),
         }
     }
 
     pub fn init_machine(&mut self, config: MachineConfig) -> Result<(), String> {
+        self.pending_inputs.clear();
         self.inner.init(config);
         Ok(())
     }
 
     pub fn reset(&mut self, kind: ResetKind) -> Result<(), String> {
+        self.pending_inputs.clear();
         self.inner
             .reset(kind)
             .map_err(|e| format!("reset error: {e}"))
     }
 
-    pub fn execute_frame_with_events(&mut self, input_events: &mut VecDeque<EmuInputEvent>) {
-        self.inner.execute_frame(input_events);
+    // =========================================================================
+    // Deterministic External Input Injection
+    // =========================================================================
+
+    pub fn push_input_event(&mut self, evt: EmuInputEvent) {
+        self.pending_inputs.push_back(evt);
     }
+
+    pub fn push_key(&mut self, scan_code: u8, pressed: bool) {
+        self.pending_inputs
+            .push_back(EmuInputEvent::key(scan_code, pressed, 0));
+    }
+
+    pub fn push_key_at_cycle(&mut self, scan_code: u8, pressed: bool, fire_cycle: u64) {
+        self.pending_inputs
+            .push_back(EmuInputEvent::key(scan_code, pressed, fire_cycle));
+    }
+
+    pub fn push_mouse_move(&mut self, x_rel: i32, y_rel: i32) {
+        self.pending_inputs
+            .push_back(EmuInputEvent::mouse_move(x_rel, y_rel));
+    }
+
+    pub fn push_mouse_button(&mut self, left: bool, pressed: bool) {
+        self.pending_inputs
+            .push_back(EmuInputEvent::mouse_button(left, pressed));
+    }
+
+    pub fn clear_pending_inputs(&mut self) {
+        self.pending_inputs.clear();
+    }
+
+    // =========================================================================
+    // Fine-Grained Execution Control & Observation Hooks
+    // =========================================================================
+
+    pub fn step_instruction(&mut self) -> RunResult {
+        self.inner
+            .step_instruction_with_observer(&mut self.pending_inputs, &mut NoopObserver)
+    }
+
+    pub fn step_instruction_with_observer<O: ExecutionObserver>(
+        &mut self,
+        observer: &mut O,
+    ) -> RunResult {
+        self.inner
+            .step_instruction_with_observer(&mut self.pending_inputs, observer)
+    }
+
+    pub fn run_cycles(&mut self, max_cycles: u64) -> RunResult {
+        self.inner.run_cycles_with_observer(
+            max_cycles,
+            RunOptions::default(),
+            &mut self.pending_inputs,
+            &mut NoopObserver,
+        )
+    }
+
+    pub fn run_cycles_with_observer<O: ExecutionObserver>(
+        &mut self,
+        max_cycles: u64,
+        options: RunOptions,
+        observer: &mut O,
+    ) -> RunResult {
+        self.inner
+            .run_cycles_with_observer(max_cycles, options, &mut self.pending_inputs, observer)
+    }
+
+    pub fn run_frame(&mut self, input_events: &mut VecDeque<EmuInputEvent>) -> RunResult {
+        if !self.pending_inputs.is_empty() {
+            input_events.extend(self.pending_inputs.drain(..));
+        }
+        self.inner.run_frame(input_events)
+    }
+
+    pub fn run_frame_with_observer<O: ExecutionObserver>(
+        &mut self,
+        input_events: &mut VecDeque<EmuInputEvent>,
+        observer: &mut O,
+    ) -> RunResult {
+        if !self.pending_inputs.is_empty() {
+            input_events.extend(self.pending_inputs.drain(..));
+        }
+        self.inner.run_frame_with_observer(input_events, observer)
+    }
+
+    /// Backward-compatible wrapper around `run_frame`.
+    pub fn execute_frame_with_events(&mut self, input_events: &mut VecDeque<EmuInputEvent>) {
+        let _ = self.run_frame(input_events);
+    }
+
+    // =========================================================================
+    // FrameOutput Contract (GUI & Headless Capture Boundary)
+    // =========================================================================
+
+    /// Executes one frame and packages all GUI/analysis outputs into a single `FrameOutput`.
+    pub fn run_frame_output(
+        &mut self,
+        input_events: &mut VecDeque<EmuInputEvent>,
+        capture: FrameCaptureOptions,
+    ) -> FrameOutput {
+        let run_result = self.run_frame(input_events);
+        self.capture_frame_output(run_result, capture)
+    }
+
+    /// Executes one frame with an `ExecutionObserver` and packages outputs into `FrameOutput`.
+    pub fn run_frame_output_with_observer<O: ExecutionObserver>(
+        &mut self,
+        input_events: &mut VecDeque<EmuInputEvent>,
+        capture: FrameCaptureOptions,
+        observer: &mut O,
+    ) -> FrameOutput {
+        let run_result = self.run_frame_with_observer(input_events, observer);
+        self.capture_frame_output(run_result, capture)
+    }
+
+    /// Headless convenience: executes one frame consuming `EmuCore`'s internal queued inputs.
+    pub fn step_frame_queued(&mut self, capture: FrameCaptureOptions) -> FrameOutput {
+        let mut events = std::mem::take(&mut self.pending_inputs);
+        let out = self.run_frame_output(&mut events, capture);
+        self.pending_inputs = events;
+        out
+    }
+
+    /// Packages current screen, audio, disk activity, counters, and optional extras into `FrameOutput`.
+    pub fn capture_frame_output(
+        &mut self,
+        run_result: RunResult,
+        capture: FrameCaptureOptions,
+    ) -> FrameOutput {
+        let framebuffer = self.render_screen();
+        let audio_samples = self.drain_audio_samples();
+        let fdd_activity = self.take_fdd_activity();
+        let hdd_activity = self.take_hdd_activity();
+        let tvram = capture.include_tvram.then(|| self.read_tvram().to_vec());
+        let palette = capture.include_palette.then(|| {
+            let (analog_16color, degpal, anapal_grb) = self.inner.data_bus.palette_raw();
+            FramePalette {
+                analog_16color,
+                degpal,
+                anapal_grb,
+            }
+        });
+        let snapshot = capture.include_snapshot.then(|| self.snapshot());
+        let text_utf8 = capture
+            .include_text_utf8
+            .then(|| self.read_text_screen_utf8());
+
+        FrameOutput {
+            run_result,
+            frame_number: self.inner.frame_number(),
+            total_cycles: self.inner.total_cycles(),
+            target_frame_rate_hz: self.inner.target_frame_rate_hz(),
+            framebuffer,
+            audio_samples,
+            fdd_activity,
+            hdd_activity,
+            tvram,
+            palette,
+            snapshot,
+            text_utf8,
+        }
+    }
+
+    // =========================================================================
+    // Structured POD Snapshot, Side-Effect-Free Memory & UTF-8 Text Screen API
+    // =========================================================================
+
+    pub fn snapshot(&self) -> SystemSnapshot {
+        self.inner.snapshot()
+    }
+
+    pub fn frame_number(&self) -> u64 {
+        self.inner.frame_number()
+    }
+
+    pub fn total_cycles(&self) -> u64 {
+        self.inner.total_cycles()
+    }
+
+    pub fn peek_phys(&self, addr24: u32, dst: &mut [u8]) {
+        self.inner.peek_phys(addr24, dst);
+    }
+
+    pub fn poke_phys(&mut self, addr24: u32, src: &[u8]) {
+        self.inner.poke_phys(addr24, src);
+    }
+
+    pub fn peek_seg_off(&self, seg: u16, off: u16, dst: &mut [u8]) {
+        self.inner.peek_seg_off(seg, off, dst);
+    }
+
+    pub fn read_tvram(&self) -> [u8; 0x4000] {
+        self.inner.read_tvram()
+    }
+
+    pub fn read_gram_plane(&self, bank: usize, plane: usize) -> Option<[u8; PC98_GRAM_PLANE_SIZE]> {
+        self.inner.read_gram_plane(bank, plane)
+    }
+
+    /// Returns the entire currently displayed PC-9801 text screen as UTF-8 (`\n`-separated rows).
+    pub fn read_text_screen_utf8(&self) -> String {
+        self.inner.read_text_screen_utf8()
+    }
+
+    /// Returns PC-9801 text screen rows as UTF-8 strings (`include_when_display_off` inspects TVRAM even if GDC display is off).
+    pub fn read_text_screen_lines(&self, include_when_display_off: bool) -> Vec<String> {
+        self.inner.read_text_screen_lines(include_when_display_off)
+    }
+
+    // =========================================================================
+    // Diagnostics / Debug Probe (Available in Both Debug & Release Builds)
+    // =========================================================================
+
+    pub fn start_debug_probe(&mut self, frames: u32, write_to_file: bool) {
+        self.inner.start_debug_probe(frames, write_to_file);
+    }
+
+    pub fn take_debug_probe_report(&mut self) -> Option<String> {
+        self.inner.take_debug_probe_report()
+    }
+
+    pub fn debug_devices_summary(&self) -> String {
+        self.inner.debug_devices_summary()
+    }
+
+    // =========================================================================
+    // Existing Rendering / Disk / Config / Audio APIs
+    // =========================================================================
 
     /// Render the current screen and return a framebuffer.
     pub fn render_screen(&mut self) -> FrameBuffer {
@@ -76,7 +319,6 @@ impl EmuCore {
         self.inner.hdd_statuses()
     }
 
-    /// Insert a floppy disk image into the given drive number (0=A:, 1=B:).
     pub fn insert_disk(
         &mut self,
         drivenum: usize,

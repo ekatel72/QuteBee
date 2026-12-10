@@ -244,6 +244,7 @@ impl Pc98NecIo {
     }
 
     #[cfg(test)]
+    #[inline]
     pub fn mem_hole_15m(&self) -> bool {
         (self.port043b & 0x04) != 0
     }

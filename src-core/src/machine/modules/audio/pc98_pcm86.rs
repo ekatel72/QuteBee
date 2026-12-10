@@ -182,6 +182,16 @@ impl Pc98Pcm86 {
         self.set_pcm_rate(rate_idx, cpu_freq_hz);
     }
 
+    pub fn snapshot_fields(&self) -> (u8, u8, u8, bool, i32) {
+        (
+            self.fifo,
+            self.extfunc,
+            self.dactrl,
+            self.irqflag,
+            self.realbuf,
+        )
+    }
+
     fn advance_virtual_clock(&mut self, cpu_cycles: u64) -> u64 {
         let now_q6 = cpu_cycles << 6;
         let mut past_q6 = now_q6.saturating_sub(self.lastclock_q6);

@@ -208,6 +208,26 @@ impl MemoryMap {
         self.msw_accessable = enable;
     }
 
+    #[inline]
+    pub fn msw_accessable(&self) -> bool {
+        self.msw_accessable
+    }
+
+    #[inline]
+    pub fn mem_hole_15m(&self) -> bool {
+        self.mem_hole_15m
+    }
+
+    #[inline]
+    pub fn bank_80000(&self) -> u8 {
+        self.bank_80000
+    }
+
+    #[inline]
+    pub fn bank_a0000(&self) -> u8 {
+        self.bank_a0000
+    }
+
     pub fn pc98_tvram(&self) -> &[u8] {
         &self.memory[PC98_TVRAM_START..PC98_TVRAM_END]
     }
@@ -270,7 +290,7 @@ impl MemoryMap {
     }
 
     #[inline]
-    fn resolve_addr24(&self, addr32: u32) -> u32 {
+    pub fn resolve_addr24(&self, addr32: u32) -> u32 {
         if self.a20_enabled {
             addr32 & MEMORY_MASK_24
         } else {
@@ -336,7 +356,24 @@ impl MemoryMap {
         self.write_addr24(addr32 & MEMORY_MASK_24, value)
     }
 
+    /// Side-effect-free physical 24-bit write for debugger/analysis `poke_phys`.
+    /// Writes conventional RAM, extended bank windows (`0x0461`/`0x0463`), TVRAM (bypassing
+    /// `msw_accessable` lock), and extended RAM.
+    /// Returns `Ok(true)` if the address targets CG Window or G-RAM (handled directly by `Pc98Video`).
+    pub fn poke_phys_u8(&mut self, addr32: u32, value: u8) -> Result<bool, MemoryError> {
+        self.write_addr24_inner(addr32 & MEMORY_MASK_24, value, false)
+    }
+
     fn write_addr24(&mut self, addr24: u32, value: u8) -> Result<bool, MemoryError> {
+        self.write_addr24_inner(addr24, value, true)
+    }
+
+    fn write_addr24_inner(
+        &mut self,
+        addr24: u32,
+        value: u8,
+        enforce_tvram_prot: bool,
+    ) -> Result<bool, MemoryError> {
         if addr24 >= PC98_EXT_RAM_START {
             if addr24 >= PC98_HIGH_RESERVE_START {
                 return Err(MemoryError::InvalidAddress);
@@ -374,7 +411,7 @@ impl MemoryMap {
             }
             return Err(MemoryError::InvalidAddress);
         }
-        if (PC98_TVRAM_ATTR_START..PC98_TVRAM_END).contains(&addr) {
+        if enforce_tvram_prot && (PC98_TVRAM_ATTR_START..PC98_TVRAM_END).contains(&addr) {
             if (addr & 1) != 0 {
                 return Ok(false);
             }

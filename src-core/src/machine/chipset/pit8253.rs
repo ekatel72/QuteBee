@@ -4,6 +4,7 @@
 // Unified 3-channel state machine with deferred Mode 2/3 reload, 10MHz/8MHz base clock,
 // and event-driven ch0 IRQ0 deadline calculation.
 
+use crate::machine::snapshot::{PitChannelSnapshot, PitSnapshot};
 use crate::machine::Timing;
 
 /// Ultrasonic reload threshold on BEEP channel (ch1): matches DOSBox-Staging suppression.
@@ -926,7 +927,36 @@ impl Pit8253 {
         self.last_cpu_cycles = cpu_cycles;
     }
 
-    #[cfg(debug_assertions)]
+    pub fn snapshot(&self) -> PitSnapshot {
+        let ch_snap = |c: &PitChannel| PitChannelSnapshot {
+            reload: c.reload.max(0) as u32,
+            pending_reload: c.pending_reload.max(0) as u32,
+            counter: c.counter,
+            latch: c.latch,
+            mode: c.mode.as_u8(),
+            rl_mode: c.rl_mode,
+            rw_flipflop: c.rw_flipflop,
+            latched: u8::from(c.latched),
+            output: u8::from(c.output),
+            gate: u8::from(c.gate),
+            active: u8::from(c.active),
+            fired: u8::from(c.fired),
+            waiting_trigger: u8::from(c.waiting_trigger),
+            waiting_initial_load: u8::from(c.waiting_initial_load),
+        };
+        PitSnapshot {
+            channels: [
+                ch_snap(&self.channels[0]),
+                ch_snap(&self.channels[1]),
+                ch_snap(&self.channels[2]),
+            ],
+            base_freq_hz: self.base_freq,
+            cpu_freq_hz: self.cpu_freq,
+            is_8mhz: u8::from((self.base_freq - PIT_PC98_FREQUENCY_8MHZ).abs() < 1.0),
+            _pad: [0; 7],
+        }
+    }
+
     pub fn debug_summary(&self) -> String {
         let c0 = &self.channels[0];
         let c1 = &self.channels[1];

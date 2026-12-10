@@ -398,6 +398,15 @@ impl PrefetchQueue {
         self.len
     }
 
+    /// Copies queued prefetch bytes in FIFO order without mutating the queue.
+    pub fn peek_bytes(&self) -> ([u8; PREFETCH_QUEUE_LEN], u8) {
+        let mut out = [0u8; PREFETCH_QUEUE_LEN];
+        for i in 0..self.len.min(PREFETCH_QUEUE_LEN) {
+            out[i] = self.buf[(self.head + i) % PREFETCH_QUEUE_LEN];
+        }
+        (out, self.len.min(PREFETCH_QUEUE_LEN) as u8)
+    }
+
     /// Synchronizes the queue cursor to `(cs_base, cs_limit, ip)`.
     /// If external code or a branch changed `CS`/`IP`, flushes stale bytes.
     #[inline]

@@ -4,6 +4,10 @@
 // Manages expansion slots, I/O port routing (8-bit / 16-bit), extension ROM descriptors
 // (0xC0000..=0xDFFFF), shared IRQ wired-OR routing, and pluggable custom devices.
 
+use crate::machine::snapshot::{
+    CbusSlotSnapshot, CbusSnapshot, CBUS_KIND_CUSTOM, CBUS_KIND_IDE, CBUS_KIND_MPU98II,
+    CBUS_KIND_SASI, CBUS_KIND_SOUND86, SNAPSHOT_CBUS_MAX_SLOTS, SNAPSHOT_NONE_U8,
+};
 use crate::machine::{
     memory_map::MemoryMap,
     modules::{
@@ -18,7 +22,6 @@ use crate::machine::{
     },
     ports::{Ports, PortsCalleeId},
 };
-#[cfg(debug_assertions)]
 use std::fmt::Write as _;
 
 pub const CBUS_MAX_SLOTS: usize = 8;
@@ -222,6 +225,11 @@ impl CbusIrqRouter {
             return false;
         }
         (self.lines[irq as usize] & (1u8 << slot.0)) != 0
+    }
+
+    #[inline]
+    pub fn lines_raw(&self) -> [u8; 16] {
+        self.lines
     }
 }
 
@@ -730,7 +738,48 @@ impl CbusManager {
         out
     }
 
-    #[cfg(debug_assertions)]
+    /// Captures a C-ABI-friendly POD snapshot of all logical C-Bus slots and built-in boards.
+    pub fn snapshot(&self, mem_map: &MemoryMap) -> CbusSnapshot {
+        let infos = self.slot_infos(mem_map);
+        let mut slots = [CbusSlotSnapshot::default(); SNAPSHOT_CBUS_MAX_SLOTS];
+        let count = infos.len().min(SNAPSHOT_CBUS_MAX_SLOTS);
+        for (dst, info) in slots.iter_mut().take(count).zip(infos.iter()) {
+            let port_first = info.io_ports.iter().copied().min().unwrap_or(0);
+            let port_last = info.io_ports.iter().copied().max().unwrap_or(0);
+            let (ext_rom_base, ext_rom_size) = info.ext_rom.unwrap_or((0, 0));
+            *dst = CbusSlotSnapshot {
+                slot_id: info.slot.0,
+                kind: match info.kind {
+                    CbusDeviceKind::Sound86 => CBUS_KIND_SOUND86,
+                    CbusDeviceKind::Sasi => CBUS_KIND_SASI,
+                    CbusDeviceKind::Ide => CBUS_KIND_IDE,
+                    CbusDeviceKind::Mpu98ii => CBUS_KIND_MPU98II,
+                    CbusDeviceKind::Custom => CBUS_KIND_CUSTOM,
+                },
+                enabled: u8::from(info.enabled),
+                irq: info.irq.unwrap_or(SNAPSHOT_NONE_U8),
+                dma_channel: info.dma_channel.unwrap_or(SNAPSHOT_NONE_U8),
+                port_count: info.io_ports.len().min(u8::MAX as usize) as u8,
+                _pad: 0,
+                port_first,
+                port_last,
+                ext_rom_base,
+                ext_rom_size,
+            };
+        }
+
+        CbusSnapshot {
+            slot_count: count as u8,
+            _pad: [0; 7],
+            slots,
+            irq_lines: self.irq_router.lines_raw(),
+            sound86: self.sound86.status_snapshot(self.sound86_enabled),
+            mpu98ii: self.mpu98ii.status_snapshot(self.mpu98ii_enabled),
+            sasi: self.sasi.status_snapshot(),
+            ide: self.ide.status_snapshot(),
+        }
+    }
+
     pub fn debug_summary(&self, mem_map: &MemoryMap) -> String {
         let mut s = String::new();
         let _ = write!(

@@ -29,6 +29,11 @@ impl Pc98SysPort8255 {
         (self.port_c & 0x08) != 0
     }
 
+    #[inline]
+    pub fn port_c(&self) -> u8 {
+        self.port_c
+    }
+
     pub fn read_port(&self, portnum: u16, dipsw: &[u8; 3], rtc_cdat: u8, rs232c_stat: u8) -> u8 {
         match (portnum >> 1) & 3 {
             // 0x31: Port A (DIPSW2)
@@ -101,6 +106,21 @@ impl Pc98Printer8255 {
 
     pub fn set_8mhz(&mut self, is_8mhz: bool) {
         self.is_8mhz = is_8mhz;
+    }
+
+    #[inline]
+    pub fn data_latch(&self) -> u8 {
+        self.data_latch
+    }
+
+    #[inline]
+    pub fn port_c(&self) -> u8 {
+        self.port_c
+    }
+
+    #[inline]
+    pub fn is_v30(&self) -> bool {
+        self.is_v30
     }
 
     #[allow(dead_code)]

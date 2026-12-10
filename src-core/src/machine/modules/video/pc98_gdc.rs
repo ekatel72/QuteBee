@@ -4,6 +4,7 @@
 // and Digital/Analog Palette emulation.
 // Behavior referenced from NP2 (`io/gdc.c`, `io/gdc_cmd.tbl`, `vram/palettes.c`).
 
+use crate::machine::snapshot::{EgcSnapshot, GdcSnapshot, GdcUnitSnapshot, GrcgSnapshot};
 use std::collections::VecDeque;
 
 const GDC_FIFO_MAX: usize = 16;
@@ -525,7 +526,28 @@ impl GdcUnit {
         (start_byte, lines, im_bit)
     }
 
-    #[cfg(debug_assertions)]
+    pub fn snapshot(&self, cpu_cycles: u64) -> GdcUnitSnapshot {
+        let mut sync = [0u8; 8];
+        sync.copy_from_slice(&self.para[GDC_SYNC..GDC_SYNC + 8]);
+        let mut scroll = [0u8; 16];
+        scroll.copy_from_slice(&self.para[GDC_SCROLL..GDC_SCROLL + 16]);
+        let mut csrform = [0u8; 3];
+        csrform.copy_from_slice(&self.para[GDC_CSRFORM..GDC_CSRFORM + 3]);
+        GdcUnitSnapshot {
+            csrw: self.csrw_u32(),
+            _pad0: 0,
+            drawing_until_cycle: self.drawing_until_cycle,
+            sync,
+            scroll,
+            csrform,
+            pitch: self.para[GDC_PITCH],
+            cmd: self.cmd,
+            fifo_len: self.fifo.len().min(255) as u8,
+            display_enabled: u8::from(self.display_enabled),
+            drawing_busy: u8::from(cpu_cycles < self.drawing_until_cycle),
+        }
+    }
+
     pub fn debug_summary(&self) -> String {
         format!(
             "disp={} fifo={} cmd={:02X} rcv={} snd={} paracb={} pitch={} csrw={:06X}",
@@ -1008,7 +1030,47 @@ impl Pc98Gdc {
         eff
     }
 
-    #[cfg(debug_assertions)]
+    pub fn snapshot(
+        &self,
+        cpu_cycles: u64,
+        cpu_freq: u64,
+        grcg: GrcgSnapshot,
+        egc: EgcSnapshot,
+        crtc: &super::pc98_crtc::Pc98Crtc,
+    ) -> GdcSnapshot {
+        let (scanline, in_vsync, in_hsync) = self.scanline_state(cpu_cycles, cpu_freq);
+        GdcSnapshot {
+            master: self.master.snapshot(cpu_cycles),
+            slave: self.slave.snapshot(cpu_cycles),
+            grcg,
+            egc,
+            scanline,
+            v_total: self.timing_params.v_total,
+            v_blank: self.timing_params.v_blank,
+            vsync_count: self.vsync_count,
+            h_freq_hz: self.timing_params.h_freq_hz,
+            v_freq_hz: self.timing_params.v_freq_hz,
+            in_vsync: u8::from(in_vsync),
+            in_hsync: u8::from(in_hsync),
+            vsync_irq_armed: u8::from(self.vsync_irq_armed),
+            mode_ff1: self.mode_ff1,
+            mode_ff2: self.mode_ff2,
+            crt15khz: self.crt15khz,
+            disp_bank: self.disp_bank,
+            access_bank: self.access_bank,
+            pal_index: self.palette.pal_index,
+            degpal: self.palette.degpal,
+            crtc_pl: crtc.pl,
+            crtc_bl: crtc.bl,
+            crtc_cl: crtc.cl,
+            crtc_ssl: crtc.ssl,
+            crtc_sur: crtc.sur,
+            crtc_sdr: crtc.sdr,
+            _pad0: 0,
+            anapal_grb: self.palette.anapal_grb,
+        }
+    }
+
     pub fn debug_summary(&self) -> String {
         let pal_nonzero = self
             .palette

@@ -4,6 +4,8 @@
 // Original work: Copyright (C) 2020 Mike Chambers (GPL-2.0-or-later).
 // PC-98 dual 8259A cascade wiring referenced from NP2 (`io/pic.c`).
 
+use crate::machine::snapshot::{PicSnapshot, PicUnitSnapshot};
+
 #[derive(Debug, Default)]
 struct Pic8259A {
     imr: u8,
@@ -21,6 +23,23 @@ struct Pic8259A {
 }
 
 impl Pic8259A {
+    fn snapshot(&self) -> PicUnitSnapshot {
+        PicUnitSnapshot {
+            imr: self.imr,
+            irr: self.irr,
+            isr: self.isr,
+            irq_line: self.irq_line,
+            icw: self.icw,
+            icw_step: self.icw_step,
+            int_offset: self.int_offset,
+            read_mode: self.read_mode,
+            priority_base: self.priority_base,
+            special_mask_mode: u8::from(self.special_mask_mode),
+            poll_mode: u8::from(self.poll_mode),
+            _pad: 0,
+        }
+    }
+
     fn reset_common(&mut self) {
         self.imr = 0;
         self.irr = 0;
@@ -219,9 +238,7 @@ impl Pic8259A {
 pub struct DualPic8259 {
     master: Pic8259A,
     slave: Pic8259A,
-    #[cfg(debug_assertions)]
     irq_raised: [u64; 16],
-    #[cfg(debug_assertions)]
     irq_delivered: [u64; 16],
 }
 
@@ -237,16 +254,12 @@ impl DualPic8259 {
     pub fn init(&mut self) {
         self.master.init_pc98_master();
         self.slave.init_pc98_slave();
-        #[cfg(debug_assertions)]
-        {
-            self.irq_raised = [0; 16];
-            self.irq_delivered = [0; 16];
-        }
+        self.irq_raised = [0; 16];
+        self.irq_delivered = [0; 16];
     }
 
     /// Asserts `irqnum` (edge pulse compatible: always latches IRR even if already high).
     pub fn doirq(&mut self, irqnum: u8) {
-        #[cfg(debug_assertions)]
         if (irqnum as usize) < 16 {
             self.irq_raised[irqnum as usize] += 1;
         }
@@ -279,10 +292,7 @@ impl DualPic8259 {
             pic.irq_line |= bit;
             if !was_high || pic.is_level_triggered() {
                 pic.irr |= bit;
-                #[cfg(debug_assertions)]
-                {
-                    self.irq_raised[irqnum as usize] += 1;
-                }
+                self.irq_raised[irqnum as usize] += 1;
             }
         } else {
             pic.irq_line &= !bit;
@@ -335,7 +345,8 @@ impl DualPic8259 {
         }
     }
 
-    pub fn nextintr(&mut self) -> Option<u8> {
+    /// Returns `(irq_num, vector)` for the highest-priority pending interrupt, updating ISR/IRR.
+    pub fn nextintr_with_irq(&mut self) -> Option<(u8, u8)> {
         self.master.sync_level_irr();
         self.slave.sync_level_irr();
 
@@ -363,10 +374,6 @@ impl DualPic8259 {
             let bit = 1u8 << m_num;
             if (master_cand & bit) != 0 {
                 if (self.master.icw[3] & bit) != 0 {
-                    // Cascade line (IR7 on PC-9801):
-                    // In normal Fully Nested Mode (SFNM=0), master ISR bit7 blocks any further
-                    // slave interrupts until master EOI. In SFNM (ICW4 bit4=1, PC-98 default 0x1D),
-                    // higher-priority slave interrupts are permitted to nest.
                     if (self.master.isr & bit) != 0
                         && !self.master.is_sfnm()
                         && !self.master.special_mask_mode
@@ -398,11 +405,9 @@ impl DualPic8259 {
                             if !self.slave.is_level_triggered() {
                                 self.slave.irr &= !s_bit;
                             }
-                            #[cfg(debug_assertions)]
-                            {
-                                self.irq_delivered[(8 + s_num) as usize] += 1;
-                            }
-                            return Some(self.slave.int_offset.wrapping_add(s_num));
+                            let irq = 8 + s_num;
+                            self.irq_delivered[irq as usize] += 1;
+                            return Some((irq, self.slave.int_offset.wrapping_add(s_num)));
                         }
                         s_num = (s_num + 1) & 7;
                     }
@@ -417,23 +422,31 @@ impl DualPic8259 {
                 if !self.master.is_level_triggered() {
                     self.master.irr &= !bit;
                 }
-                #[cfg(debug_assertions)]
-                {
-                    self.irq_delivered[m_num as usize] += 1;
-                }
-                return Some(self.master.int_offset.wrapping_add(m_num));
+                self.irq_delivered[m_num as usize] += 1;
+                return Some((m_num, self.master.int_offset.wrapping_add(m_num)));
             }
             m_num = (m_num + 1) & 7;
         }
         None
     }
 
-    #[cfg(debug_assertions)]
-    pub fn debug_irq_counts(&self) -> ([u64; 16], [u64; 16]) {
+    pub fn nextintr(&mut self) -> Option<u8> {
+        self.nextintr_with_irq().map(|(_, vec)| vec)
+    }
+
+    pub fn irq_counts(&self) -> ([u64; 16], [u64; 16]) {
         (self.irq_raised, self.irq_delivered)
     }
 
-    #[cfg(debug_assertions)]
+    pub fn snapshot(&self) -> PicSnapshot {
+        PicSnapshot {
+            master: self.master.snapshot(),
+            slave: self.slave.snapshot(),
+            irq_raised: self.irq_raised,
+            irq_delivered: self.irq_delivered,
+        }
+    }
+
     pub fn debug_summary(&self) -> String {
         format!(
             "Master(IMR={:02X} IRR={:02X} ISR={:02X} prio={} smm={} vec={:02X}) \

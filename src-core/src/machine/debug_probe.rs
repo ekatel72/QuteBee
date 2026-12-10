@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// F12 live state snapshot + short-window profiler (debug_assertions only).
+// Live state snapshot + short-window profiler implemented as an `ExecutionObserver`.
+// Available in both debug and release builds (used by F12 hotkey and P23 diagnostics).
 
 use super::{
-    cpu::{Cpu, REG_AX, REG_CS, REG_SS},
+    cpu::{Cpu, REG_CS, REG_SP, REG_SS},
     data_bus::DataBus,
+    observer::{
+        ExecutionObserver, InstructionEvent, IoAccessEvent, IoTarget, ObserverControl,
+        SoftwareIntEvent,
+    },
 };
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -31,24 +36,18 @@ const IRQ_NAMES: [&str; 16] = [
     "IRQ15 (Reserved)",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum DebugIoTarget {
-    #[default]
-    Onboard,
-    Cbus(u8),
-    Unmapped,
-}
-
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DebugIoStat {
     pub count: u64,
-    pub first_val: u8,
-    pub last_val: u8,
-    pub target: DebugIoTarget,
+    pub first_val: u16,
+    pub last_val: u16,
+    pub target: IoTarget,
 }
 
 pub struct DebugProbe {
     active: bool,
+    write_to_file: bool,
+    target_frames: u32,
     remaining_frames: u32,
     snapshot_seq: u32,
     start_cycles: u64,
@@ -59,7 +58,9 @@ pub struct DebugProbe {
     hlt_loops: u64,
     pc_counts: HashMap<(u16, u16), u64>,
     int_counts: HashMap<(u8, u8), u64>,
+    io_stats: HashMap<(u16, bool), DebugIoStat>,
     initial_report: String,
+    last_report: Option<String>,
 }
 
 impl Default for DebugProbe {
@@ -68,10 +69,57 @@ impl Default for DebugProbe {
     }
 }
 
+impl ExecutionObserver for DebugProbe {
+    const WANTS_INSTRUCTION: bool = true;
+    const WANTS_MEMORY: bool = false;
+    const WANTS_IO: bool = true;
+    const WANTS_INTERRUPT: bool = true;
+    const WANTS_DMA: bool = false;
+
+    #[inline]
+    fn on_instruction_pre(&mut self, evt: &InstructionEvent) -> ObserverControl {
+        self.exec_instructions += 1;
+        *self.pc_counts.entry((evt.cs, evt.ip)).or_insert(0) += 1;
+        ObserverControl::Continue
+    }
+
+    #[inline]
+    fn on_io_access(&mut self, evt: &IoAccessEvent) -> ObserverControl {
+        self.io_stats
+            .entry((evt.port, evt.is_write))
+            .and_modify(|st| {
+                st.count += 1;
+                st.last_val = evt.value;
+            })
+            .or_insert(DebugIoStat {
+                count: 1,
+                first_val: evt.value,
+                last_val: evt.value,
+                target: evt.target,
+            });
+        ObserverControl::Continue
+    }
+
+    #[inline]
+    fn on_software_int(&mut self, evt: &SoftwareIntEvent) -> ObserverControl {
+        let ah = (evt.ax >> 8) as u8;
+        *self.int_counts.entry((evt.int_num, ah)).or_insert(0) += 1;
+        ObserverControl::Continue
+    }
+
+    #[inline]
+    fn on_hlt_skip(&mut self, skip_cycles: u64) {
+        self.hlt_cycles += skip_cycles;
+        self.hlt_loops += 1;
+    }
+}
+
 impl DebugProbe {
     pub fn new() -> Self {
         Self {
             active: false,
+            write_to_file: false,
+            target_frames: PROFILE_FRAMES,
             remaining_frames: 0,
             snapshot_seq: 0,
             start_cycles: 0,
@@ -82,7 +130,9 @@ impl DebugProbe {
             hlt_loops: 0,
             pc_counts: HashMap::new(),
             int_counts: HashMap::new(),
+            io_stats: HashMap::new(),
             initial_report: String::new(),
+            last_report: None,
         }
     }
 
@@ -91,23 +141,30 @@ impl DebugProbe {
         self.active
     }
 
-    pub fn cancel(&mut self, bus: &mut DataBus) {
+    pub fn take_last_report(&mut self) -> Option<String> {
+        self.last_report.take()
+    }
+
+    pub fn cancel(&mut self) {
         if self.active {
             self.active = false;
             self.remaining_frames = 0;
             self.pc_counts.clear();
             self.int_counts.clear();
+            self.io_stats.clear();
             self.initial_report.clear();
-            let _ = bus.stop_debug_io_profiling();
         }
     }
 
-    pub fn start(&mut self, cpu: &Cpu, bus: &mut DataBus) {
+    pub fn start(&mut self, cpu: &Cpu, bus: &DataBus, frames: u32, write_to_file: bool) {
+        let window = frames.max(1);
         self.snapshot_seq += 1;
         self.active = true;
-        self.remaining_frames = PROFILE_FRAMES;
+        self.write_to_file = write_to_file;
+        self.target_frames = window;
+        self.remaining_frames = window;
         self.start_cycles = cpu.cycles();
-        let (raised, delivered) = bus.debug_pic_irq_counts();
+        let (raised, delivered) = bus.pic_irq_counts();
         self.start_irq_raised = raised;
         self.start_irq_delivered = delivered;
         self.exec_instructions = 0;
@@ -115,9 +172,8 @@ impl DebugProbe {
         self.hlt_loops = 0;
         self.pc_counts.clear();
         self.int_counts.clear();
+        self.io_stats.clear();
         self.initial_report.clear();
-
-        bus.start_debug_io_profiling();
 
         let out = &mut self.initial_report;
         let _ = writeln!(
@@ -127,14 +183,14 @@ impl DebugProbe {
         let _ = writeln!(
             out,
             " QuteBee Debug Snapshot #{:03} (window = {} frames)",
-            self.snapshot_seq, PROFILE_FRAMES
+            self.snapshot_seq, window
         );
         let _ = writeln!(
             out,
             "================================================================================\n"
         );
 
-        let _ = writeln!(out, "## 1. Instant CPU Snapshot (at F12 press)");
+        let _ = writeln!(out, "## 1. Instant CPU Snapshot");
         let _ = writeln!(out, "{}\n", cpu.debug_snapshot());
 
         let cs = cpu.seg_regs(REG_CS);
@@ -148,7 +204,7 @@ impl DebugProbe {
         let _ = writeln!(out);
 
         let ss = cpu.seg_regs(REG_SS);
-        let sp = cpu.reg16(super::cpu::REG_SP);
+        let sp = cpu.reg16(REG_SP);
         let _ = writeln!(
             out,
             "### Stack dump (SS:SP = {:04X}:{:04X}, 32 words)",
@@ -222,36 +278,17 @@ impl DebugProbe {
         }
         let _ = writeln!(out);
 
-        let _ = writeln!(out, "## 4. Peripheral Devices State (at F12 press)");
+        let _ = writeln!(out, "## 4. Peripheral Devices State (at start)");
         let _ = writeln!(out, "{}", bus.debug_devices_summary());
 
         log::info!(
-            "[F12] Snapshot #{:03} started: profiling next {} frames...",
+            "[PROBE] Snapshot #{:03} started: profiling next {} frames...",
             self.snapshot_seq,
-            PROFILE_FRAMES
+            window
         );
     }
 
-    #[inline]
-    pub fn record_hlt(&mut self, skip_cycles: u64) {
-        self.hlt_cycles += skip_cycles;
-        self.hlt_loops += 1;
-    }
-
-    #[inline]
-    pub fn record_instruction(&mut self, cpu: &Cpu, bus: &DataBus, opcode: u8) {
-        self.exec_instructions += 1;
-        let pc = (cpu.seg_regs(REG_CS), cpu.first_ip());
-        *self.pc_counts.entry(pc).or_insert(0) += 1;
-
-        if opcode == 0xCD {
-            let int_num = bus.peek_segment_u8(cpu.seg_regs(REG_CS), cpu.ip());
-            let ah = (cpu.reg16(REG_AX) >> 8) as u8;
-            *self.int_counts.entry((int_num, ah)).or_insert(0) += 1;
-        }
-    }
-
-    pub fn on_frame_end(&mut self, cpu: &Cpu, bus: &mut DataBus) {
+    pub fn on_frame_end(&mut self, cpu: &Cpu, bus: &DataBus) {
         if !self.active {
             return;
         }
@@ -261,8 +298,9 @@ impl DebugProbe {
         }
 
         self.active = false;
-        let io_stats = bus.stop_debug_io_profiling();
-        let (end_raised, end_delivered) = bus.debug_pic_irq_counts();
+        let window = self.target_frames;
+        let io_stats = std::mem::take(&mut self.io_stats);
+        let (end_raised, end_delivered) = bus.pic_irq_counts();
         let total_cycles = cpu.cycles().saturating_sub(self.start_cycles);
         let hlt_pct = if total_cycles > 0 {
             (self.hlt_cycles as f64 / total_cycles as f64) * 100.0
@@ -275,7 +313,7 @@ impl DebugProbe {
         let _ = writeln!(
             report,
             "## 5. Execution Summary ({} frames, {} cycles)",
-            PROFILE_FRAMES, total_cycles
+            window, total_cycles
         );
         let _ = writeln!(
             report,
@@ -293,11 +331,7 @@ impl DebugProbe {
             cpu.debug_snapshot()
         );
 
-        let _ = writeln!(
-            report,
-            "## 6. IRQ Activity Delta ({} frames)",
-            PROFILE_FRAMES
-        );
+        let _ = writeln!(report, "## 6. IRQ Activity Delta ({} frames)", window);
         let _ = writeln!(
             report,
             "  {:<24} | {:>10} | {:>10}",
@@ -374,16 +408,16 @@ impl DebugProbe {
             let dir = if is_write { "OUT" } else { "IN " };
             let status_buf: String;
             let status: &str = match st.target {
-                DebugIoTarget::Onboard => "onboard",
-                DebugIoTarget::Cbus(slot) => {
+                IoTarget::Onboard => "onboard",
+                IoTarget::Cbus(slot) => {
                     status_buf = format!("cbus#{slot}");
                     &status_buf
                 }
-                DebugIoTarget::Unmapped => "UNMAPPED!",
+                IoTarget::Unmapped => "UNMAPPED!",
             };
             let _ = writeln!(
                 report,
-                "  0x{:04X} | {} | {:>10} |      0x{:02X} |     0x{:02X} | {}",
+                "  0x{:04X} | {} | {:>10} |    0x{:04X} |   0x{:04X} | {}",
                 port, dir, st.count, st.first_val, st.last_val, status
             );
         }
@@ -391,7 +425,7 @@ impl DebugProbe {
 
         let unmapped: Vec<_> = ios
             .iter()
-            .filter(|(_, st)| st.target == DebugIoTarget::Unmapped)
+            .filter(|(_, st)| st.target == IoTarget::Unmapped)
             .collect();
 
         let _ = writeln!(
@@ -403,7 +437,7 @@ impl DebugProbe {
             let dir = if is_write { "OUT" } else { "IN " };
             let _ = writeln!(
                 report,
-                "  0x{:04X} {} count={} first=0x{:02X} last=0x{:02X}",
+                "  0x{:04X} {} count={} first=0x{:04X} last=0x{:04X}",
                 port, dir, st.count, st.first_val, st.last_val
             );
         }
@@ -428,24 +462,38 @@ impl DebugProbe {
         let _ = writeln!(
             report,
             "## 10. Peripheral Devices State (after {} frames)",
-            PROFILE_FRAMES
+            window
         );
-        let _ = writeln!(report, "{}", bus.debug_devices_summary());
+        let _ = writeln!(report, "{}\n", bus.debug_devices_summary());
 
-        let filename = format!("debug_snapshot_{:03}.txt", self.snapshot_seq);
-        match fs::write(&filename, &report) {
-            Ok(()) => {
-                log::info!(
-                    "[F12] Wrote {} (exec={} insts, hlt={:.1}%)",
-                    filename,
-                    self.exec_instructions,
-                    hlt_pct
-                );
-            }
-            Err(e) => {
-                log::error!("[F12] Failed to write {}: {}", filename, e);
+        let _ = writeln!(report, "## 11. Text Screen (UTF-8)");
+        let text = bus.read_text_screen_utf8();
+        if text.is_empty() {
+            let _ = writeln!(report, "  (text display disabled or empty)");
+        } else {
+            for line in text.lines() {
+                let _ = writeln!(report, "  |{}", line);
             }
         }
+
+        if self.write_to_file {
+            let filename = format!("debug_snapshot_{:03}.txt", self.snapshot_seq);
+            match fs::write(&filename, &report) {
+                Ok(()) => {
+                    log::info!(
+                        "[PROBE] Wrote {} (exec={} insts, hlt={:.1}%)",
+                        filename,
+                        self.exec_instructions,
+                        hlt_pct
+                    );
+                }
+                Err(e) => {
+                    log::error!("[PROBE] Failed to write {}: {}", filename, e);
+                }
+            }
+        }
+
+        self.last_report = Some(report);
     }
 }
 

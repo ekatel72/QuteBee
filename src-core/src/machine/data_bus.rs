@@ -36,10 +36,18 @@ use crate::{
             input::pc98_mouse::Pc98Mouse,
             video::{
                 pc98_cgrom::Pc98CgRom, pc98_crtc::Pc98Crtc, pc98_egc::Pc98Egc, pc98_gdc::Pc98Gdc,
-                pc98_grcg::Pc98Grcg, pc98_video::Pc98Video,
+                pc98_grcg::Pc98Grcg, pc98_grcg::PC98_GRAM_PLANE_SIZE, pc98_video::Pc98Video,
             },
         },
+        observer::{
+            BusEvent, DmaDirection, DmaTransferEvent, IoAccessEvent, IoTarget, IrqEvent,
+            MemoryAccessEvent, SoftwareIntEvent, OBS_DMA, OBS_INT, OBS_IO, OBS_MEM,
+        },
         ports::{Ports, PortsCalleeId},
+        snapshot::{
+            CbusSnapshot, DmacSnapshot, GdcSnapshot, PicSnapshot, PitSnapshot, PpiSnapshot,
+            SysIoSnapshot,
+        },
         timing::Timing,
     },
     types::{
@@ -49,11 +57,6 @@ use crate::{
 };
 use anyhow::Result;
 use std::path::PathBuf;
-
-#[cfg(debug_assertions)]
-use crate::machine::debug_probe::{DebugIoStat, DebugIoTarget};
-#[cfg(debug_assertions)]
-use std::collections::HashMap;
 
 pub struct DataBus {
     mem_map: MemoryMap,
@@ -87,10 +90,8 @@ pub struct DataBus {
     pc98_mpu98ii_timer_id: Option<u32>,
     audio_volumes: AudioVolumeConfig,
     last_pit_cpu_cycles: u64,
-    #[cfg(debug_assertions)]
-    debug_io_profiling: bool,
-    #[cfg(debug_assertions)]
-    debug_io_stats: HashMap<(u16, bool), DebugIoStat>,
+    observe_mask: u8,
+    observed_events: Vec<BusEvent>,
 }
 
 impl DataBus {
@@ -127,10 +128,8 @@ impl DataBus {
             pc98_mpu98ii_timer_id: None,
             audio_volumes: AudioVolumeConfig::default(),
             last_pit_cpu_cycles: 0,
-            #[cfg(debug_assertions)]
-            debug_io_profiling: false,
-            #[cfg(debug_assertions)]
-            debug_io_stats: HashMap::new(),
+            observe_mask: 0,
+            observed_events: Vec::new(),
         }
     }
 
@@ -168,7 +167,7 @@ impl DataBus {
         let freq = self.timing.freq();
         let (raise_irq2, next_cycle) = self.pc98_video.on_vsync_edge(cycles, freq);
         if raise_irq2 {
-            self.pic_pc98.doirq(2);
+            self.raise_irq(2);
         }
         if let Some(id) = self.pc98_vsync_timer_id {
             self.timing.schedule_at(id, next_cycle);
@@ -180,7 +179,7 @@ impl DataBus {
             self.timing.disable_timer(id);
         }
         let irq = self.pc98_fdc.fire_delayed_irq();
-        self.pic_pc98.doirq(irq);
+        self.raise_irq(irq);
     }
 
     pub fn pc98_fdc_insert(
@@ -246,7 +245,7 @@ impl DataBus {
                 .irq_router_mut()
                 .assert(CbusSlotId::SASI, SASI_IRQ)
         {
-            self.pic_pc98.doirq(SASI_IRQ);
+            self.raise_irq(SASI_IRQ);
         }
         self.sync_pc98_sasi_dreq_and_irq();
     }
@@ -909,8 +908,17 @@ impl DataBus {
         self.pic_pc98.nextintr()
     }
 
+    pub fn pic8259_nextintr_with_irq(&mut self) -> Option<(u8, u8)> {
+        self.pic_pc98.nextintr_with_irq()
+    }
+
+    #[inline]
+    pub fn has_ready_event(&self) -> bool {
+        self.timing.has_ready_event()
+    }
+
     pub fn pic8259_doirq(&mut self, irq: u8) {
-        self.pic_pc98.doirq(irq);
+        self.raise_irq(irq);
     }
 
     pub fn drain_audio_samples(&mut self) -> Vec<f32> {
@@ -980,7 +988,8 @@ impl DataBus {
         self.timing.take_callees()
     }
 
-    pub fn read8(&mut self, addr32: u32) -> u8 {
+    #[inline]
+    fn read8_raw(&mut self, addr32: u32) -> u8 {
         match self.mem_map.read(addr32) {
             Ok((value, is_vram)) => {
                 if is_vram {
@@ -996,18 +1005,8 @@ impl DataBus {
         }
     }
 
-    pub fn read16(&mut self, addr32: u32) -> u16 {
-        if self.mem_map.is_gram_mapped(addr32)
-            && self.mem_map.is_gram_mapped(addr32.wrapping_add(1))
-        {
-            return self.pc98_video.read_gram_u16(addr32);
-        }
-        let v1 = self.read8(addr32) as u16;
-        let v2 = (self.read8(addr32 + 1) as u16) << 8;
-        v1 | v2
-    }
-
-    pub fn write8(&mut self, addr32: u32, value: u8) {
+    #[inline]
+    fn write8_raw(&mut self, addr32: u32, value: u8) {
         if let Ok(true) = self.mem_map.write(addr32, value) {
             let addr = addr32 & 0x0F_FFFF;
             if (0xA4000..0xA5000).contains(&addr) {
@@ -1018,15 +1017,99 @@ impl DataBus {
         }
     }
 
+    /// Instruction-stream code/prefetch read (`is_fetch = true` when memory observation is active).
+    #[inline]
+    pub fn read8_fetch(&mut self, addr32: u32) -> u8 {
+        let val = self.read8_raw(addr32);
+        if (self.observe_mask & OBS_MEM) != 0 {
+            let phys_addr24 = self.mem_map.resolve_addr24(addr32);
+            self.observed_events
+                .push(BusEvent::Memory(MemoryAccessEvent {
+                    phys_addr24,
+                    width: 1,
+                    value: val as u16,
+                    is_write: false,
+                    is_fetch: true,
+                }));
+        }
+        val
+    }
+
+    pub fn read8(&mut self, addr32: u32) -> u8 {
+        let val = self.read8_raw(addr32);
+        if (self.observe_mask & OBS_MEM) != 0 {
+            let phys_addr24 = self.mem_map.resolve_addr24(addr32);
+            self.observed_events
+                .push(BusEvent::Memory(MemoryAccessEvent {
+                    phys_addr24,
+                    width: 1,
+                    value: val as u16,
+                    is_write: false,
+                    is_fetch: false,
+                }));
+        }
+        val
+    }
+
+    pub fn read16(&mut self, addr32: u32) -> u16 {
+        let val = if self.mem_map.is_gram_mapped(addr32)
+            && self.mem_map.is_gram_mapped(addr32.wrapping_add(1))
+        {
+            self.pc98_video.read_gram_u16(addr32)
+        } else {
+            let v1 = self.read8_raw(addr32) as u16;
+            let v2 = (self.read8_raw(addr32.wrapping_add(1)) as u16) << 8;
+            v1 | v2
+        };
+        if (self.observe_mask & OBS_MEM) != 0 {
+            let phys_addr24 = self.mem_map.resolve_addr24(addr32);
+            self.observed_events
+                .push(BusEvent::Memory(MemoryAccessEvent {
+                    phys_addr24,
+                    width: 2,
+                    value: val,
+                    is_write: false,
+                    is_fetch: false,
+                }));
+        }
+        val
+    }
+
+    pub fn write8(&mut self, addr32: u32, value: u8) {
+        self.write8_raw(addr32, value);
+        if (self.observe_mask & OBS_MEM) != 0 {
+            let phys_addr24 = self.mem_map.resolve_addr24(addr32);
+            self.observed_events
+                .push(BusEvent::Memory(MemoryAccessEvent {
+                    phys_addr24,
+                    width: 1,
+                    value: value as u16,
+                    is_write: true,
+                    is_fetch: false,
+                }));
+        }
+    }
+
     pub fn write16(&mut self, addr32: u32, value: u16) {
         if self.mem_map.is_gram_mapped(addr32)
             && self.mem_map.is_gram_mapped(addr32.wrapping_add(1))
         {
             self.pc98_video.write_gram_u16(addr32, value);
-            return;
+        } else {
+            self.write8_raw(addr32, value as u8);
+            self.write8_raw(addr32.wrapping_add(1), (value >> 8) as u8);
         }
-        self.write8(addr32, value as u8);
-        self.write8(addr32 + 1, (value >> 8) as u8);
+        if (self.observe_mask & OBS_MEM) != 0 {
+            let phys_addr24 = self.mem_map.resolve_addr24(addr32);
+            self.observed_events
+                .push(BusEvent::Memory(MemoryAccessEvent {
+                    phys_addr24,
+                    width: 2,
+                    value,
+                    is_write: true,
+                    is_fetch: false,
+                }));
+        }
     }
 
     pub fn read_segment_u8(&mut self, x: u16, y: u16) -> u8 {
@@ -1045,15 +1128,14 @@ impl DataBus {
         self.write16(Self::segment_base(x) + y as u32, z);
     }
 
-    #[cfg(debug_assertions)]
     #[inline]
-    fn classify_io_target(callee: Option<PortsCalleeId>) -> DebugIoTarget {
+    fn classify_io_target(callee: Option<PortsCalleeId>) -> IoTarget {
         match callee {
             Some(PortsCalleeId::Pc98CbusRead(slot)) | Some(PortsCalleeId::Pc98CbusWrite(slot)) => {
-                DebugIoTarget::Cbus(slot.0)
+                IoTarget::Cbus(slot.0)
             }
-            Some(_) => DebugIoTarget::Onboard,
-            None => DebugIoTarget::Unmapped,
+            Some(_) => IoTarget::Onboard,
+            None => IoTarget::Unmapped,
         }
     }
 
@@ -1070,16 +1152,15 @@ impl DataBus {
         self.pending_bus_cycles = self
             .pending_bus_cycles
             .saturating_add(self.io_wait_cycles(portnum, false, callee));
-        #[cfg(debug_assertions)]
-        let target = if self.debug_io_profiling {
-            Self::classify_io_target(callee)
-        } else {
-            DebugIoTarget::Onboard
-        };
         let val = self.read_port_u8_inner(portnum);
-        #[cfg(debug_assertions)]
-        if self.debug_io_profiling {
-            self.record_debug_io(portnum, false, val, target);
+        if (self.observe_mask & OBS_IO) != 0 {
+            self.observed_events.push(BusEvent::Io(IoAccessEvent {
+                port: portnum,
+                width: 1,
+                value: val as u16,
+                is_write: false,
+                target: Self::classify_io_target(callee),
+            }));
         }
         val
     }
@@ -1171,9 +1252,14 @@ impl DataBus {
                 self.pending_bus_cycles = self
                     .pending_bus_cycles
                     .saturating_add(self.io_wait_cycles(portnum, false, callee));
-                #[cfg(debug_assertions)]
-                if self.debug_io_profiling {
-                    self.record_debug_io(portnum, false, val as u8, DebugIoTarget::Cbus(slot.0));
+                if (self.observe_mask & OBS_IO) != 0 {
+                    self.observed_events.push(BusEvent::Io(IoAccessEvent {
+                        port: portnum,
+                        width: 2,
+                        value: val,
+                        is_write: false,
+                        target: IoTarget::Cbus(slot.0),
+                    }));
                 }
                 self.apply_cbus_action(slot, action);
                 return val;
@@ -1188,11 +1274,16 @@ impl DataBus {
         self.pending_bus_cycles = self
             .pending_bus_cycles
             .saturating_add(self.io_wait_cycles(portnum, true, callee));
+        if (self.observe_mask & OBS_IO) != 0 {
+            self.observed_events.push(BusEvent::Io(IoAccessEvent {
+                port: portnum,
+                width: 1,
+                value: value as u16,
+                is_write: true,
+                target: Self::classify_io_target(callee),
+            }));
+        }
         if let Some(id) = callee {
-            #[cfg(debug_assertions)]
-            if self.debug_io_profiling {
-                self.record_debug_io(portnum, true, value, Self::classify_io_target(Some(id)));
-            }
             match id {
                 PortsCalleeId::Pc98PicWrite => {
                     self.pic_pc98.write(portnum, value);
@@ -1308,7 +1399,7 @@ impl DataBus {
                         self.timing.freq(),
                     );
                     if action.raise_irq13 {
-                        self.pic_pc98.doirq(Pc98Mouse::IRQ_NUMBER);
+                        self.raise_irq(Pc98Mouse::IRQ_NUMBER);
                     }
                     if let Some(hz) = action.set_irq_hz {
                         if let Some(id) = self.pc98_mouse_timer_id {
@@ -1330,11 +1421,6 @@ impl DataBus {
                 }
                 _ => {}
             }
-        } else {
-            #[cfg(debug_assertions)]
-            if self.debug_io_profiling {
-                self.record_debug_io(portnum, true, value, DebugIoTarget::Unmapped);
-            }
         }
     }
 
@@ -1346,9 +1432,14 @@ impl DataBus {
                 self.pending_bus_cycles = self
                     .pending_bus_cycles
                     .saturating_add(self.io_wait_cycles(portnum, true, callee));
-                #[cfg(debug_assertions)]
-                if self.debug_io_profiling {
-                    self.record_debug_io(portnum, true, value as u8, DebugIoTarget::Cbus(slot.0));
+                if (self.observe_mask & OBS_IO) != 0 {
+                    self.observed_events.push(BusEvent::Io(IoAccessEvent {
+                        port: portnum,
+                        width: 2,
+                        value,
+                        is_write: true,
+                        target: IoTarget::Cbus(slot.0),
+                    }));
                 }
                 self.apply_cbus_action(slot, action);
                 return;
@@ -1360,9 +1451,14 @@ impl DataBus {
                 true,
                 Some(PortsCalleeId::Pc98EgcWrite),
             ));
-            #[cfg(debug_assertions)]
-            if self.debug_io_profiling {
-                self.record_debug_io(portnum, true, value as u8, DebugIoTarget::Onboard);
+            if (self.observe_mask & OBS_IO) != 0 {
+                self.observed_events.push(BusEvent::Io(IoAccessEvent {
+                    port: portnum,
+                    width: 2,
+                    value,
+                    is_write: true,
+                    target: IoTarget::Onboard,
+                }));
             }
             self.pc98_video.write_egc_port_u16(portnum, value);
             return;
@@ -1374,7 +1470,7 @@ impl DataBus {
     pub fn pc98_kbd_tick(&mut self) {
         let res = self.pc98_kbd.tick();
         if res.raise_irq1 {
-            self.pic_pc98.doirq(1);
+            self.raise_irq(1);
         }
         if !res.keep_timer {
             if let Some(id) = self.pc98_kbd_timer_id {
@@ -1394,7 +1490,7 @@ impl DataBus {
 
     pub fn pc98_mouse_tick(&mut self) {
         if self.pc98_mouse.tick() {
-            self.pic_pc98.doirq(Pc98Mouse::IRQ_NUMBER);
+            self.raise_irq(Pc98Mouse::IRQ_NUMBER);
         }
     }
 
@@ -1483,6 +1579,61 @@ impl DataBus {
         self.timing.frame_rate_hz()
     }
 
+    #[inline]
+    pub(crate) fn observe_mask(&self) -> u8 {
+        self.observe_mask
+    }
+
+    #[inline]
+    pub(crate) fn set_observe_mask(&mut self, mask: u8) {
+        self.observe_mask = mask;
+        if mask == 0 {
+            self.observed_events.clear();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_observed_events(&self) -> bool {
+        !self.observed_events.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn take_observed_events(&mut self) -> Vec<BusEvent> {
+        std::mem::take(&mut self.observed_events)
+    }
+
+    #[inline]
+    pub(crate) fn restore_observed_events_buf(&mut self, mut buf: Vec<BusEvent>) {
+        buf.clear();
+        if self.observed_events.capacity() < buf.capacity() {
+            self.observed_events = buf;
+        }
+    }
+
+    /// Asserts `irq` on the PIC and emits `BusEvent::IrqRaised` when `OBS_INT` is active.
+    #[inline]
+    pub fn raise_irq(&mut self, irq: u8) {
+        self.pic_pc98.doirq(irq);
+        if (self.observe_mask & OBS_INT) != 0 {
+            self.observed_events
+                .push(BusEvent::IrqRaised(IrqEvent { irq }));
+        }
+    }
+
+    /// Records a software `INT` event (`INT imm8`, `INT 3`, `INTO`) when `OBS_INT` is active.
+    #[inline]
+    pub(crate) fn record_software_int(&mut self, int_num: u8, ax: u16, cs: u16, ip: u16) {
+        if (self.observe_mask & OBS_INT) != 0 {
+            self.observed_events
+                .push(BusEvent::SoftwareInt(SoftwareIntEvent {
+                    int_num,
+                    ax,
+                    cs,
+                    ip,
+                }));
+        }
+    }
+
     /// Hardware `OUT 5Fh, AL` wait (~0.6us, independent of CPU clock speed).
     #[inline]
     fn wait_cycles_for_ns(&self, ns: u64, min_cycles: u64) -> u64 {
@@ -1567,7 +1718,7 @@ impl DataBus {
         }
         if let Some(irq) = action.raise_irq {
             if self.cbus.irq_router_mut().assert(CbusSlotId::MPU98II, irq) {
-                self.pic_pc98.doirq(irq);
+                self.raise_irq(irq);
             }
         }
     }
@@ -1696,7 +1847,7 @@ impl DataBus {
         }
         if let Some(irq) = action.raise_irq {
             if self.cbus.irq_router_mut().assert(CbusSlotId::SOUND86, irq) {
-                self.pic_pc98.doirq(irq);
+                self.raise_irq(irq);
             }
         }
     }
@@ -1724,21 +1875,27 @@ impl DataBus {
             if is_tc {
                 self.pc98_fdc.set_tc();
             }
-            match mode {
-                0x00 => {
-                    // Verify
-                    let _ = self.pc98_fdc.dma_read_byte();
-                }
+            let (byte_val, dir) = match mode {
+                0x00 => (self.pc98_fdc.dma_read_byte(), DmaDirection::Verify),
                 0x04 => {
-                    // Write to memory (FDC -> RAM)
                     let byte = self.pc98_fdc.dma_read_byte();
                     self.write_dma_u8(addr, byte);
+                    (byte, DmaDirection::WriteToMemory)
                 }
                 _ => {
-                    // Read from memory (RAM -> FDC)
                     let byte = self.read_dma_u8(addr);
                     self.pc98_fdc.dma_write_byte(byte);
+                    (byte, DmaDirection::ReadFromMemory)
                 }
+            };
+            if (self.observe_mask & OBS_DMA) != 0 {
+                self.observed_events.push(BusEvent::Dma(DmaTransferEvent {
+                    ch,
+                    phys_addr24: addr & 0xFF_FFFF,
+                    byte_val,
+                    dir,
+                    is_tc,
+                }));
             }
             transferred += 1;
         }
@@ -1767,22 +1924,28 @@ impl DataBus {
             && transferred < 0x1_0000
         {
             let mode = self.i8237.channel_mode(SASI_DMACH) & 0x0C;
-            let (addr, _is_tc) = self.i8237.next_address(SASI_DMACH);
-            match mode {
-                0x00 => {
-                    // Verify
-                    let _ = self.cbus.sasi_mut().dma_read_byte();
-                }
+            let (addr, is_tc) = self.i8237.next_address(SASI_DMACH);
+            let (byte_val, dir) = match mode {
+                0x00 => (self.cbus.sasi_mut().dma_read_byte(), DmaDirection::Verify),
                 0x04 => {
-                    // Write to memory (SASI -> RAM)
                     let byte = self.cbus.sasi_mut().dma_read_byte();
                     self.write_dma_u8(addr, byte);
+                    (byte, DmaDirection::WriteToMemory)
                 }
                 _ => {
-                    // Read from memory (RAM -> SASI)
                     let byte = self.read_dma_u8(addr);
                     self.cbus.sasi_mut().dma_write_byte(byte);
+                    (byte, DmaDirection::ReadFromMemory)
                 }
+            };
+            if (self.observe_mask & OBS_DMA) != 0 {
+                self.observed_events.push(BusEvent::Dma(DmaTransferEvent {
+                    ch: SASI_DMACH,
+                    phys_addr24: addr & 0xFF_FFFF,
+                    byte_val,
+                    dir,
+                    is_tc,
+                }));
             }
             transferred += 1;
         }
@@ -1861,7 +2024,7 @@ impl DataBus {
         }
         if let Some(irq) = action.assert_irq {
             if self.cbus.irq_router_mut().assert(slot, irq) {
-                self.pic_pc98.doirq(irq);
+                self.raise_irq(irq);
             }
         }
         if action.pump_sasi_dma {
@@ -1871,61 +2034,163 @@ impl DataBus {
         }
     }
 
-    #[cfg(debug_assertions)]
-    #[inline]
-    fn record_debug_io(&mut self, portnum: u16, is_write: bool, val: u8, target: DebugIoTarget) {
-        self.debug_io_stats
-            .entry((portnum, is_write))
-            .and_modify(|st| {
-                st.count += 1;
-                st.last_val = val;
-            })
-            .or_insert(DebugIoStat {
-                count: 1,
-                first_val: val,
-                last_val: val,
-                target,
-            });
+    pub fn timing_freq(&self) -> u64 {
+        self.timing.freq()
     }
 
-    #[cfg(debug_assertions)]
-    pub fn start_debug_io_profiling(&mut self) {
-        self.debug_io_stats.clear();
-        self.debug_io_profiling = true;
+    pub fn pic_irq_counts(&self) -> ([u64; 16], [u64; 16]) {
+        self.pic_pc98.irq_counts()
     }
 
-    #[cfg(debug_assertions)]
-    pub fn stop_debug_io_profiling(&mut self) -> HashMap<(u16, bool), DebugIoStat> {
-        self.debug_io_profiling = false;
-        std::mem::take(&mut self.debug_io_stats)
-    }
-
-    #[cfg(debug_assertions)]
-    pub fn debug_pic_irq_counts(&self) -> ([u64; 16], [u64; 16]) {
-        self.pic_pc98.debug_irq_counts()
-    }
-
-    #[cfg(debug_assertions)]
-    pub fn peek_u8(&self, addr32: u32) -> u8 {
-        match self.mem_map.read(addr32) {
+    /// Side-effect-free physical 24-bit single-byte read (bypasses A20 mask, GRCG/EGC, and observer hooks).
+    pub fn peek_phys_u8(&self, addr24: u32) -> u8 {
+        match self.mem_map.read_phys(addr24) {
             Ok((value, false)) => value,
-            Ok((_, true)) | Err(_) => 0xFF,
+            Ok((_, true)) => {
+                let addr = addr24 & 0x0F_FFFF;
+                if (0xA4000..0xA5000).contains(&addr) {
+                    self.pc98_video.read_cg_window(addr24)
+                } else {
+                    self.pc98_video.peek_gram_u8(addr24)
+                }
+            }
+            Err(_) => 0xFF,
         }
     }
 
-    #[cfg(debug_assertions)]
+    /// Side-effect-free physical 24-bit memory read into `dst`.
+    pub fn peek_phys(&self, addr24: u32, dst: &mut [u8]) {
+        for (i, slot) in dst.iter_mut().enumerate() {
+            *slot = self.peek_phys_u8(addr24.wrapping_add(i as u32) & 0xFF_FFFF);
+        }
+    }
+
+    /// Side-effect-free physical 24-bit memory write from `src`.
+    /// Writes conventional RAM, TVRAM, extended RAM, and G-RAM without triggering observer or EGC/GRCG hooks.
+    pub fn poke_phys(&mut self, addr24: u32, src: &[u8]) {
+        for (i, &byte) in src.iter().enumerate() {
+            let addr = addr24.wrapping_add(i as u32) & 0xFF_FFFF;
+            if let Ok(true) = self.mem_map.poke_phys_u8(addr, byte) {
+                let lo = addr & 0x0F_FFFF;
+                if (0xA4000..0xA5000).contains(&lo) {
+                    self.pc98_video.write_cg_window(addr, byte);
+                } else {
+                    self.pc98_video.poke_gram_u8(addr, byte);
+                }
+            }
+        }
+    }
+
+    /// Side-effect-free real-mode `seg:off` read (wraps offset within 64KB segment, respects A20 via `peek_u8`).
+    pub fn peek_seg_off(&self, seg: u16, off: u16, dst: &mut [u8]) {
+        let base = Self::segment_base(seg);
+        for (i, slot) in dst.iter_mut().enumerate() {
+            let cur_off = off.wrapping_add(i as u16);
+            *slot = self.peek_u8(base.wrapping_add(cur_off as u32));
+        }
+    }
+
+    pub fn peek_u8(&self, addr32: u32) -> u8 {
+        let phys = self.mem_map.resolve_addr24(addr32);
+        self.peek_phys_u8(phys)
+    }
+
     pub fn peek_segment_u8(&self, seg: u16, off: u16) -> u8 {
         self.peek_u8(Self::segment_base(seg) + off as u32)
     }
 
-    #[cfg(debug_assertions)]
     pub fn peek_segment_u16(&self, seg: u16, off: u16) -> u16 {
         let lo = self.peek_segment_u8(seg, off) as u16;
         let hi = self.peek_segment_u8(seg, off.wrapping_add(1)) as u16;
         lo | (hi << 8)
     }
 
-    #[cfg(debug_assertions)]
+    /// Side-effect-free copy of the 16KB PC-9801 TVRAM (`0xA0000..=0xA3FFF`).
+    pub fn read_tvram(&self) -> [u8; 0x4000] {
+        let mut out = [0u8; 0x4000];
+        out.copy_from_slice(self.mem_map.pc98_tvram());
+        out
+    }
+
+    /// Side-effect-free copy of a 32KB G-RAM plane (`bank`: 0..2, `plane`: 0=B, 1=R, 2=G, 3=E).
+    pub fn read_gram_plane(&self, bank: usize, plane: usize) -> Option<[u8; PC98_GRAM_PLANE_SIZE]> {
+        self.pc98_video.read_gram_plane(bank, plane).copied()
+    }
+
+    /// Extracts visible PC-9801 text screen rows as UTF-8 strings without side effects.
+    pub fn read_text_screen_lines(&self, include_when_display_off: bool) -> Vec<String> {
+        self.pc98_video
+            .read_text_screen_lines(self.mem_map.pc98_tvram(), include_when_display_off)
+    }
+
+    /// Extracts the visible PC-9801 text screen as a `\n`-joined UTF-8 string without side effects.
+    pub fn read_text_screen_utf8(&self) -> String {
+        self.pc98_video
+            .read_text_screen_utf8(self.mem_map.pc98_tvram())
+    }
+
+    pub fn palette_raw(&self) -> (bool, [u8; 4], [[u8; 3]; 16]) {
+        (
+            self.pc98_video.gdc.analog_16color(),
+            self.pc98_video.gdc.palette.degpal,
+            self.pc98_video.gdc.palette.anapal_grb,
+        )
+    }
+
+    pub fn pic_snapshot(&self) -> PicSnapshot {
+        self.pic_pc98.snapshot()
+    }
+
+    pub fn pit_snapshot(&self) -> PitSnapshot {
+        self.pit8253.snapshot()
+    }
+
+    pub fn dmac_snapshot(&self) -> DmacSnapshot {
+        self.i8237.snapshot()
+    }
+
+    pub fn ppi_snapshot(&self) -> PpiSnapshot {
+        PpiSnapshot {
+            sys_port_c: self.sysport_pc98.port_c(),
+            beep_muted: u8::from(self.sysport_pc98.beep_muted()),
+            printer_data_latch: self.printer_pc98.data_latch(),
+            printer_port_c: self.printer_pc98.port_c(),
+            printer_is_8mhz: u8::from(self.printer_pc98.is_8mhz()),
+            printer_is_v30: u8::from(self.printer_pc98.is_v30()),
+            _pad: 0,
+        }
+    }
+
+    pub fn sys_io_snapshot(&self) -> SysIoSnapshot {
+        SysIoSnapshot {
+            dipsw: self.pc98_sys.dipsw.sw,
+            beep_vol: self.pc98_sys.dipsw.beep_vol,
+            memsw: self.mem_map.read_memsw(),
+            nmi_enabled: u8::from(self.pc98_sys.nmi.enabled),
+            a20_enabled: u8::from(self.mem_map.a20_enabled()),
+            itf_bank: u8::from(self.mem_map.is_itf_bank()),
+            mem_hole_15m: u8::from(self.mem_map.mem_hole_15m()),
+            bank_80000: self.mem_map.bank_80000(),
+            bank_a0000: self.mem_map.bank_a0000(),
+            port0439: self.pc98_sys.necio.port0439,
+            port043b: self.pc98_sys.necio.port043b,
+            port0467: self.pc98_sys.necio.port0467,
+            ext_mem_128k_blocks: self.mem_map.effective_ext_mem_128k_blocks(),
+            msw_accessable: u8::from(self.mem_map.msw_accessable()),
+            _pad: 0,
+            ext_mem_kb: self.mem_map.ext_ram_kb(),
+        }
+    }
+
+    pub fn gdc_snapshot(&self) -> GdcSnapshot {
+        self.pc98_video
+            .snapshot(self.timing.cycles(), self.timing.freq())
+    }
+
+    pub fn cbus_snapshot(&self) -> CbusSnapshot {
+        self.cbus.snapshot(&self.mem_map)
+    }
+
     pub fn debug_devices_summary(&self) -> String {
         format!(
             "  PIC     : {}\n  GDC     : {}\n  FDC     : {}\n  DMAC    : {}\n  PIT     : {}\n  KBD     : {}\n  Mouse   : {}\n  Sound86 : enabled={} {}\n  MPU98II : enabled={} {}\n  C-Bus   : {}\n  ITF/A20 : itf_bank={} a20={}",

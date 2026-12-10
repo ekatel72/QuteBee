@@ -513,7 +513,6 @@ impl Pc98Fdc {
         std::mem::replace(&mut self.activity, [DiskActivityKind::Idle; 2])
     }
 
-    #[cfg(debug_assertions)]
     pub fn debug_summary(&self) -> String {
         format!(
             "event={:?} msr={:02X} cmd={:02X} us={} media={:?} CHRN=({:02X},{:02X},{:02X},{:02X}) \

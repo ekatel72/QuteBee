@@ -2116,7 +2116,16 @@ impl Pc98Opna {
         }
     }
 
-    #[cfg(debug_assertions)]
+    pub fn snapshot_fields(&self) -> (u8, u8, bool, bool, u8) {
+        (
+            self.status,
+            self.reg[0x27],
+            self.timer_a_running,
+            self.timer_b_running,
+            self.intr_bits,
+        )
+    }
+
     pub fn debug_summary(&self) -> String {
         format!(
             "stat={:02X} reg27={:02X} tA={} tB={} intr_bits={:02X}",

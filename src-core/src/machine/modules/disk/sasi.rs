@@ -8,6 +8,7 @@ use super::hdd::{
     DiskActivityKind, HddError, HddGeometry, HddImage, HddInterface, SasiDriveStatus,
     SASI_SECTOR_SIZE,
 };
+use crate::machine::snapshot::SasiStatusSnapshot;
 use anyhow::{bail, Result};
 use std::path::Path;
 
@@ -618,7 +619,31 @@ impl Pc98Sasi {
         self.isrint != 0
     }
 
-    #[cfg(debug_assertions)]
+    pub fn status_snapshot(&self) -> SasiStatusSnapshot {
+        let phase = match self.phase {
+            SasiPhase::Free => 0,
+            SasiPhase::Cmd => 1,
+            SasiPhase::C2 => 2,
+            SasiPhase::Sense => 3,
+            SasiPhase::Read => 4,
+            SasiPhase::Write => 5,
+            SasiPhase::Stat => 6,
+            SasiPhase::Msg => 7,
+        };
+        SasiStatusSnapshot {
+            phase,
+            ocr: self.ocr,
+            stat: self.stat,
+            error: self.error,
+            unit: self.unit as u8,
+            isrint: self.isrint,
+            drive0_mounted: u8::from(self.drives[0].is_some()),
+            drive1_mounted: u8::from(self.drives[1].is_some()),
+            sector: self.sector,
+            blocks: self.blocks as u32,
+        }
+    }
+
     pub fn debug_summary(&self) -> String {
         format!(
             "phase={:?} ocr={:02X} isrint={:02X} drv=[{},{}]",

@@ -6,6 +6,7 @@
 
 use super::pc98_opna::{OpnaTimerCmd, Pc98Opna};
 use super::pc98_pcm86::Pc98Pcm86;
+use crate::machine::snapshot::Sound86StatusSnapshot;
 use crate::types::SAMPLE_RATE;
 
 /// Upper cap for un-drained audio buffer (1 second of stereo 48kHz) so headless
@@ -333,7 +334,26 @@ impl Pc98Sound86 {
         out
     }
 
-    #[cfg(debug_assertions)]
+    pub fn status_snapshot(&self, enabled: bool) -> Sound86StatusSnapshot {
+        let (opna_status, opna_reg27, ta, tb, intr_bits) = self.opna.snapshot_fields();
+        let (pcm_fifo, pcm_ext, pcm_dac, pcm_irq, pcm_realbuf) = self.pcm86.snapshot_fields();
+        Sound86StatusSnapshot {
+            enabled: u8::from(enabled),
+            irq: self.irq,
+            opna_status,
+            opna_reg27,
+            opna_timer_a_running: u8::from(ta),
+            opna_timer_b_running: u8::from(tb),
+            opna_intr_bits: intr_bits,
+            pcm86_fifo: pcm_fifo,
+            pcm86_extfunc: pcm_ext,
+            pcm86_dactrl: pcm_dac,
+            pcm86_irqflag: u8::from(pcm_irq),
+            _pad: 0,
+            pcm86_realbuf: pcm_realbuf,
+        }
+    }
+
     pub fn debug_summary(&self) -> String {
         format!("irq={} opna({})", self.irq, self.opna.debug_summary())
     }

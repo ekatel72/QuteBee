@@ -2,22 +2,23 @@ mod cbus;
 mod chipset;
 mod cpu;
 mod data_bus;
+mod debug_probe;
 mod machine_definition;
 mod machine_impl;
 mod memory_map;
 pub mod modules;
-
-#[cfg(debug_assertions)]
-mod debug_probe;
+pub mod observer;
 #[cfg(test)]
 mod pc98_tests;
 mod ports;
+pub mod snapshot;
 mod timing;
 
 pub use cbus::{CbusAction, CbusDevice, CbusDeviceKind, CbusIoCtx, CbusSlotId, CbusSlotInfo};
 pub use chipset::pc98_sys::PC98_DEFAULT_DIPSW;
 pub use chipset::upd4990::{RtcClockSource, RtcDateTime};
 pub use cpu::CpuModel;
+pub use debug_probe::{DebugProbe, PROFILE_FRAMES};
 pub use machine_definition::{
     AudioVolumeConfig, Machine, MachineConfig, Pc98Config, Pc98FddImage, ResetKind,
 };
@@ -30,5 +31,19 @@ pub use modules::audio::{
     },
 };
 pub use modules::video::pc98_gdc::GdcTimingParams;
+pub use observer::{
+    DmaDirection, DmaTransferEvent, ExecutionLimit, ExecutionObserver, InstructionEvent,
+    InstructionPostEvent, IoAccessEvent, IoTarget, IrqDeliveredEvent, IrqEvent, MemoryAccessEvent,
+    NoopObserver, ObserverControl, RunOptions, RunResult, SoftwareIntEvent, StopReason,
+};
 pub use ports::PortsCalleeId;
+pub use snapshot::{
+    CbusSlotSnapshot, CbusSnapshot, CpuSnapshot, DescriptorTableSnapshot, DmacChannelSnapshot,
+    DmacSnapshot, EgcSnapshot, GdcSnapshot, GdcUnitSnapshot, GrcgSnapshot, IdeStatusSnapshot,
+    Mpu98iiStatusSnapshot, PicSnapshot, PicUnitSnapshot, PitChannelSnapshot, PitSnapshot,
+    PpiSnapshot, SasiStatusSnapshot, SegmentCacheSnapshot, Sound86StatusSnapshot, SysIoSnapshot,
+    SystemSnapshot, CBUS_KIND_CUSTOM, CBUS_KIND_EMPTY, CBUS_KIND_IDE, CBUS_KIND_MPU98II,
+    CBUS_KIND_SASI, CBUS_KIND_SOUND86, CPU_MODEL_I286, CPU_MODEL_V30, SNAPSHOT_CBUS_MAX_SLOTS,
+    SNAPSHOT_NONE_U8,
+};
 pub use timing::Timing;
