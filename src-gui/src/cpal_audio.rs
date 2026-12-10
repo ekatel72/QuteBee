@@ -243,7 +243,6 @@ mod tests {
         assert_eq!(out, [1.0, 2.0]);
         assert_eq!(ring.len(), 1);
 
-        // Wrap around write
         assert_eq!(ring.write(&[4.0, 5.0, 6.0, 7.0]), 3);
         assert_eq!(ring.len(), 4);
 

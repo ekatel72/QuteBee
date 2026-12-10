@@ -113,9 +113,7 @@ fn run_until_hlt(m: &mut Machine, max_frames: usize) {
     );
 }
 
-// =========================================================================
 // 1. CPU Identification & Architectural Differences vs V30
-// =========================================================================
 
 #[test]
 fn i286_reset_state_and_port42_id() {
@@ -203,9 +201,7 @@ fn i286_aad_aam_salc_and_smsw_sgdt_signatures() {
     assert_eq!(m.data_bus.read_segment_u8(0x1000, 0x0105), 0xFF);
 }
 
-// =========================================================================
 // 2. 6-Byte Prefetch Instruction Queue Tests
-// =========================================================================
 
 #[test]
 fn i286_prefetch_queue_self_modifying_code_boundary() {
@@ -280,9 +276,7 @@ fn i286_prefetch_queue_rep_stosb_measures_exact_6_bytes() {
     assert_eq!(m.cpu.regs[REG_DX], 6); // Exact Intel 80286 6-byte prefetch queue!
 }
 
-// =========================================================================
 // 3. Exceptions (#UD, #NM, #DE Fault IP)
-// =========================================================================
 
 #[test]
 fn i286_ud_and_nm_exceptions_push_fault_ip() {
@@ -323,10 +317,8 @@ fn i286_ud_and_nm_exceptions_push_fault_ip() {
     assert_eq!(m.cpu.regs[REG_BX], 7);
 }
 
-// =========================================================================
 // 4. Protected Mode: 24-bit Addressing, System Instructions, Limit #GP,
 //    Call Gate Privilege Switch, Task Switch, Triple Fault
-// =========================================================================
 
 #[test]
 fn i286_protected_mode_24bit_access_and_system_instructions() {

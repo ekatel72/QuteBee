@@ -25,28 +25,11 @@ const CLI_HINT: &str = "Use -c/--config <PATH> to specify the config file explic
 const CONFIG_HEADER_COMMENT: &str =
     "# QuteBee PC-9801VX configuration. Paths are relative to this config file.\n\n";
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct LegacyDiskConfig {
-    fd0: Option<String>,
-    fd1: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawAppConfig {
-    #[serde(default)]
-    disk: LegacyDiskConfig,
-    #[serde(default)]
-    machine: MachineConfig,
-    #[serde(default, alias = "sdl")]
-    ui: UiConfig,
-}
-
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 #[serde(default)]
 pub struct UiConfig {
     pub mouse_sensitivity: f32,
-    /// Optional external keymap TOML file path (relative to config.toml).
+    /// Optional external keymap TOML path (relative to `config.toml` or absolute).
     pub keymap_file: Option<String>,
     /// Inline keymap overrides (`pc98_key_id = ["HostKey", ...]`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -67,7 +50,7 @@ fn default_mouse_sensitivity() -> f32 {
     0.55
 }
 
-/// Serializable, editable application configuration tracked for dirty detection and saving.
+/// Serializable, editable application configuration (`[machine]` + `[ui]`).
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 #[serde(default)]
 pub struct EditableConfig {
@@ -101,8 +84,18 @@ fn normalize_opt_path(opt: &Option<String>) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn resolve_path_from_dir(base_dir: &Path, entry: &str) -> PathBuf {
+    let p = Path::new(entry);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        base_dir.join(p)
+    }
+}
+
 impl EditableConfig {
-    /// Produces a clean normalized copy with clamped bounds, rounded floats, and trimmed paths.
+    /// Returns a normalized copy with clamped bounds, rounded floats, trimmed paths,
+    /// and transient runtime byte buffers stripped.
     pub fn normalized(&self) -> Self {
         let mut out = self.clone();
         let clk = out.machine.normalized_clock();
@@ -137,7 +130,6 @@ impl EditableConfig {
             beep: round2_f32(vol.beep),
             midi: round2_f32(vol.midi),
         };
-        // Strip transient runtime byte buffers / resolved paths so clones/comparisons remain light.
         p.bios_data = None;
         p.itf_data = None;
         p.font_data = None;
@@ -259,8 +251,7 @@ impl EditableConfig {
         changed
     }
 
-    /// Returns `true` if switching from `running` to `self` requires restarting the machine
-    /// (as opposed to live-applicable parameters like clock, volumes, mouse sensitivity, FDDs).
+    /// Returns `true` if switching from `running` to `self` requires restarting the machine.
     pub fn requires_restart_vs(&self, running: &Self) -> bool {
         let a = self.normalized();
         let b = running.normalized();
@@ -308,6 +299,7 @@ impl EditableConfig {
     }
 }
 
+/// Handles `config.toml` discovery, atomic persistence, path resolution, and ROM/disk loading.
 pub struct ConfigStore {
     pub config_path: PathBuf,
     pub config_existed: bool,
@@ -344,7 +336,6 @@ impl ConfigStore {
             }
         }
 
-        // No config.toml found yet: open launcher with defaults targeting the first candidate.
         let default_path = candidates
             .into_iter()
             .next()
@@ -364,27 +355,13 @@ impl ConfigStore {
     pub fn read_editable(config_path: &Path) -> Result<EditableConfig> {
         let toml_str = fs::read_to_string(config_path)
             .with_context(|| format!("Failed to read config: {}", config_path.display()))?;
-        let mut raw: RawAppConfig = toml::from_str(&toml_str)
+        let parsed: EditableConfig = toml::from_str(&toml_str)
             .with_context(|| format!("Failed to parse config: {}", config_path.display()))?;
-
-        // Merge legacy [disk] fd0/fd1 into [machine.pc98]
-        if raw.machine.pc98.fd0.is_none() {
-            raw.machine.pc98.fd0 = raw.disk.fd0;
-        }
-        if raw.machine.pc98.fd1.is_none() {
-            raw.machine.pc98.fd1 = raw.disk.fd1;
-        }
-
-        Ok(EditableConfig {
-            machine: raw.machine,
-            ui: raw.ui,
-        }
-        .normalized())
+        Ok(parsed.normalized())
     }
 
     /// Atomically serializes `editable` to `config_path` via a temp file + rename.
-    /// When `config_path` already exists, preserves existing key order, blank lines,
-    /// section/inline comments, and hex byte array formatting via `toml_edit`.
+    /// Preserves existing key order, blank lines, comments, and hex array formatting via `toml_edit`.
     pub fn save_atomic(config_path: &Path, editable: &EditableConfig) -> Result<()> {
         let normalized = editable.normalized();
         let mut doc = match fs::read_to_string(config_path) {
@@ -408,14 +385,11 @@ impl ConfigStore {
         apply_editable_to_doc(&mut doc, &normalized);
         let content = doc.to_string();
 
-        let parent = config_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)
+        let parent = Self::config_base_dir(config_path);
+        fs::create_dir_all(&parent)
             .with_context(|| format!("Failed to create config directory: {}", parent.display()))?;
 
-        let tmp = generate_temp_path_in(parent, "config");
+        let tmp = generate_temp_path_in(&parent, "config");
         fs::write(&tmp, content)
             .with_context(|| format!("Failed to write temp config: {}", tmp.display()))?;
         fs::rename(&tmp, config_path).with_context(|| {
@@ -426,7 +400,7 @@ impl ConfigStore {
         Ok(())
     }
 
-    /// Loads ROM binaries, rhythm WAVs, and initial FDD images referenced by `editable`.
+    /// Loads ROM binaries, rhythm WAVs, initial FDD/HDD images, and SF2 path referenced by `editable`.
     pub fn materialize_machine_config(
         config_path: &Path,
         editable: &EditableConfig,
@@ -450,12 +424,7 @@ impl ConfigStore {
 
     /// Resolves a config path entry (`bios_rom`, `fd0`, etc.) relative to `config_path`.
     pub fn resolve_entry_path(config_path: &Path, entry: &str) -> PathBuf {
-        let p = Path::new(entry);
-        if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            Self::config_base_dir(config_path).join(p)
-        }
+        resolve_path_from_dir(&Self::config_base_dir(config_path), entry)
     }
 
     /// Formats a picked host file path for storage in `config.toml`:
@@ -485,11 +454,7 @@ impl ConfigStore {
             let filename = rel.ok_or_else(|| {
                 anyhow::anyhow!("machine.pc98.{label} must be specified in config.toml")
             })?;
-            let path = if Path::new(filename).is_absolute() {
-                PathBuf::from(filename)
-            } else {
-                base_dir.join(filename)
-            };
+            let path = resolve_path_from_dir(base_dir, filename);
             if !path.exists() {
                 bail!("PC-98 {label} file not found: {}", path.display());
             }
@@ -541,19 +506,13 @@ impl ConfigStore {
             None
         };
 
-        // Auto-discover OPNA rhythm WAV files (`2608_*.wav`) next to sound_rom (or bios_rom)
+        // Auto-discover OPNA rhythm WAV files (`2608_*.wav`) next to sound_rom (or bios_rom).
         let rhythm_search_dir = machine
             .pc98
             .sound_rom
             .as_ref()
             .or(machine.pc98.bios_rom.as_ref())
-            .map(|rel| {
-                if Path::new(rel).is_absolute() {
-                    PathBuf::from(rel)
-                } else {
-                    base_dir.join(rel)
-                }
-            })
+            .map(|rel| resolve_path_from_dir(base_dir, rel))
             .and_then(|p| p.parent().map(|d| d.to_path_buf()));
 
         let mut rhythm_wavs: [Option<Vec<u8>>; 6] = [None, None, None, None, None, None];
@@ -595,11 +554,7 @@ impl ConfigStore {
             let Some(filename) = rel else {
                 return Ok(None);
             };
-            let path = if Path::new(filename).is_absolute() {
-                PathBuf::from(filename)
-            } else {
-                base_dir.join(filename)
-            };
+            let path = resolve_path_from_dir(base_dir, filename);
             if !path.exists() {
                 bail!("PC-98 FDD image not found: {}", path.display());
             }
@@ -627,11 +582,7 @@ impl ConfigStore {
             let Some(filename) = rel else {
                 return Ok(None);
             };
-            let path = if Path::new(filename).is_absolute() {
-                PathBuf::from(filename)
-            } else {
-                base_dir.join(filename)
-            };
+            let path = resolve_path_from_dir(base_dir, filename);
             if !path.is_file() {
                 bail!("PC-98 {label} image not found: {}", path.display());
             }
@@ -657,30 +608,23 @@ impl ConfigStore {
     }
 
     fn resolve_pc98_midi_sf2(base_dir: &Path, machine: &mut MachineConfig) {
-        machine.pc98.midi_sf2_path = machine.pc98.midi_sf2.as_ref().map(|entry| {
-            let p = Path::new(entry);
-            if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                base_dir.join(p)
-            }
-        });
+        machine.pc98.midi_sf2_path = machine
+            .pc98
+            .midi_sf2
+            .as_ref()
+            .map(|entry| resolve_path_from_dir(base_dir, entry));
     }
 
     fn config_search_paths() -> Vec<PathBuf> {
         let mut candidates = Vec::new();
-
-        // 1. Current working directory (cargo run, portable layout).
         if let Ok(cwd) = std::env::current_dir() {
             candidates.push(cwd.join(CONFIG_FILE_NAME));
         }
-        // 2. Same directory as the executable (portable layout).
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
                 candidates.push(dir.join(CONFIG_FILE_NAME));
             }
         }
-        // 3. OS standard config dir.
         if let Some(dir) = ProjectDirs::from(
             APP_DIRS_QUALIFIER,
             APP_DIRS_ORGANIZATION,
@@ -688,7 +632,6 @@ impl ConfigStore {
         ) {
             candidates.push(dir.config_dir().join(CONFIG_FILE_NAME));
         }
-
         candidates
     }
 }
@@ -703,8 +646,7 @@ fn ensure_subtable<'a>(parent: &'a mut Table, key: &str) -> &'a mut Table {
         .expect("subtable must exist")
 }
 
-/// Updates an existing key's value in place (keeping key position, leading comments,
-/// and inline trailing comments), or appends a new key at the end of `table`.
+/// Updates an existing key's value in place while preserving leading/trailing comments.
 fn set_value_preserving_decor(table: &mut Table, key: &str, mut new_val: Value) {
     if let Some(slot) = table.get_mut(key) {
         if let Some(existing_val) = slot.as_value() {
@@ -716,8 +658,7 @@ fn set_value_preserving_decor(table: &mut Table, key: &str, mut new_val: Value) 
     }
 }
 
-/// Removes `key` from `table` while rescuing any comment lines attached to `key`'s
-/// leading `leaf_decor` prefix so commented-out lines above `key` are not lost.
+/// Removes `key` from `table` while preserving any comment lines attached to its leading decor.
 fn remove_key_preserving_comments(table: &mut Table, key: &str) {
     let keys: Vec<String> = table.iter().map(|(k, _)| k.to_string()).collect();
     let Some(idx) = keys.iter().position(|k| k == key) else {
@@ -812,24 +753,9 @@ fn set_hex_u16(table: &mut Table, key: &str, val: u16) {
 }
 
 fn apply_editable_to_doc(doc: &mut DocumentMut, cfg: &EditableConfig) {
-    // Remove stale legacy [disk] fd0/fd1 entries if present so ejecting does not resurrect them.
-    if let Some(disk_tbl) = doc.get_mut("disk").and_then(Item::as_table_mut) {
-        remove_key_preserving_comments(disk_tbl, "fd0");
-        remove_key_preserving_comments(disk_tbl, "fd1");
-    }
-
-    // [machine]
     let machine_tbl = ensure_subtable(doc.as_table_mut(), "machine");
-    let clock_key = if machine_tbl.contains_key("clock_mhz") || !machine_tbl.contains_key("speed") {
-        "clock_mhz"
-    } else {
-        "speed"
-    };
-    set_value_preserving_decor(machine_tbl, clock_key, Value::from(cfg.machine.clock_mhz));
-    remove_key_preserving_comments(machine_tbl, "clock_min_mhz");
-    remove_key_preserving_comments(machine_tbl, "clock_max_mhz");
+    set_value_preserving_decor(machine_tbl, "clock_mhz", Value::from(cfg.machine.clock_mhz));
 
-    // [machine.pc98]
     let pc98 = &cfg.machine.pc98;
     let pc98_tbl = ensure_subtable(machine_tbl, "pc98");
     set_value_preserving_decor(pc98_tbl, "cpu", Value::from(pc98.cpu.config_str()));
@@ -882,7 +808,6 @@ fn apply_editable_to_doc(doc: &mut DocumentMut, cfg: &EditableConfig) {
     );
     set_opt_string(pc98_tbl, "midi_sf2", &pc98.midi_sf2);
 
-    // [machine.pc98.volume]
     let vol_tbl = ensure_subtable(pc98_tbl, "volume");
     set_value_preserving_decor(
         vol_tbl,
@@ -910,13 +835,7 @@ fn apply_editable_to_doc(doc: &mut DocumentMut, cfg: &EditableConfig) {
         Value::from(round2_f64(f64::from(pc98.volume.midi))),
     );
 
-    // [ui] (or preserve existing legacy [sdl] table if [ui] does not exist)
-    let ui_table_name = if doc.contains_key("ui") || !doc.contains_key("sdl") {
-        "ui"
-    } else {
-        "sdl"
-    };
-    let ui_tbl = ensure_subtable(doc.as_table_mut(), ui_table_name);
+    let ui_tbl = ensure_subtable(doc.as_table_mut(), "ui");
     set_value_preserving_decor(
         ui_tbl,
         "mouse_sensitivity",
@@ -951,29 +870,71 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_speed_alias_and_defaults_load() {
-        let tmp = generate_temp_path_in(&std::env::temp_dir(), "cfg_legacy");
+    fn canonical_schema_loads_defaults_and_ignores_removed_legacy_keys() {
+        let tmp = generate_temp_path_in(&std::env::temp_dir(), "cfg_canonical");
         let content = r#"
 [machine]
-speed = 12.0
-clock_min_mhz = 4.0
-clock_max_mhz = 20.0
+clock_mhz = 12.0
 
 [machine.pc98]
 bios_rom = "./roms/bios.rom"
 itf_rom = "./roms/itf.rom"
 dipsw = [0x3E, 0xE3, 0x7B]
+
+[ui]
+mouse_sensitivity = 0.80
 "#;
         fs::write(&tmp, content).unwrap();
         let loaded = ConfigStore::read_editable(&tmp).unwrap();
         let _ = fs::remove_file(&tmp);
 
         assert_eq!(loaded.machine.clock_mhz, 12.0);
+        assert_eq!(loaded.ui.mouse_sensitivity, 0.80);
         assert_eq!(
             loaded.machine.pc98.memsw,
             qutebee_core::emu_api::PC98_DEFAULT_MEMSW
         );
         assert_eq!(loaded.machine.pc98.volume, AudioVolumeConfig::default());
+
+        // Removed legacy keys (`[disk]`, `[sdl]`, `speed`) must not override canonical defaults.
+        let legacy_tmp = generate_temp_path_in(&std::env::temp_dir(), "cfg_removed_legacy");
+        let legacy_content = r#"
+[disk]
+fd0 = "./legacy.fdi"
+
+[machine]
+speed = 25.0
+
+[sdl]
+mouse_sensitivity = 1.50
+"#;
+        fs::write(&legacy_tmp, legacy_content).unwrap();
+        let loaded_legacy = ConfigStore::read_editable(&legacy_tmp).unwrap();
+        let _ = fs::remove_file(&legacy_tmp);
+
+        assert_eq!(
+            loaded_legacy.machine.clock_mhz,
+            qutebee_core::types::PC98_DEFAULT_SPEED
+        );
+        assert!(loaded_legacy.machine.pc98.fd0.is_none());
+        assert_eq!(
+            loaded_legacy.ui.mouse_sensitivity,
+            UiConfig::default().mouse_sensitivity
+        );
+    }
+
+    #[test]
+    fn resolve_entry_path_handles_relative_and_absolute_entries() {
+        let cfg_path = Path::new("/tmp/qutebee/config.toml");
+        assert_eq!(
+            ConfigStore::resolve_entry_path(cfg_path, "./roms/bios.rom"),
+            PathBuf::from("/tmp/qutebee/./roms/bios.rom")
+        );
+        let abs = std::env::temp_dir().join("bios.rom");
+        assert_eq!(
+            ConfigStore::resolve_entry_path(cfg_path, abs.to_str().unwrap()),
+            abs
+        );
     }
 
     #[test]
@@ -1021,8 +982,6 @@ dipsw = [0x3E, 0xE3, 0x7B]
 
 [machine]
 clock_mhz = 10.0 # inline clock comment
-clock_min_mhz = 4.0
-clock_max_mhz = 20.0
 
 [machine.pc98]
 # ROM section comment
@@ -1048,7 +1007,7 @@ mouse_sensitivity = 0.75
 
         let mut cfg = ConfigStore::read_editable(&tmp).unwrap();
         cfg.machine.clock_mhz = 16.0;
-        cfg.machine.pc98.fd0 = None; // eject fd0 -> must keep `# fd0 = ...` comments above
+        cfg.machine.pc98.fd0 = None;
         cfg.machine.pc98.fd1_write_protect = true;
         cfg.machine.pc98.dipsw[0] = 0x3F;
         cfg.ui.mouse_sensitivity = 0.85;
@@ -1058,7 +1017,6 @@ mouse_sensitivity = 0.75
         let reloaded = ConfigStore::read_editable(&tmp).unwrap();
         let _ = fs::remove_file(&tmp);
 
-        // Comments preserved
         assert!(saved.contains("# Top header comment"));
         assert!(saved.contains("# inline clock comment"));
         assert!(saved.contains("# ROM section comment"));
@@ -1067,19 +1025,11 @@ mouse_sensitivity = 0.75
         assert!(saved.contains("# fd0 = \"./bin98/games/alt_a.fdi\""));
         assert!(saved.contains("# UI comment"));
 
-        // Original key order preserved (sound_rom remained before bios_rom)
         assert!(saved.find("sound_rom").unwrap() < saved.find("bios_rom").unwrap());
-
-        // Hex format preserved for dipsw/memsw, obsolete min/max removed
         assert!(saved.contains("dipsw = [0x3F, 0xE3, 0x7B]"));
         assert!(saved.contains("memsw = [0x48, 0x05, 0x04, 0x00, 0x01, 0x00, 0x00, 0x6E]"));
-        assert!(!saved.contains("clock_min_mhz"));
-        assert!(!saved.contains("clock_max_mhz"));
-
-        // Clean float formatting (no f32->f64 noise like 0.8500000238418579)
         assert!(saved.contains("mouse_sensitivity = 0.85"));
 
-        // Roundtrip equality
         assert!(!reloaded.differs_from(&cfg));
         assert!(reloaded.machine.pc98.fd0.is_none());
         assert!(reloaded.machine.pc98.fd1_write_protect);
@@ -1107,8 +1057,8 @@ mouse_sensitivity = 0.75
         assert!(saved.contains("# keep me"));
         assert_eq!(reloaded.ui.keymap, cfg.ui.keymap);
         let eff = reloaded.effective_keymap(&tmp);
-        assert_eq!(eff.lookup_host_key(eframe::egui::Key::X), Some(0x29)); // PC-98 Z
-        assert_eq!(eff.lookup_host_key(eframe::egui::Key::Z), Some(0x2A)); // PC-98 X
+        assert_eq!(eff.lookup_host_key(eframe::egui::Key::X), Some(0x29));
+        assert_eq!(eff.lookup_host_key(eframe::egui::Key::Z), Some(0x2A));
     }
 
     #[test]
@@ -1169,7 +1119,7 @@ mouse_sensitivity = 0.75
         let tmp = generate_temp_path_in(&std::env::temp_dir(), "cfg_extmem");
         let mut cfg = EditableConfig::default();
         cfg.machine.pc98.cpu = qutebee_core::emu_api::CpuModel::I286;
-        cfg.machine.pc98.ext_mem_kb = 20_000; // exceeds 14.6MB -> clamped to 14_976
+        cfg.machine.pc98.ext_mem_kb = 20_000;
         cfg.machine.pc98.mem_hole_15m = true;
         ConfigStore::save_atomic(&tmp, &cfg).unwrap();
         let loaded = ConfigStore::read_editable(&tmp).unwrap();
@@ -1203,7 +1153,7 @@ mouse_sensitivity = 0.75
         assert!(summary.contains(&"Audio Volume Balance"));
         assert!(modified.requires_restart_vs(&base));
 
-        // Changing only midi_sf2 or volume.midi must NOT require restart (live hot-swap)
+        // Changing only midi_sf2 or volume.midi applies live without restart.
         let mut live_only = modified.clone();
         live_only.machine.pc98.midi_sf2 = Some("./bin98/sound_font2/2MBGMGSMT.sf2".to_string());
         live_only.machine.pc98.volume.midi = 0.65;

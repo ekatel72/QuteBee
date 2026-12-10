@@ -377,9 +377,7 @@ fn v30_repnc_and_repc_string_behavior() {
     assert_eq!(cpu.ip, 0x0062); // stopped immediately because CF==0
 }
 
-// =========================================================================
 // NEC V30 6-Byte Prefetch Instruction Queue Tests
-// =========================================================================
 
 #[test]
 fn v30_prefetch_queue_self_modifying_code_boundary() {

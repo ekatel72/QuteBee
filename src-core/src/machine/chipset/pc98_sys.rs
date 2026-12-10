@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
 // PC-9801 system control I/O (NMI, CPU control, DIPSW, NEC 0x0439/0x043D, ARTIC)
-// and minimal P3 stubs (GDC/KBD/RS-232C/FDC) so ITF POST advances cleanly.
+// and minimal RS-232C stub so ITF POST advances cleanly.
 // Behavior referenced from NP2 (`io/nmiio.c`, `cpuio.c`, `dipsw.c`, `necio.c`, `artic.c`).
 
 pub const PC98_DEFAULT_DIPSW: [u8; 3] = [0x3E, 0xE3, 0x7B];
@@ -326,7 +326,7 @@ impl Pc98Artic {
     pub fn write(&mut self, _portnum: u16, _value: u8) {}
 }
 
-/// P3/P4 Temporary Stub Group (To be replaced by actual modules at P5 FDC / P6 KBD).
+/// Minimal RS-232C (8251A) I/O stub (`0x30`/`0x32`).
 #[derive(Debug, Clone)]
 pub struct Pc98P3Stubs {
     rs232c_status: u8,

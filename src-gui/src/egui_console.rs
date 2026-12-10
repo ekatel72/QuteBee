@@ -57,6 +57,87 @@ fn convert_argb_to_rgba(fb: &FrameBuffer, dst: &mut [Color32]) {
     }
 }
 
+/// Translates a single `egui` physical/logical key transition into a PC-98 `EmuInputEvent`.
+/// When `allow_debug_keys` is `true`, unbound `F11` / `F12` fall back to `Debug1` / `Debug2`.
+pub fn translate_physical_key_event(
+    key: egui::Key,
+    physical_key: Option<egui::Key>,
+    pressed: bool,
+    keymap: &KeyMapConfig,
+    timestamp_ms: u64,
+    allow_debug_keys: bool,
+) -> Option<EmuInputEvent> {
+    let phys_key = physical_key.unwrap_or(key);
+    if let Some(make_code) = keymap.lookup_host_key(phys_key) {
+        let scan_code = if pressed { make_code } else { make_code | 0x80 };
+        return Some(EmuInputEvent {
+            kind: EmuInputKind::Key,
+            timestamp_ms,
+            fire_cycle: 0,
+            scan_code,
+            pressed,
+            x_rel: 0,
+            y_rel: 0,
+        });
+    }
+
+    if allow_debug_keys {
+        let debug_kind = match key {
+            egui::Key::F11 => Some(EmuInputKind::Debug1),
+            egui::Key::F12 => Some(EmuInputKind::Debug2),
+            _ => None,
+        };
+        if let Some(kind) = debug_kind {
+            return Some(EmuInputEvent {
+                kind,
+                timestamp_ms,
+                fire_cycle: 0,
+                scan_code: 0,
+                pressed,
+                x_rel: 0,
+                y_rel: 0,
+            });
+        }
+    }
+
+    None
+}
+
+/// Collects non-repeat physical key events from `ctx` and translates them using `keymap`.
+/// Shared between the main viewport (`EguiConsole`) and auxiliary viewports (e.g. Software Keyboard).
+pub fn collect_physical_key_events(
+    ctx: &egui::Context,
+    keymap: &KeyMapConfig,
+    timestamp_ms: u64,
+    allow_debug_keys: bool,
+) -> Vec<EmuInputEvent> {
+    let mut events = Vec::new();
+    ctx.input(|i| {
+        for event in &i.events {
+            if let egui::Event::Key {
+                key,
+                physical_key,
+                pressed,
+                repeat: false,
+                ..
+            } = event
+            {
+                if let Some(ev) = translate_physical_key_event(
+                    *key,
+                    *physical_key,
+                    *pressed,
+                    keymap,
+                    timestamp_ms,
+                    allow_debug_keys,
+                ) {
+                    events.push(ev);
+                }
+            }
+        }
+    });
+    events
+}
+
 pub struct EguiConsole {
     screen_texture: Option<TextureHandle>,
     screen_image: ColorImage,
@@ -272,35 +353,21 @@ impl EguiConsole {
 
     pub fn collect_events(&mut self, ctx: &egui::Context) -> Vec<EmuInputEvent> {
         let timestamp_ms = self.ticks_ms();
+        let mut events = collect_physical_key_events(ctx, self.keymap(), timestamp_ms, true);
 
-        let mut raw_keys: Vec<(egui::Key, Option<egui::Key>, bool)> = Vec::new();
         let mut raw_buttons: Vec<(Pos2, PointerButton, bool, egui::Modifiers)> = Vec::new();
         let mut raw_motion = Vec2::ZERO;
         let mut pointer_delta = Vec2::ZERO;
         ctx.input(|i| {
             for event in &i.events {
-                match event {
-                    egui::Event::Key {
-                        key,
-                        physical_key,
-                        pressed,
-                        repeat,
-                        ..
-                    } => {
-                        if *repeat {
-                            continue;
-                        }
-                        raw_keys.push((*key, *physical_key, *pressed));
-                    }
-                    egui::Event::PointerButton {
-                        pos,
-                        button,
-                        pressed,
-                        modifiers,
-                    } => {
-                        raw_buttons.push((*pos, *button, *pressed, *modifiers));
-                    }
-                    _ => {}
+                if let egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers,
+                } = event
+                {
+                    raw_buttons.push((*pos, *button, *pressed, *modifiers));
                 }
             }
             if let Some(motion) = i.pointer.motion() {
@@ -308,31 +375,6 @@ impl EguiConsole {
             }
             pointer_delta = i.pointer.delta();
         });
-
-        let mut events = Vec::new();
-        for (key, physical_key, pressed) in raw_keys {
-            let phys_key = physical_key.unwrap_or(key);
-            if let Some(make_code) = self.keymap.lookup_host_key(phys_key) {
-                let scan_code = if pressed { make_code } else { make_code | 0x80 };
-                events.push(Self::emu_event(
-                    EmuInputKind::Key,
-                    scan_code,
-                    pressed,
-                    timestamp_ms,
-                ));
-                continue;
-            }
-
-            // Fall back to F11/F12 debug hooks only when not custom-bound by the user.
-            let debug_kind = match key {
-                egui::Key::F11 => Some(EmuInputKind::Debug1),
-                egui::Key::F12 => Some(EmuInputKind::Debug2),
-                _ => None,
-            };
-            if let Some(kind) = debug_kind {
-                events.push(Self::emu_event(kind, 0, pressed, timestamp_ms));
-            }
-        }
 
         for (_pos, button, pressed, modifiers) in raw_buttons {
             if self.grabbed {
@@ -531,6 +573,10 @@ impl EguiConsole {
 
     pub fn set_keymap(&mut self, keymap: KeyMapConfig) {
         self.keymap = keymap;
+    }
+
+    pub fn keymap(&self) -> &KeyMapConfig {
+        &self.keymap
     }
 
     fn size_text(&self) -> String {
@@ -736,5 +782,49 @@ impl EguiConsole {
             ),
             _ => format!("{title}: [{state}]"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn translate_physical_key_maps_make_break_and_debug_fallback() {
+        let map = KeyMapConfig::default_pc98();
+
+        // 'A' -> PC-98 make 0x1D, break 0x9D
+        let make =
+            translate_physical_key_event(egui::Key::A, Some(egui::Key::A), true, &map, 123, true)
+                .unwrap();
+        assert_eq!(make.kind, EmuInputKind::Key);
+        assert_eq!(make.scan_code, 0x1D);
+        assert!(make.pressed);
+        assert_eq!(make.timestamp_ms, 123);
+
+        let brk =
+            translate_physical_key_event(egui::Key::A, Some(egui::Key::A), false, &map, 125, true)
+                .unwrap();
+        assert_eq!(brk.kind, EmuInputKind::Key);
+        assert_eq!(brk.scan_code, 0x9D);
+        assert!(!brk.pressed);
+
+        // Unbound F12 -> Debug2 only when allow_debug_keys == true
+        let dbg_on =
+            translate_physical_key_event(egui::Key::F12, None, true, &map, 200, true).unwrap();
+        assert_eq!(dbg_on.kind, EmuInputKind::Debug2);
+        assert!(
+            translate_physical_key_event(egui::Key::F12, None, true, &map, 200, false).is_none()
+        );
+    }
+
+    #[test]
+    fn custom_f12_binding_overrides_debug_fallback() {
+        let mut map = KeyMapConfig::default_pc98();
+        let _ = map.assign_primary("help", egui::Key::F12, false);
+
+        let ev = translate_physical_key_event(egui::Key::F12, None, true, &map, 50, true).unwrap();
+        assert_eq!(ev.kind, EmuInputKind::Key);
+        assert_eq!(ev.scan_code, 0x3F);
     }
 }

@@ -136,10 +136,6 @@ pub struct OpnaTimerAction {
     pub clear_irq: bool,
 }
 
-// ============================================================================
-// FM Synthesizer (OpnGen)
-// ============================================================================
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
 enum EnvMode {
@@ -808,7 +804,6 @@ impl OpnGen {
         let mut fb4: i32 = 0;
         let mut ch_out: i32 = 0;
 
-        // SLOT 1 (OP1)
         let env0 = Self::step_slot_env(tables, &mut ch.slot[0], &mut playing, 0x01, pm, am);
         if env0 >= 0 {
             let op1 = if ch.feedback != 0 {
@@ -832,7 +827,6 @@ impl OpnGen {
             }
         }
 
-        // SLOT 2 (OP2)
         let env1 = Self::step_slot_env(tables, &mut ch.slot[1], &mut playing, 0x02, pm, am);
         if env1 >= 0 {
             let op2 = Self::slot_out(tables, env1, ch.slot[1].freq_cnt.wrapping_add(fb2));
@@ -843,7 +837,6 @@ impl OpnGen {
             }
         }
 
-        // SLOT 3 (OP3)
         let env2 = Self::step_slot_env(tables, &mut ch.slot[2], &mut playing, 0x04, pm, am);
         if env2 >= 0 {
             let op3 = Self::slot_out(tables, env2, ch.slot[2].freq_cnt.wrapping_add(fb3));
@@ -853,7 +846,6 @@ impl OpnGen {
             }
         }
 
-        // SLOT 4 (OP4)
         let env3 = Self::step_slot_env(tables, &mut ch.slot[3], &mut playing, 0x08, pm, am);
         if env3 >= 0 {
             let op4 = Self::slot_out(tables, env3, ch.slot[3].freq_cnt.wrapping_add(fb4));
@@ -935,10 +927,6 @@ impl OpnGen {
         }
     }
 }
-
-// ============================================================================
-// SSG / PSG Synthesizer (PsgGen)
-// ============================================================================
 
 #[derive(Debug, Clone, Default)]
 struct PsgTone {
@@ -1192,10 +1180,6 @@ impl PsgGen {
     }
 }
 
-// ============================================================================
-// Rhythm 6ch WAV Sampler (RhythmGen)
-// ============================================================================
-
 #[derive(Debug, Clone, Default)]
 struct RhythmTrack {
     samples: Vec<i16>,
@@ -1434,10 +1418,6 @@ pub fn decode_wav_mono_i16(bytes: &[u8], target_rate: u32) -> Option<Vec<i16>> {
     }
     Some(resampled)
 }
-
-// ============================================================================
-// Delta-T ADPCM 256KB Synthesizer (AdpcmGen)
-// ============================================================================
 
 #[derive(Debug, Clone)]
 pub struct AdpcmGen {
@@ -1807,10 +1787,6 @@ impl AdpcmGen {
         self.remain = remain;
     }
 }
-
-// ============================================================================
-// Top-level YM2608 (OPNA) Chip Controller (Pc98Opna)
-// ============================================================================
 
 #[derive(Debug, Clone)]
 pub struct Pc98Opna {

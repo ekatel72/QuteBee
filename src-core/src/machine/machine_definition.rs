@@ -184,9 +184,7 @@ impl Default for Pc98Config {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct MachineConfig {
-    /// Emulated CPU clock in MHz (accepts legacy `speed` key in `config.toml`).
-    /// Clamped to fixed `[PC98_CLOCK_MIN_MHZ, PC98_CLOCK_MAX_MHZ]`.
-    #[serde(alias = "speed")]
+    /// Emulated CPU clock in MHz, clamped to `[PC98_CLOCK_MIN_MHZ, PC98_CLOCK_MAX_MHZ]`.
     pub clock_mhz: f64,
     pub pc98: Pc98Config,
 }

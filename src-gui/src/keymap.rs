@@ -43,7 +43,7 @@ pub struct Pc98KeyDef {
 /// Complete NEC PC-9801VX key catalog (make scan codes `0x00..=0x74`).
 /// Referenced from NEC PC-9800 Technical Data Book, NP2 (`sdlkbd.c`), and MAME (`pc98_kbd.cpp`).
 pub const PC98_KEY_CATALOG: &[Pc98KeyDef] = &[
-    // --- Main typing block ---
+    // Main typing block
     Pc98KeyDef {
         id: "esc",
         scan_code: 0x00,
@@ -374,7 +374,7 @@ pub const PC98_KEY_CATALOG: &[Pc98KeyDef] = &[
         label: "NFER (無変換)",
         category: Pc98KeyCategory::Main,
     },
-    // --- Function & system keys ---
+    // Function & system keys
     Pc98KeyDef {
         id: "stop",
         scan_code: 0x60,
@@ -477,7 +477,7 @@ pub const PC98_KEY_CATALOG: &[Pc98KeyDef] = &[
         label: "vf.5",
         category: Pc98KeyCategory::Function,
     },
-    // --- Edit & cursor keys ---
+    // Edit & cursor keys
     Pc98KeyDef {
         id: "roll_up",
         scan_code: 0x36,
@@ -538,7 +538,7 @@ pub const PC98_KEY_CATALOG: &[Pc98KeyDef] = &[
         label: "HELP",
         category: Pc98KeyCategory::EditCursor,
     },
-    // --- Tenkey (numeric keypad) ---
+    // Tenkey (numeric keypad)
     Pc98KeyDef {
         id: "kp_minus",
         scan_code: 0x40,
@@ -641,7 +641,7 @@ pub const PC98_KEY_CATALOG: &[Pc98KeyDef] = &[
         label: "Tenkey .",
         category: Pc98KeyCategory::Tenkey,
     },
-    // --- Modifiers ---
+    // Modifiers
     Pc98KeyDef {
         id: "shift",
         scan_code: 0x70,
@@ -749,7 +749,7 @@ impl Default for KeyMapConfig {
 }
 
 impl KeyMapConfig {
-    /// Builds the built-in default PC-9801VX host key mapping (matching the original fixed table).
+    /// Builds the built-in default PC-9801VX host key mapping.
     pub fn default_pc98() -> Self {
         let mut bindings = BTreeMap::new();
         for def in PC98_KEY_CATALOG {

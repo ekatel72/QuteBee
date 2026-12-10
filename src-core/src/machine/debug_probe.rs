@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
 // Live state snapshot + short-window profiler implemented as an `ExecutionObserver`.
-// Available in both debug and release builds (used by F12 hotkey and P23 diagnostics).
+// Available in both debug and release builds (used by F12 hotkey and diagnostic export).
 
 use super::{
     cpu::{Cpu, REG_CS, REG_SP, REG_SS},

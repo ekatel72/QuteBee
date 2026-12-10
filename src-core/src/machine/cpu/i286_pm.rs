@@ -26,10 +26,6 @@ pub(super) enum TaskSwitchKind {
 }
 
 impl Cpu {
-    // =========================================================================
-    // Prefetch Queue & Code Fetch
-    // =========================================================================
-
     #[inline]
     pub fn flush_prefetch(&mut self) {
         self.prefetch.flush();
@@ -101,10 +97,6 @@ impl Cpu {
         let hi = self.fetch_code_u8(databus) as u16;
         lo | (hi << 8)
     }
-
-    // =========================================================================
-    // Segmented Memory Access (Real Mode & Protected Mode)
-    // =========================================================================
 
     #[inline]
     fn seg_fault(seg_id: usize) -> CpuFault {
@@ -257,10 +249,6 @@ impl Cpu {
         }
     }
 
-    // =========================================================================
-    // Privilege Checks (CPL / IOPL)
-    // =========================================================================
-
     #[inline]
     pub(super) fn check_cpl0(&mut self, databus: &mut DataBus) -> bool {
         if self.is_protected_mode() && self.cpl != 0 {
@@ -278,10 +266,6 @@ impl Cpu {
         }
         true
     }
-
-    // =========================================================================
-    // Physical Descriptor Table Helpers (GDT / LDT / IDT)
-    // =========================================================================
 
     #[inline]
     fn read_phys_u16(databus: &mut DataBus, phys: u32) -> u16 {
@@ -343,10 +327,6 @@ impl Cpu {
         }
     }
 
-    // =========================================================================
-    // Segment Register Loading (DS / ES / SS)
-    // =========================================================================
-
     /// Loads `DS`, `ES`, or `SS` (NOT `CS`). Updates both selector and hidden descriptor cache.
     pub(super) fn load_data_or_stack_seg(
         &mut self,
@@ -397,7 +377,6 @@ impl Cpu {
             return true;
         }
 
-        // DS or ES
         if is_null {
             self.seg_regs[seg_id] = selector;
             self.seg_cache[seg_id] = SegmentCache::invalid();
@@ -501,10 +480,6 @@ impl Cpu {
         Self::write_phys_u16(databus, phys, val);
         Ok(())
     }
-
-    // =========================================================================
-    // Far Control Transfers: JMP FAR / CALL FAR / RETF / IRET
-    // =========================================================================
 
     pub(super) fn far_jmp(&mut self, databus: &mut DataBus, new_cs: u16, new_ip: u16) {
         if self.faulted {
@@ -1102,10 +1077,6 @@ impl Cpu {
         }
     }
 
-    // =========================================================================
-    // Interrupts, Exceptions, Double Fault (#DF), and Triple Fault (Shutdown)
-    // =========================================================================
-
     /// Raises an 80286 fault: rewinds `IP` to `first_ip`, rolls back `SP` to `fault_restore_sp`,
     /// marks `faulted = true`, and delivers the exception vector (with `#DF` / Triple Fault handling).
     pub(crate) fn raise_fault(&mut self, databus: &mut DataBus, fault: CpuFault) {
@@ -1344,10 +1315,6 @@ impl Cpu {
         Ok(())
     }
 
-    // =========================================================================
-    // 80286 Task Switching (44-byte TSS)
-    // =========================================================================
-
     pub(super) fn task_switch(
         &mut self,
         databus: &mut DataBus,
@@ -1467,10 +1434,8 @@ impl Cpu {
             self.ldtr_cache = ldt_desc.to_cache();
         }
 
-        // Load FLAGS (full privilege in task switch)
         self.parse_flags_word_pm(new_flags, 0, 3);
 
-        // Load CS & CPL
         if (new_cs & 0xFFFC) == 0 {
             return Err(CpuFault::ts(0));
         }
@@ -1501,13 +1466,11 @@ impl Cpu {
         self.seg_cache[REG_CS] = cs_desc.to_cache();
         self.ip = new_ip;
 
-        // Load SS
         let mut ss_desc = self.validate_inner_ss(databus, new_ss, new_cpl)?;
         Self::mark_descriptor_accessed(databus, &mut ss_desc);
         self.seg_regs[REG_SS] = new_ss;
         self.seg_cache[REG_SS] = ss_desc.to_cache();
 
-        // Load DS and ES
         for &(seg_id, sel) in &[(REG_DS, new_ds), (REG_ES, new_es)] {
             if (sel & 0xFFFC) == 0 {
                 self.seg_regs[seg_id] = sel;
@@ -1544,10 +1507,6 @@ impl Cpu {
         self.add_cycles(167);
         Ok(())
     }
-
-    // =========================================================================
-    // 80286 Undocumented Instruction: LOADALL (0x0F 0x05)
-    // =========================================================================
 
     /// Executes Intel 80286 `LOADALL` (`0F 05`), loading full architectural state
     /// including hidden 24-bit descriptor caches from physical memory `0x000800..=0x000865`.
@@ -1627,7 +1586,6 @@ impl Cpu {
         self.add_cycles(195);
     }
 
-    /// Helper: returns true if `MSW.PE == 1` on 80286.
     #[inline]
     pub fn is_protected_mode(&self) -> bool {
         self.cpu_model == CpuModel::I286 && (self.msw & MSW_PE) != 0

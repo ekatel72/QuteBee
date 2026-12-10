@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// PC-9801 Video subsystem (P4: Text screen renderer + GDC + CRTC + CG-ROM,
+// PC-9801 Video subsystem (text/graphics renderer, GDC, GRCG, EGC, CRTC, CG-ROM).
 // Rendering behavior referenced from NP2 (`vram/maketext.c`, `vram/makegrph.c`, `vram/scrndraw.c`).
 
 use super::{

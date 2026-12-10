@@ -35,7 +35,6 @@ impl CbusSlotId {
     pub const SOUND86: Self = Self(0);
     pub const SASI: Self = Self(1);
     pub const IDE: Self = Self(2);
-    /// Reserved for P19 (MPU-PC98II MIDI board).
     pub const MPU98II: Self = Self(3);
     pub const CUSTOM_BASE: u8 = 4;
 
@@ -654,11 +653,10 @@ impl CbusManager {
         }
     }
 
-    /// Builds a structured overview of all logical C-Bus slots (for diagnostics and P22 snapshots).
+    /// Builds a structured overview of all logical C-Bus slots (for diagnostics and snapshots).
     pub fn slot_infos(&self, mem_map: &MemoryMap) -> Vec<CbusSlotInfo> {
         let mut out = Vec::new();
 
-        // Slot 0: Sound86
         let mut s86_ports = Vec::new();
         if self.sound86_enabled {
             s86_ports.extend_from_slice(Pc98Sound86::OPNA_PORTS);
@@ -675,7 +673,6 @@ impl CbusManager {
             ext_rom: mem_map.ext_rom_range_for_slot(CbusSlotId::SOUND86),
         });
 
-        // Slot 1: SASI
         let mut sasi_ports = Pc98Sasi::PC98_PORTS.to_vec();
         sasi_ports.push(SASI_BIOS_TRAP_PORT);
         out.push(CbusSlotInfo {
@@ -689,7 +686,6 @@ impl CbusManager {
             ext_rom: mem_map.ext_rom_range_for_slot(CbusSlotId::SASI),
         });
 
-        // Slot 2: IDE
         out.push(CbusSlotInfo {
             slot: CbusSlotId::IDE,
             kind: CbusDeviceKind::Ide,
@@ -701,7 +697,6 @@ impl CbusManager {
             ext_rom: mem_map.ext_rom_range_for_slot(CbusSlotId::IDE),
         });
 
-        // Slot 3: MPU-PC98II
         let mpu_ports = if self.mpu98ii_enabled {
             self.mpu98ii.io_ports().to_vec()
         } else {
@@ -718,7 +713,6 @@ impl CbusManager {
             ext_rom: None,
         });
 
-        // Slots 4..8: Custom devices
         for (idx, maybe_dev) in self.custom_slots.iter().enumerate() {
             if let Some(dev) = maybe_dev {
                 let slot = CbusSlotId(CbusSlotId::CUSTOM_BASE + idx as u8);

@@ -55,10 +55,6 @@ impl EmuCore {
             .map_err(|e| format!("reset error: {e}"))
     }
 
-    // =========================================================================
-    // Deterministic External Input Injection
-    // =========================================================================
-
     pub fn push_input_event(&mut self, evt: EmuInputEvent) {
         self.pending_inputs.push_back(evt);
     }
@@ -86,10 +82,6 @@ impl EmuCore {
     pub fn clear_pending_inputs(&mut self) {
         self.pending_inputs.clear();
     }
-
-    // =========================================================================
-    // Fine-Grained Execution Control & Observation Hooks
-    // =========================================================================
 
     pub fn step_instruction(&mut self) -> RunResult {
         self.inner
@@ -141,14 +133,10 @@ impl EmuCore {
         self.inner.run_frame_with_observer(input_events, observer)
     }
 
-    /// Backward-compatible wrapper around `run_frame`.
+    /// Convenience wrapper around `run_frame` that discards `RunResult`.
     pub fn execute_frame_with_events(&mut self, input_events: &mut VecDeque<EmuInputEvent>) {
         let _ = self.run_frame(input_events);
     }
-
-    // =========================================================================
-    // FrameOutput Contract (GUI & Headless Capture Boundary)
-    // =========================================================================
 
     /// Executes one frame and packages all GUI/analysis outputs into a single `FrameOutput`.
     pub fn run_frame_output(
@@ -219,10 +207,6 @@ impl EmuCore {
         }
     }
 
-    // =========================================================================
-    // Structured POD Snapshot, Side-Effect-Free Memory & UTF-8 Text Screen API
-    // =========================================================================
-
     pub fn snapshot(&self) -> SystemSnapshot {
         self.inner.snapshot()
     }
@@ -265,10 +249,6 @@ impl EmuCore {
         self.inner.read_text_screen_lines(include_when_display_off)
     }
 
-    // =========================================================================
-    // Diagnostics / Debug Probe (Available in Both Debug & Release Builds)
-    // =========================================================================
-
     pub fn start_debug_probe(&mut self, frames: u32, write_to_file: bool) {
         self.inner.start_debug_probe(frames, write_to_file);
     }
@@ -281,11 +261,6 @@ impl EmuCore {
         self.inner.debug_devices_summary()
     }
 
-    // =========================================================================
-    // Existing Rendering / Disk / Config / Audio APIs
-    // =========================================================================
-
-    /// Render the current screen and return a framebuffer.
     pub fn render_screen(&mut self) -> FrameBuffer {
         self.inner.data_bus.render_screen();
         let (pixels, stride, width, height) = self.inner.data_bus.texture_data();

@@ -249,7 +249,7 @@ impl Machine {
         res
     }
 
-    /// Backward-compatible alias for `run_frame`.
+    /// Convenience wrapper around `run_frame` that discards `RunResult`.
     pub fn execute_frame(&mut self, input_events: &mut VecDeque<EmuInputEvent>) {
         let _ = self.run_frame(input_events);
     }
