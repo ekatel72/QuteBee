@@ -3,11 +3,14 @@
 use super::{SettingsDialogTarget, SettingsUiState};
 use crate::color_map::{INACTIVE_HINT_GRAY, RESTART_REQUIRED_WARNING, STATUS_ERROR, STATUS_OK};
 use crate::config::{ConfigStore, EditableConfig};
+use crate::i18n::{
+    fmt_mpu_irq_label, fmt_mpu_port_label, fmt_not_found, fmt_sf2_invalid, fmt_sf2_ok,
+    fmt_sound86_irq_label, texts, UiLanguage,
+};
 use eframe::egui;
 use qutebee_core::emu_api::{probe_sf2_file, AudioVolumeConfig};
 use qutebee_core::types::{
-    normalize_mpu98ii_irq, normalize_mpu98ii_port, PC98_MPU98II_DEFAULT_IRQ,
-    PC98_MPU98II_DEFAULT_PORT, PC98_MPU98II_IRQS, PC98_MPU98II_PORTS,
+    normalize_mpu98ii_irq, normalize_mpu98ii_port, PC98_MPU98II_IRQS, PC98_MPU98II_PORTS,
 };
 use std::path::Path;
 
@@ -22,14 +25,17 @@ impl SettingsUiState {
         cfg: &mut EditableConfig,
         is_running: bool,
     ) {
+        let lang = cfg.ui.language;
+        let tr = texts(lang);
+
         ui.horizontal(|ui| {
-            ui.heading("Volume Balance");
-            if ui.button("Reset (100%)").clicked() {
+            ui.heading(tr.snd_vol_heading);
+            if ui.button(tr.snd_vol_reset).clicked() {
                 cfg.machine.pc98.volume = AudioVolumeConfig::default();
             }
         });
         if is_running {
-            ui.small("Volume sliders take effect immediately on Apply.");
+            ui.small(tr.snd_vol_live_hint);
         }
         ui.add_space(4.0);
 
@@ -37,155 +43,118 @@ impl SettingsUiState {
             .num_columns(2)
             .spacing([12.0, 6.0])
             .show(ui, |ui| {
-                Self::draw_volume_row(ui, "Master:", &mut cfg.machine.pc98.volume.master);
-                Self::draw_volume_row(
-                    ui,
-                    "FM / SSG / Rhythm (OPNA):",
-                    &mut cfg.machine.pc98.volume.opna,
-                );
-                Self::draw_volume_row(ui, "86PCM (FIFO PCM):", &mut cfg.machine.pc98.volume.pcm86);
-                Self::draw_volume_row(ui, "MIDI (SF2 Synth):", &mut cfg.machine.pc98.volume.midi);
-                Self::draw_volume_row(ui, "PC-98 BEEP:", &mut cfg.machine.pc98.volume.beep);
+                Self::draw_volume_row(ui, tr.snd_vol_master, &mut cfg.machine.pc98.volume.master);
+                Self::draw_volume_row(ui, tr.snd_vol_opna, &mut cfg.machine.pc98.volume.opna);
+                Self::draw_volume_row(ui, tr.snd_vol_pcm86, &mut cfg.machine.pc98.volume.pcm86);
+                Self::draw_volume_row(ui, tr.snd_vol_midi, &mut cfg.machine.pc98.volume.midi);
+                Self::draw_volume_row(ui, tr.snd_vol_beep, &mut cfg.machine.pc98.volume.beep);
             });
 
         ui.add_space(12.0);
         ui.separator();
-        ui.heading("PC-9801-86 Sound Board (YM2608 OPNA + 86PCM)");
+        ui.heading(tr.snd_86_heading);
         if is_running {
-            ui.colored_label(
-                RESTART_REQUIRED_WARNING,
-                "Changing Sound86 enable/IRQ/ADPCM requires restarting the emulator ('Apply & Restart').",
-            );
+            ui.colored_label(RESTART_REQUIRED_WARNING, tr.snd_86_restart_warn);
         }
         ui.add_space(4.0);
 
-        ui.checkbox(
-            &mut cfg.machine.pc98.enable_sound86,
-            "Enable PC-9801-86 Sound Board",
-        );
+        ui.checkbox(&mut cfg.machine.pc98.enable_sound86, tr.snd_86_enable);
 
         ui.add_enabled_ui(cfg.machine.pc98.enable_sound86, |ui| {
             ui.horizontal(|ui| {
-                ui.label("Sound86 IRQ:");
+                ui.label(tr.snd_86_irq);
                 let current_irq = cfg.machine.pc98.sound86_irq;
                 egui::ComboBox::from_id_salt("sound86_irq_combo")
-                    .selected_text(format!(
-                        "IRQ {current_irq}{}",
-                        if current_irq == 12 { " (Default)" } else { "" }
-                    ))
+                    .selected_text(fmt_sound86_irq_label(lang, current_irq))
                     .show_ui(ui, |ui| {
                         for &irq in SOUND86_IRQS {
-                            let label = if irq == 12 {
-                                "IRQ 12 (Default)".to_string()
-                            } else {
-                                format!("IRQ {irq}")
-                            };
-                            ui.selectable_value(&mut cfg.machine.pc98.sound86_irq, irq, label);
+                            ui.selectable_value(
+                                &mut cfg.machine.pc98.sound86_irq,
+                                irq,
+                                fmt_sound86_irq_label(lang, irq),
+                            );
                         }
                     });
             });
 
-            ui.checkbox(
-                &mut cfg.machine.pc98.sound86_adpcm,
-                "Enable OPNA ADPCM (256KB RAM)",
-            );
+            ui.checkbox(&mut cfg.machine.pc98.sound86_adpcm, tr.snd_86_adpcm);
         });
 
         ui.add_space(12.0);
         ui.separator();
-        ui.heading("Roland MPU-PC98II MIDI & SoundFont 2 (GM / GS / XG)");
+        ui.heading(tr.snd_mpu_heading);
         if is_running {
-            ui.colored_label(
-                RESTART_REQUIRED_WARNING,
-                "Changing MPU-PC98II enable/port/IRQ requires restarting ('Apply & Restart'). \
-                 Changing the SoundFont (.sf2) file applies live without restart.",
-            );
+            ui.colored_label(RESTART_REQUIRED_WARNING, tr.snd_mpu_restart_warn);
         }
         ui.add_space(4.0);
 
-        ui.checkbox(
-            &mut cfg.machine.pc98.enable_mpu98ii,
-            "Enable MPU-PC98II MIDI Board (C-Bus Slot 3)",
-        );
+        ui.checkbox(&mut cfg.machine.pc98.enable_mpu98ii, tr.snd_mpu_enable);
 
         cfg.machine.pc98.mpu98ii_port = normalize_mpu98ii_port(cfg.machine.pc98.mpu98ii_port);
         cfg.machine.pc98.mpu98ii_irq = normalize_mpu98ii_irq(cfg.machine.pc98.mpu98ii_irq);
 
         ui.add_enabled_ui(cfg.machine.pc98.enable_mpu98ii, |ui| {
-            ui.horizontal(|ui| {
-                ui.label("Base I/O Port:");
+            ui.horizontal_wrapped(|ui| {
+                ui.label(tr.snd_mpu_port);
                 let cur_port = cfg.machine.pc98.mpu98ii_port;
                 egui::ComboBox::from_id_salt("mpu98ii_port_combo")
-                    .selected_text(format!(
-                        "0x{cur_port:04X} / 0x{:04X}{}",
-                        cur_port.wrapping_add(2),
-                        if cur_port == PC98_MPU98II_DEFAULT_PORT {
-                            " (Default)"
-                        } else {
-                            ""
-                        }
-                    ))
+                    .selected_text(fmt_mpu_port_label(lang, cur_port))
                     .show_ui(ui, |ui| {
                         for &port in PC98_MPU98II_PORTS {
-                            let label = if port == PC98_MPU98II_DEFAULT_PORT {
-                                format!("0x{port:04X} / 0x{:04X} (Default)", port.wrapping_add(2))
-                            } else {
-                                format!("0x{port:04X} / 0x{:04X}", port.wrapping_add(2))
-                            };
-                            ui.selectable_value(&mut cfg.machine.pc98.mpu98ii_port, port, label);
+                            ui.selectable_value(
+                                &mut cfg.machine.pc98.mpu98ii_port,
+                                port,
+                                fmt_mpu_port_label(lang, port),
+                            );
                         }
                     });
 
                 ui.add_space(12.0);
-                ui.label("MPU IRQ:");
+                ui.label(tr.snd_mpu_irq);
                 let cur_irq = cfg.machine.pc98.mpu98ii_irq;
                 egui::ComboBox::from_id_salt("mpu98ii_irq_combo")
-                    .selected_text(format!(
-                        "IRQ {cur_irq}{}",
-                        if cur_irq == PC98_MPU98II_DEFAULT_IRQ {
-                            " (Default)"
-                        } else {
-                            ""
-                        }
-                    ))
+                    .selected_text(fmt_mpu_irq_label(lang, cur_irq))
                     .show_ui(ui, |ui| {
                         for &irq in PC98_MPU98II_IRQS {
-                            let label = if irq == PC98_MPU98II_DEFAULT_IRQ {
-                                format!("IRQ {irq} (Default)")
-                            } else {
-                                format!("IRQ {irq}")
-                            };
-                            ui.selectable_value(&mut cfg.machine.pc98.mpu98ii_irq, irq, label);
+                            ui.selectable_value(
+                                &mut cfg.machine.pc98.mpu98ii_irq,
+                                irq,
+                                fmt_mpu_irq_label(lang, irq),
+                            );
                         }
                     });
             });
 
             ui.add_space(4.0);
-            self.draw_sf2_row(ui, config_path, &mut cfg.machine.pc98.midi_sf2);
+            self.draw_sf2_row(ui, config_path, &mut cfg.machine.pc98.midi_sf2, lang);
             if cfg.machine.pc98.midi_sf2.is_none() {
-                ui.colored_label(
-                    INACTIVE_HINT_GRAY,
-                    "No SoundFont (.sf2) selected: MPU-PC98II I/O will respond, but MIDI audio will be silent.",
-                );
+                ui.colored_label(INACTIVE_HINT_GRAY, tr.snd_sf2_missing_hint);
             }
         });
     }
 
-    fn draw_sf2_row(&mut self, ui: &mut egui::Ui, config_path: &Path, slot: &mut Option<String>) {
+    fn draw_sf2_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        config_path: &Path,
+        slot: &mut Option<String>,
+        lang: UiLanguage,
+    ) {
+        let tr = texts(lang);
         ui.horizontal(|ui| {
-            ui.label("SoundFont 2 (.sf2):");
+            ui.label(tr.snd_sf2_label);
             match slot.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 Some(entry) => {
                     let resolved = ConfigStore::resolve_entry_path(config_path, entry);
                     if resolved.is_file() {
-                        ui.colored_label(STATUS_OK, "[OK]");
+                        ui.colored_label(STATUS_OK, tr.status_badge_ok);
                     } else {
-                        ui.colored_label(STATUS_ERROR, "[Missing]")
-                            .on_hover_text(format!("Not found: {}", resolved.display()));
+                        ui.colored_label(STATUS_ERROR, tr.status_badge_missing)
+                            .on_hover_text(fmt_not_found(lang, &resolved));
                     }
                 }
                 None => {
-                    ui.small("(None)");
+                    ui.small(tr.status_badge_none);
                 }
             }
         });
@@ -194,7 +163,7 @@ impl SettingsUiState {
             let mut text = slot.clone().unwrap_or_default();
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut text)
-                    .desired_width((ui.available_width() - 130.0).max(160.0)),
+                    .desired_width((ui.available_width() - 135.0).max(160.0)),
             );
             if resp.changed() {
                 let trimmed = text.trim();
@@ -209,14 +178,14 @@ impl SettingsUiState {
             if ui
                 .add_enabled(
                     !self.pending_dialog.is_open(),
-                    egui::Button::new("Browse..."),
+                    egui::Button::new(tr.btn_browse),
                 )
                 .clicked()
             {
                 let mut dialog = rfd::AsyncFileDialog::new()
-                    .set_title("Select SoundFont 2 (.sf2) File")
-                    .add_filter("SoundFont 2 Files", SF2_DIALOG_EXTENSIONS)
-                    .add_filter("All Files", &["*"]);
+                    .set_title(tr.snd_sf2_dialog)
+                    .add_filter(tr.filter_sf2_files, SF2_DIALOG_EXTENSIONS)
+                    .add_filter(tr.filter_all_files, &["*"]);
                 let default_sf2_dir =
                     ConfigStore::config_base_dir(config_path).join("bin98/sound_font2");
                 let initial_dir = slot
@@ -234,7 +203,7 @@ impl SettingsUiState {
             }
 
             if ui
-                .add_enabled(slot.is_some(), egui::Button::new("Clear"))
+                .add_enabled(slot.is_some(), egui::Button::new(tr.btn_clear))
                 .clicked()
             {
                 *slot = None;
@@ -259,27 +228,10 @@ impl SettingsUiState {
                         ui.add_space(16.0);
                         match probe_res {
                             Ok(meta) => {
-                                let sm24_note = if meta.has_sm24 {
-                                    " [24-bit -> 16-bit stream]"
-                                } else {
-                                    ""
-                                };
-                                ui.colored_label(
-                                    STATUS_OK,
-                                    format!(
-                                        "SF2 v{}.{} OK: \"{}\" ({}, {} presets, {} banks){}",
-                                        meta.version_major,
-                                        meta.version_minor,
-                                        meta.name,
-                                        meta.size_label(),
-                                        meta.preset_count,
-                                        meta.bank_count,
-                                        sm24_note
-                                    ),
-                                );
+                                ui.colored_label(STATUS_OK, fmt_sf2_ok(lang, meta));
                             }
                             Err(err) => {
-                                ui.colored_label(STATUS_ERROR, format!("SF2 invalid: {err}"));
+                                ui.colored_label(STATUS_ERROR, fmt_sf2_invalid(lang, err));
                             }
                         }
                     });

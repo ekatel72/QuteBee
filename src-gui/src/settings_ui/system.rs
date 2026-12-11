@@ -3,6 +3,7 @@
 use super::{SettingsUiState, CLOCK_PRESETS_MHZ};
 use crate::color_map::{INACTIVE_HINT_GRAY, RESTART_REQUIRED_WARNING};
 use crate::config::EditableConfig;
+use crate::i18n::{fmt_effective_ext_ram, fmt_machine_arch, texts, UiLanguage};
 use eframe::egui;
 use qutebee_core::emu_api::CpuModel;
 use qutebee_core::types::{
@@ -12,52 +13,36 @@ use qutebee_core::types::{
 
 impl SettingsUiState {
     pub(super) fn draw_system_tab(ui: &mut egui::Ui, cfg: &mut EditableConfig, is_running: bool) {
-        ui.heading("CPU Model");
+        let lang = cfg.ui.language;
+        let tr = texts(lang);
+
+        ui.heading(tr.sys_cpu_heading);
         if is_running {
-            ui.colored_label(
-                RESTART_REQUIRED_WARNING,
-                "Changing the CPU model requires restarting the emulator (use 'Apply & Restart').",
-            );
+            ui.colored_label(RESTART_REQUIRED_WARNING, tr.sys_cpu_restart_warn);
         }
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.radio_value(
-                &mut cfg.machine.pc98.cpu,
-                CpuModel::V30,
-                "NEC V30 (uPD70116 — 16-bit Real Mode)",
-            );
-            ui.radio_value(
-                &mut cfg.machine.pc98.cpu,
-                CpuModel::I286,
-                "Intel 80286 (6-byte Prefetch Queue, Protected Mode)",
-            );
+        ui.horizontal_wrapped(|ui| {
+            ui.radio_value(&mut cfg.machine.pc98.cpu, CpuModel::V30, tr.sys_cpu_v30);
+            ui.radio_value(&mut cfg.machine.pc98.cpu, CpuModel::I286, tr.sys_cpu_i286);
         });
-        ui.small(
-            "Port 0x42 bit1 (V30=1 / 80286=0) and A20 control port 0xF6 follow this selection.",
-        );
+        ui.small(tr.sys_cpu_port_hint);
 
         ui.add_space(12.0);
         ui.separator();
-        ui.heading("Extended Memory (Protected RAM)");
+        ui.heading(tr.sys_ext_mem_heading);
         let is_i286 = cfg.machine.pc98.cpu == CpuModel::I286;
         if is_running {
-            ui.colored_label(
-                RESTART_REQUIRED_WARNING,
-                "Changing extended memory requires restarting the emulator (use 'Apply & Restart').",
-            );
+            ui.colored_label(RESTART_REQUIRED_WARNING, tr.sys_ext_mem_restart_warn);
         }
         if !is_i286 {
-            ui.colored_label(
-                INACTIVE_HINT_GRAY,
-                "Extended memory (>1MB) is only active when Intel 80286 is selected.",
-            );
+            ui.colored_label(INACTIVE_HINT_GRAY, tr.sys_ext_mem_i286_only);
         }
         ui.add_space(4.0);
 
         cfg.machine.pc98.ext_mem_kb = normalize_ext_mem_kb(cfg.machine.pc98.ext_mem_kb);
         ui.add_enabled_ui(is_i286, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label("Capacity:");
+                ui.label(tr.sys_ext_mem_capacity);
                 for &preset_kb in PC98_EXT_MEM_PRESETS_KB {
                     let selected = cfg.machine.pc98.ext_mem_kb == preset_kb;
                     let btn = egui::Button::new(format_ext_mem_label(preset_kb)).selected(selected);
@@ -67,10 +52,7 @@ impl SettingsUiState {
                 }
             });
             ui.add_space(4.0);
-            ui.checkbox(
-                &mut cfg.machine.pc98.mem_hole_15m,
-                "Enable 15MB–16MB memory hole (port 0x043B bit2=1; caps extended RAM at 14.0 MB)",
-            );
+            ui.checkbox(&mut cfg.machine.pc98.mem_hole_15m, tr.sys_ext_mem_hole_15m);
         });
         let effective_kb = if !is_i286 {
             0
@@ -79,25 +61,20 @@ impl SettingsUiState {
         } else {
             cfg.machine.pc98.ext_mem_kb.min(PC98_EXT_MEM_MAX_KB)
         };
-        ui.small(format!(
-            "Effective extended RAM: {} ({} KB, BIOS 0000:0401h = 0x{:02X} × 128KB).",
-            format_ext_mem_label(effective_kb),
-            effective_kb,
-            effective_kb / 128
-        ));
+        ui.small(fmt_effective_ext_ram(lang, effective_kb));
 
         ui.add_space(12.0);
         ui.separator();
-        ui.heading("CPU Clock");
+        ui.heading(tr.sys_clock_heading);
         if is_running {
-            ui.small("Clock changes can be applied live (range: 5.0–100.0 MHz).");
+            ui.small(tr.sys_clock_live_hint);
         } else {
-            ui.small("Adjustable range: 5.0–100.0 MHz.");
+            ui.small(tr.sys_clock_range_hint);
         }
         ui.add_space(4.0);
 
         ui.horizontal(|ui| {
-            ui.label("Target CPU clock:");
+            ui.label(tr.sys_clock_target);
             let mut clk = cfg
                 .machine
                 .clock_mhz
@@ -114,7 +91,7 @@ impl SettingsUiState {
 
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            ui.label("Presets:");
+            ui.label(tr.sys_clock_presets);
             for &preset in CLOCK_PRESETS_MHZ {
                 let selected = (cfg.machine.clock_mhz - preset).abs() < 0.05;
                 let btn = egui::Button::new(format!("{preset:.0} MHz")).selected(selected);
@@ -126,24 +103,24 @@ impl SettingsUiState {
 
         ui.add_space(12.0);
         ui.separator();
-        ui.heading("Timing & Hardware Accuracy");
+        ui.heading(tr.sys_timing_heading);
         ui.checkbox(
             &mut cfg.machine.pc98.io_wait_enabled,
-            "Enable PC-9801 I/O wait states (OUT 5Fh ~0.6us, C-Bus wait, DMA bus hold)",
+            tr.sys_io_wait_checkbox,
         );
-        ui.small("Can be toggled live to test timing-sensitive software.");
+        ui.small(tr.sys_io_wait_hint);
         ui.add_space(4.0);
         ui.checkbox(
             &mut cfg.machine.pc98.pit_clock_8mhz,
-            "Use 8MHz-series PIT base clock (1.9968 MHz, port 0x42 bit5=1; restart required)",
+            tr.sys_pit_8mhz_checkbox,
         );
 
         ui.add_space(12.0);
         ui.separator();
-        ui.heading("Input / UI");
+        ui.heading(tr.sys_ui_heading);
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label("Bus mouse sensitivity:");
+            ui.label(tr.sys_mouse_sens_label);
             let mut sens = cfg.ui.mouse_sensitivity.clamp(0.1, 3.0);
             if ui
                 .add(
@@ -157,20 +134,24 @@ impl SettingsUiState {
             }
         });
 
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tr.sys_language_label);
+            ui.selectable_value(
+                &mut cfg.ui.language,
+                UiLanguage::Eng,
+                UiLanguage::Eng.display_name(),
+            );
+            ui.selectable_value(
+                &mut cfg.ui.language,
+                UiLanguage::Jpn,
+                UiLanguage::Jpn.display_name(),
+            );
+        });
+        ui.small(tr.sys_language_hint);
+
         ui.add_space(12.0);
         ui.separator();
-        let cpu_desc = match cfg.machine.pc98.cpu {
-            CpuModel::V30 => "NEC V30 (uPD70116), 640KB conventional RAM".to_string(),
-            CpuModel::I286 if effective_kb > 0 => format!(
-                "Intel 80286 (6-byte PIQ + Protected Mode), 640KB + {} extended RAM",
-                format_ext_mem_label(effective_kb)
-            ),
-            CpuModel::I286 => {
-                "Intel 80286 (6-byte PIQ + Protected Mode), 640KB conventional RAM".to_string()
-            }
-        };
-        ui.small(format!(
-            "Machine architecture: NEC PC-9801VX21 ({cpu_desc})."
-        ));
+        ui.small(fmt_machine_arch(lang, cfg.machine.pc98.cpu, effective_kb));
     }
 }

@@ -6,6 +6,11 @@ use crate::config::{ConfigStore, EditableConfig};
 use crate::disk_creator::{CreatedDiskOutcome, DiskCreatorDialog, PostCreateMount};
 use crate::egui_console::{EguiConsole, MenuAction};
 use crate::emulator::{EmuStatusSnapshot, EmulatorRunner, LiveSettingsUpdate};
+use crate::i18n::{
+    apply_ui_fonts, fmt_autostart_failed, fmt_exit_target_file, fmt_failed_read_path,
+    fmt_failed_save_config, fmt_fdd_open_title, fmt_launcher_config_path, fmt_midi_sf2_error,
+    fmt_missing_config_hint, fmt_save_failed, fmt_sf2_thread_error, texts, UiLanguage,
+};
 use crate::settings_ui::{SettingsUiState, FDD_DIALOG_EXTENSIONS};
 use crate::soft_keyboard::SoftKeyboardState;
 use eframe::egui;
@@ -33,6 +38,7 @@ pub(crate) struct QuteBeeApp {
     runner: Option<EmulatorRunner>,
     config_path: PathBuf,
     config_existed: bool,
+    show_missing_config_hint: bool,
     initial_config: EditableConfig,
     current_config: EditableConfig,
     running_config: EditableConfig,
@@ -45,6 +51,8 @@ pub(crate) struct QuteBeeApp {
     exit_save_error: Option<String>,
     allow_close: bool,
     pending_autostart: bool,
+    was_modal_active: bool,
+    applied_font_lang: Option<UiLanguage>,
     last_synced_fdd_paths: [Option<PathBuf>; 2],
     last_synced_fdd_wp: [bool; 2],
     last_synced_dipsw: [u8; 3],
@@ -63,15 +71,9 @@ impl QuteBeeApp {
         console.set_mouse_sensitivity(normalized.ui.mouse_sensitivity);
         console.set_keymap(normalized.effective_keymap(&store.config_path));
 
-        let launcher_error = if !store.config_existed {
-            Some(format!(
-                "No existing config.toml found. Select your PC-98 ROM files and click Start \
-                 (will save to {}).",
-                store.config_path.display()
-            ))
-        } else {
-            None
-        };
+        let mut soft_keyboard = SoftKeyboardState::new();
+        let _ =
+            soft_keyboard.set_physical_input_mode(normalized.ui.soft_keyboard_physical_input, 0);
 
         Self {
             mode: AppMode::Launcher,
@@ -79,6 +81,7 @@ impl QuteBeeApp {
             runner: None,
             config_path: store.config_path,
             config_existed: store.config_existed,
+            show_missing_config_hint: !store.config_existed,
             initial_config: normalized.clone(),
             current_config: normalized.clone(),
             running_config: normalized.clone(),
@@ -86,11 +89,13 @@ impl QuteBeeApp {
             settings_open: false,
             settings_draft: normalized.clone(),
             settings_error: None,
-            launcher_error,
+            launcher_error: None,
             show_exit_confirm: false,
             exit_save_error: None,
             allow_close: false,
             pending_autostart: autostart,
+            was_modal_active: false,
+            applied_font_lang: Some(normalized.ui.language),
             last_synced_fdd_paths: [None, None],
             last_synced_fdd_wp: [
                 normalized.machine.pc98.fd0_write_protect,
@@ -98,11 +103,31 @@ impl QuteBeeApp {
             ],
             last_synced_dipsw: normalized.machine.pc98.dipsw,
             last_synced_memsw: normalized.machine.pc98.memsw,
-            soft_keyboard: SoftKeyboardState::new(),
+            soft_keyboard,
             pending_soft_events: Vec::new(),
             pending_fdd_dialog: PendingFileDialog::new(),
             pending_sf2_load: None,
             disk_creator: DiskCreatorDialog::new(),
+        }
+    }
+
+    fn lang(&self) -> UiLanguage {
+        self.current_config.ui.language
+    }
+
+    fn effective_font_lang(&self) -> UiLanguage {
+        if self.settings_open && self.settings_draft.ui.language == UiLanguage::Jpn {
+            UiLanguage::Jpn
+        } else {
+            self.lang()
+        }
+    }
+
+    fn sync_ui_fonts(&mut self, ctx: &egui::Context) {
+        let desired = self.effective_font_lang();
+        if self.applied_font_lang != Some(desired) {
+            apply_ui_fonts(ctx, desired);
+            self.applied_font_lang = Some(desired);
         }
     }
 
@@ -116,6 +141,7 @@ impl QuteBeeApp {
         self.current_config = normalized.clone();
         self.initial_config = normalized;
         self.config_existed = true;
+        self.show_missing_config_hint = false;
         Ok(())
     }
 
@@ -139,11 +165,17 @@ impl QuteBeeApp {
             .set_mouse_sensitivity(self.current_config.ui.mouse_sensitivity);
         self.console
             .set_keymap(self.current_config.effective_keymap(&self.config_path));
+        let ticks = self.console.ticks_ms();
+        let _ = self
+            .soft_keyboard
+            .set_physical_input_mode(self.current_config.ui.soft_keyboard_physical_input, ticks);
         self.pending_soft_events.clear();
+        self.was_modal_active = false;
         self.runner = Some(runner);
         self.mode = AppMode::Running;
         self.settings_open = false;
         self.launcher_error = None;
+        self.show_missing_config_hint = false;
         self.settings_error = None;
         Ok(())
     }
@@ -199,6 +231,7 @@ impl QuteBeeApp {
 
     fn apply_draft_live(&mut self) -> Result<(), String> {
         let draft = self.settings_draft.normalized();
+        let lang = draft.ui.language;
         let prev_fd = [
             (
                 self.current_config.machine.pc98.fd0.clone(),
@@ -229,8 +262,8 @@ impl QuteBeeApp {
                 match next_path {
                     Some(entry) => {
                         let path = ConfigStore::resolve_entry_path(&self.config_path, entry);
-                        let data = fs::read(&path)
-                            .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+                        let data =
+                            fs::read(&path).map_err(|e| fmt_failed_read_path(lang, &path, &e))?;
                         let readonly = fs::metadata(&path)
                             .map(|m| m.permissions().readonly())
                             .unwrap_or(false);
@@ -293,9 +326,7 @@ impl QuteBeeApp {
                             })
                         {
                             self.pending_sf2_load = None;
-                            runner.set_last_error(format!(
-                                "Failed to spawn SoundFont loader thread: {err}"
-                            ));
+                            runner.set_last_error(fmt_sf2_thread_error(lang, &err));
                         }
                     }
                     None => {
@@ -304,6 +335,12 @@ impl QuteBeeApp {
                 }
             }
         }
+
+        let ticks = self.console.ticks_ms();
+        let released = self
+            .soft_keyboard
+            .set_physical_input_mode(draft.ui.soft_keyboard_physical_input, ticks);
+        self.pending_soft_events.extend(released);
 
         self.console
             .set_mouse_sensitivity(draft.ui.mouse_sensitivity);
@@ -314,6 +351,7 @@ impl QuteBeeApp {
     }
 
     fn handle_menu_action(&mut self, ctx: &egui::Context, action: MenuAction) {
+        let lang = self.lang();
         match action {
             MenuAction::OpenSettings => {
                 self.console.release_grab(ctx);
@@ -329,7 +367,7 @@ impl QuteBeeApp {
             MenuAction::SaveConfig => {
                 if let Err(err) = self.save_config_now() {
                     if let Some(runner) = self.runner.as_ref() {
-                        runner.set_last_error(format!("Failed to save config: {err}"));
+                        runner.set_last_error(fmt_failed_save_config(lang, &err));
                     }
                 }
             }
@@ -398,6 +436,12 @@ impl QuteBeeApp {
                 let released = self.soft_keyboard.toggle_open(ticks);
                 self.pending_soft_events.extend(released);
             }
+            MenuAction::SetLanguage(new_lang) => {
+                self.current_config.ui.language = new_lang;
+                if self.settings_open {
+                    self.settings_draft.ui.language = new_lang;
+                }
+            }
         }
     }
 
@@ -410,6 +454,8 @@ impl QuteBeeApp {
         }
         self.console.release_grab(ctx);
 
+        let lang = self.lang();
+        let tr = texts(lang);
         let status = runner.status_snapshot();
         let initial_dir: Option<PathBuf> = status
             .fdd
@@ -420,13 +466,9 @@ impl QuteBeeApp {
             .map(|p| p.to_path_buf());
 
         let mut dialog = rfd::AsyncFileDialog::new()
-            .set_title(format!(
-                "Open FDD{} ({}:) Image",
-                drive + 1,
-                if drive == 0 { 'A' } else { 'B' }
-            ))
-            .add_filter("PC-98 Floppy Images", FDD_DIALOG_EXTENSIONS)
-            .add_filter("All Files", &["*"]);
+            .set_title(fmt_fdd_open_title(lang, drive))
+            .add_filter(tr.filter_pc98_floppy, FDD_DIALOG_EXTENSIONS)
+            .add_filter(tr.filter_all_files, &["*"]);
         if let Some(dir) = initial_dir {
             if dir.is_dir() {
                 dialog = dialog.set_directory(dir);
@@ -440,6 +482,7 @@ impl QuteBeeApp {
         let Some(runner) = self.runner.as_ref() else {
             return;
         };
+        let lang = self.lang();
         let readonly = fs::metadata(&path)
             .map(|m| m.permissions().readonly())
             .unwrap_or(false);
@@ -448,7 +491,7 @@ impl QuteBeeApp {
                 runner.insert_floppy(drive, path, data, readonly);
             }
             Err(e) => {
-                let msg = format!("Failed to read {}: {e}", path.display());
+                let msg = fmt_failed_read_path(lang, &path, &e);
                 log::error!("{msg}");
                 runner.set_last_error(msg);
             }
@@ -504,15 +547,17 @@ impl QuteBeeApp {
 
     fn draw_launcher_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        let lang = self.lang();
+        let tr = texts(lang);
         let dirty = self.is_config_dirty();
-        self.console.set_launcher_title(&ctx, dirty);
+        self.console.set_launcher_title(&ctx, dirty, lang);
 
         egui::Panel::top("launcher_header").show(ui, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.heading("QuteBee — PC-9801VX21 Settings");
+                ui.heading(tr.launcher_heading);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.small(format!("Config: {}", self.config_path.display()));
+                    ui.small(fmt_launcher_config_path(lang, &self.config_path));
                 });
             });
             ui.add_space(4.0);
@@ -523,34 +568,43 @@ impl QuteBeeApp {
             if let Some(ref err) = self.launcher_error {
                 ui.colored_label(STATUS_ERROR, err);
                 ui.add_space(4.0);
+            } else if self.show_missing_config_hint {
+                ui.colored_label(
+                    STATUS_ERROR,
+                    fmt_missing_config_hint(lang, &self.config_path),
+                );
+                ui.add_space(4.0);
             }
             ui.horizontal(|ui| {
                 if ui
                     .add_enabled(
                         dirty || !self.config_existed,
-                        egui::Button::new("Save Config"),
+                        egui::Button::new(tr.btn_save_config),
                     )
                     .clicked()
                 {
                     match self.save_config_now() {
                         Ok(()) => self.launcher_error = None,
-                        Err(e) => self.launcher_error = Some(format!("Save failed: {e}")),
+                        Err(e) => self.launcher_error = Some(fmt_save_failed(lang, &e)),
                     }
                 }
-                if ui.add_enabled(dirty, egui::Button::new("Revert")).clicked() {
+                if ui
+                    .add_enabled(dirty, egui::Button::new(tr.btn_revert))
+                    .clicked()
+                {
                     self.current_config = self.initial_config.clone();
                     self.launcher_error = None;
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let start_btn =
-                        egui::Button::new(egui::RichText::new("  Start Emulator  ").strong());
+                        egui::Button::new(egui::RichText::new(tr.btn_start_emulator).strong());
                     if ui.add(start_btn).clicked() {
                         if let Err(e) = self.start_emulator(&ctx) {
                             self.launcher_error = Some(e);
                         }
                     }
-                    if ui.button("Exit").clicked() {
+                    if ui.button(tr.btn_exit).clicked() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 });
@@ -571,20 +625,26 @@ impl QuteBeeApp {
         if !self.settings_open {
             return;
         }
+        let lang = self.settings_draft.ui.language;
+        let tr = texts(lang);
         let mut open = self.settings_open;
         let mut do_apply = false;
         let mut do_apply_restart = false;
         let mut do_cancel = false;
 
-        egui::Window::new("Settings")
+        egui::Window::new(tr.settings_window_title)
+            .id(egui::Id::unique("running_settings_window"))
             .open(&mut open)
-            .default_size([560.0, 420.0])
-            .min_size([480.0, 280.0])
+            .default_size([600.0, 450.0])
+            .min_size([500.0, 300.0])
             .resizable(true)
             .collapsible(false)
             .show(ctx, |ui| {
                 self.settings_ui
                     .show(ui, &self.config_path, &mut self.settings_draft, true);
+
+                let lang_after = self.settings_draft.ui.language;
+                let tr_after = texts(lang_after);
 
                 ui.separator();
                 let needs_restart = self
@@ -593,7 +653,7 @@ impl QuteBeeApp {
                 if needs_restart {
                     ui.colored_label(
                         RESTART_REQUIRED_WARNING,
-                        "Some modified settings require restarting the emulator to take effect.",
+                        tr_after.settings_restart_required_banner,
                     );
                 }
                 if let Some(ref err) = self.settings_error {
@@ -602,22 +662,20 @@ impl QuteBeeApp {
 
                 ui.horizontal(|ui| {
                     let apply_resp = ui
-                        .add_enabled(!needs_restart, egui::Button::new("Apply"))
-                        .on_disabled_hover_text(
-                            "Some modified settings require restarting the emulator. Use 'Apply & Restart'.",
-                        );
+                        .add_enabled(!needs_restart, egui::Button::new(tr_after.btn_apply))
+                        .on_disabled_hover_text(tr_after.settings_apply_disabled_hover);
                     if apply_resp.clicked() {
                         do_apply = true;
                     }
                     let restart_label = if needs_restart {
-                        egui::RichText::new("Apply & Restart").strong()
+                        egui::RichText::new(tr_after.btn_apply_restart).strong()
                     } else {
-                        egui::RichText::new("Apply & Restart")
+                        egui::RichText::new(tr_after.btn_apply_restart)
                     };
                     if ui.button(restart_label).clicked() {
                         do_apply_restart = true;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(tr_after.btn_cancel).clicked() {
                         do_cancel = true;
                     }
                 });
@@ -659,18 +717,20 @@ impl QuteBeeApp {
             return;
         }
 
-        let summary = self.current_config.change_summary(&self.initial_config);
+        let lang = self.lang();
+        let tr = texts(lang);
+        let sections = self.current_config.change_sections(&self.initial_config);
         let modal = egui::Modal::new(egui::Id::unique("exit_confirm_modal")).show(ctx, |ui| {
-            ui.set_min_width(360.0);
-            ui.heading("Save configuration changes?");
+            ui.set_min_width(380.0);
+            ui.heading(tr.exit_modal_heading);
             ui.add_space(6.0);
-            ui.label("The following settings were modified during this session:");
+            ui.label(tr.exit_modal_body);
             ui.add_space(4.0);
-            for item in &summary {
-                ui.label(format!("  • {item}"));
+            for section in &sections {
+                ui.label(format!("  • {}", section.label(lang)));
             }
             ui.add_space(6.0);
-            ui.small(format!("Target file: {}", self.config_path.display()));
+            ui.small(fmt_exit_target_file(lang, &self.config_path));
 
             if let Some(ref err) = self.exit_save_error {
                 ui.add_space(4.0);
@@ -680,7 +740,7 @@ impl QuteBeeApp {
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 if ui
-                    .button(egui::RichText::new("Save & Exit").strong())
+                    .button(egui::RichText::new(tr.btn_save_and_exit).strong())
                     .clicked()
                 {
                     match self.save_config_now() {
@@ -691,17 +751,17 @@ impl QuteBeeApp {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                         Err(e) => {
-                            self.exit_save_error = Some(format!("Failed to save: {e}"));
+                            self.exit_save_error = Some(fmt_save_failed(lang, &e));
                         }
                     }
                 }
-                if ui.button("Exit Without Saving").clicked() {
+                if ui.button(tr.btn_exit_without_saving).clicked() {
                     self.exit_save_error = None;
                     self.show_exit_confirm = false;
                     self.allow_close = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
-                if ui.button("Cancel").clicked() {
+                if ui.button(tr.btn_cancel).clicked() {
                     self.exit_save_error = None;
                     self.show_exit_confirm = false;
                 }
@@ -718,11 +778,12 @@ impl QuteBeeApp {
 impl eframe::App for QuteBeeApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.sync_ui_fonts(&ctx);
 
         if self.pending_autostart {
             self.pending_autostart = false;
             if let Err(e) = self.start_emulator(&ctx) {
-                self.launcher_error = Some(format!("Autostart failed: {e}"));
+                self.launcher_error = Some(fmt_autostart_failed(self.lang(), &e));
             }
         }
 
@@ -759,8 +820,9 @@ impl eframe::App for QuteBeeApp {
                         Ok(Err(err)) => {
                             self.pending_sf2_load = None;
                             log::error!("MIDI SoundFont hot-swap failed: {err}");
+                            let lang = self.lang();
                             if let Some(runner) = self.runner.as_ref() {
-                                runner.set_last_error(format!("MIDI SoundFont error: {err}"));
+                                runner.set_last_error(fmt_midi_sf2_error(lang, &err));
                             }
                         }
                         Err(mpsc::TryRecvError::Empty) => {
@@ -776,18 +838,40 @@ impl eframe::App for QuteBeeApp {
                     || self.show_exit_confirm
                     || self.pending_fdd_dialog.is_open()
                     || self.disk_creator.is_open();
+                let ticks_ms = self.console.ticks_ms();
                 if ui_modal_active {
                     self.console.release_grab(&ctx);
                 }
+                if ui_modal_active && !self.was_modal_active {
+                    let released = self.soft_keyboard.release_transient_for_modal(ticks_ms);
+                    if !released.is_empty() {
+                        if let Some(runner) = self.runner.as_mut() {
+                            runner.push_inputs(released, ticks_ms);
+                        } else {
+                            self.pending_soft_events.extend(released);
+                        }
+                    }
+                }
+                self.was_modal_active = ui_modal_active;
 
-                let ticks_ms = self.console.ticks_ms();
+                let lang = self.lang();
                 let soft_events = if !ui_modal_active {
-                    self.soft_keyboard.draw(&ctx, ticks_ms)
+                    self.soft_keyboard
+                        .draw(&ctx, ticks_ms, self.console.keymap(), lang)
                 } else {
                     self.soft_keyboard
                         .poll_pending_releases(ticks_ms, Some(&ctx))
                 };
                 self.pending_soft_events.extend(soft_events);
+
+                // Sync toolbar toggle of Physical Input mode back to config.
+                let phys_after = self.soft_keyboard.physical_input_mode();
+                if phys_after != self.current_config.ui.soft_keyboard_physical_input {
+                    self.current_config.ui.soft_keyboard_physical_input = phys_after;
+                    if self.settings_open {
+                        self.settings_draft.ui.soft_keyboard_physical_input = phys_after;
+                    }
+                }
 
                 let mut status = EmuStatusSnapshot::default();
                 let mut emu_quit = false;
@@ -812,32 +896,40 @@ impl eframe::App for QuteBeeApp {
                 }
 
                 let dirty = self.is_config_dirty();
-                self.console.update_title(&ctx, dirty);
-                let actions =
-                    self.console
-                        .draw_top_bar(ui, &status, dirty, self.soft_keyboard.is_open());
+                let lang = self.lang();
+                self.console.update_title(&ctx, dirty, lang);
+                let actions = self.console.draw_top_bar(
+                    ui,
+                    &status,
+                    dirty,
+                    self.soft_keyboard.is_open(),
+                    lang,
+                );
                 for action in actions {
                     self.handle_menu_action(&ctx, action);
                 }
 
-                self.console.draw_status_bar(ui, &status);
+                let lang = self.lang();
+                self.console.draw_status_bar(ui, &status, lang);
 
                 egui::CentralPanel::default().show(ui, |ui| {
-                    self.console.draw_screen(ui, !ui_modal_active);
+                    self.console.draw_screen(ui, !ui_modal_active, lang);
                 });
 
                 self.draw_running_settings_window(&ctx);
             }
         }
         let default_disk_dir = ConfigStore::config_base_dir(&self.config_path);
+        let lang = self.lang();
         if let Some(outcome) =
             self.disk_creator
-                .show(&ctx, &default_disk_dir, self.mode == AppMode::Running)
+                .show(&ctx, &default_disk_dir, self.mode == AppMode::Running, lang)
         {
             self.apply_created_disk(outcome);
         }
 
         self.draw_exit_confirm_modal(&ctx);
+        self.sync_ui_fonts(&ctx);
     }
 
     fn on_exit(&mut self) {

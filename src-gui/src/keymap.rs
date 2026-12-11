@@ -32,6 +32,21 @@ impl Pc98KeyCategory {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyAssignOutcome {
+    UnknownKey(String),
+    Swapped {
+        target_label: &'static str,
+        host_key: String,
+        other_label: &'static str,
+    },
+    Assigned {
+        target_label: &'static str,
+        host_key: String,
+        removed_from: Vec<&'static str>,
+    },
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Pc98KeyDef {
     pub id: &'static str,
@@ -898,20 +913,18 @@ impl KeyMapConfig {
         diff
     }
 
-    /// Assigns `host_key` to `target_id`.
+    /// Assigns `host_key` to `target_id`, returning a structured outcome for localized status display.
     /// - When `swap_on_conflict` is `true` and another PC-98 key already owns `host_key`,
     ///   swaps `target_id`'s previous binding(s) into that conflicting key.
     /// - When `swap_on_conflict` is `false`, removes `host_key` from any other PC-98 key.
-    ///
-    /// Returns a human-readable status message describing the action taken.
-    pub fn assign_primary(
+    pub fn assign_primary_outcome(
         &mut self,
         target_id: &str,
         host_key: egui::Key,
         swap_on_conflict: bool,
-    ) -> String {
+    ) -> KeyAssignOutcome {
         let Some(target_def) = pc98_key_def(target_id) else {
-            return format!("Unknown PC-98 key: {target_id}");
+            return KeyAssignOutcome::UnknownKey(target_id.to_string());
         };
         let new_name = host_key_name(host_key).to_string();
         let prev_target_keys = self.host_keys_for(target_id).to_vec();
@@ -928,11 +941,10 @@ impl KeyMapConfig {
             .map(|d| d.id.to_string())
             .collect();
 
-        let status = if swap_on_conflict && conflicting_ids.len() == 1 {
+        let outcome = if swap_on_conflict && conflicting_ids.len() == 1 {
             let other_id = &conflicting_ids[0];
-            let other_label = pc98_key_def(other_id).map(|d| d.label).unwrap_or(other_id);
+            let other_label = pc98_key_def(other_id).map(|d| d.label).unwrap_or("Unknown");
             let mut other_keys = self.host_keys_for(other_id).to_vec();
-            // Replace the conflicting host_key in `other_keys` with `target`'s previous primary key(s).
             other_keys.retain(|k| parse_host_key(k) != Some(host_key));
             for pk in &prev_target_keys {
                 if !other_keys.contains(pk) && pk != &new_name {
@@ -942,10 +954,11 @@ impl KeyMapConfig {
             self.bindings.insert(other_id.clone(), other_keys);
             self.bindings
                 .insert(target_id.to_string(), vec![new_name.clone()]);
-            format!(
-                "Swapped '{}' ({new_name}) with '{}'",
-                target_def.label, other_label
-            )
+            KeyAssignOutcome::Swapped {
+                target_label: target_def.label,
+                host_key: new_name,
+                other_label,
+            }
         } else {
             let mut unbound_labels = Vec::new();
             for other_id in &conflicting_ids {
@@ -958,19 +971,27 @@ impl KeyMapConfig {
             }
             self.bindings
                 .insert(target_id.to_string(), vec![new_name.clone()]);
-            if unbound_labels.is_empty() {
-                format!("Assigned '{}' -> {new_name}", target_def.label)
-            } else {
-                format!(
-                    "Assigned '{}' -> {new_name} (removed from: {})",
-                    target_def.label,
-                    unbound_labels.join(", ")
-                )
+            KeyAssignOutcome::Assigned {
+                target_label: target_def.label,
+                host_key: new_name,
+                removed_from: unbound_labels,
             }
         };
 
         self.rebuild_lookup();
-        status
+        outcome
+    }
+
+    /// Assigns `host_key` to `target_id` and returns an English status message.
+    #[cfg(test)]
+    pub fn assign_primary(
+        &mut self,
+        target_id: &str,
+        host_key: egui::Key,
+        swap_on_conflict: bool,
+    ) -> String {
+        let outcome = self.assign_primary_outcome(target_id, host_key, swap_on_conflict);
+        crate::i18n::fmt_key_assign_outcome(crate::i18n::UiLanguage::Eng, &outcome)
     }
 
     pub fn clear_binding(&mut self, pc98_id: &str) {

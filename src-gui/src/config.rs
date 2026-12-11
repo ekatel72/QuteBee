@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+use crate::i18n::{fmt_change_section, UiLanguage};
 use crate::keymap::{normalize_host_key_list, pc98_key_def, KeyMapConfig};
 use anyhow::{bail, Context, Result};
 use directories::ProjectDirs;
@@ -28,7 +29,10 @@ const CONFIG_HEADER_COMMENT: &str =
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 #[serde(default)]
 pub struct UiConfig {
+    pub language: UiLanguage,
     pub mouse_sensitivity: f32,
+    /// When `true`, physical keyboard input is forwarded even while the Software Keyboard viewport has focus.
+    pub soft_keyboard_physical_input: bool,
     /// Optional external keymap TOML path (relative to `config.toml` or absolute).
     pub keymap_file: Option<String>,
     /// Inline keymap overrides (`pc98_key_id = ["HostKey", ...]`).
@@ -39,10 +43,45 @@ pub struct UiConfig {
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
+            language: UiLanguage::Eng,
             mouse_sensitivity: default_mouse_sensitivity(),
+            soft_keyboard_physical_input: false,
             keymap_file: None,
             keymap: BTreeMap::new(),
         }
+    }
+}
+
+/// Logical configuration section identifiers used for localized change summaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigChangeSection {
+    ExtendedMemory,
+    CpuModel,
+    CpuClock,
+    IoWait,
+    PitClock,
+    RomPaths,
+    Fdd1Image,
+    Fdd1WriteProtect,
+    Fdd2Image,
+    Fdd2WriteProtect,
+    Hdd1Image,
+    Hdd2Image,
+    DipSwitches,
+    MemorySwitches,
+    Sound86,
+    Mpu98ii,
+    MidiSf2,
+    AudioVolume,
+    DisplayLanguage,
+    MouseSensitivity,
+    SoftKeyboardPhysicalInput,
+    KeyboardMapping,
+}
+
+impl ConfigChangeSection {
+    pub const fn label(self, lang: UiLanguage) -> &'static str {
+        fmt_change_section(lang, self)
     }
 }
 
@@ -160,11 +199,11 @@ impl EditableConfig {
     }
 
     pub fn differs_from(&self, other: &Self) -> bool {
-        !self.change_summary(other).is_empty()
+        !self.change_sections(other).is_empty()
     }
 
-    /// Returns human-readable section labels that differ from `initial`.
-    pub fn change_summary(&self, initial: &Self) -> Vec<&'static str> {
+    /// Returns structured section identifiers that differ from `initial`.
+    pub fn change_sections(&self, initial: &Self) -> Vec<ConfigChangeSection> {
         let a = self.normalized();
         let b = initial.normalized();
         let mut changed = Vec::new();
@@ -172,19 +211,19 @@ impl EditableConfig {
         if a.machine.pc98.ext_mem_kb != b.machine.pc98.ext_mem_kb
             || a.machine.pc98.mem_hole_15m != b.machine.pc98.mem_hole_15m
         {
-            changed.push("Extended Memory (RAM)");
+            changed.push(ConfigChangeSection::ExtendedMemory);
         }
         if a.machine.pc98.cpu != b.machine.pc98.cpu {
-            changed.push("CPU Model (V30 / 80286)");
+            changed.push(ConfigChangeSection::CpuModel);
         }
         if !approx_eq_f64(a.machine.clock_mhz, b.machine.clock_mhz) {
-            changed.push("CPU Clock");
+            changed.push(ConfigChangeSection::CpuClock);
         }
         if a.machine.pc98.io_wait_enabled != b.machine.pc98.io_wait_enabled {
-            changed.push("Hardware I/O Wait States");
+            changed.push(ConfigChangeSection::IoWait);
         }
         if a.machine.pc98.pit_clock_8mhz != b.machine.pc98.pit_clock_8mhz {
-            changed.push("PIT Base Clock (10MHz / 8MHz)");
+            changed.push(ConfigChangeSection::PitClock);
         }
         if a.machine.pc98.bios_rom != b.machine.pc98.bios_rom
             || a.machine.pc98.itf_rom != b.machine.pc98.itf_rom
@@ -192,46 +231,46 @@ impl EditableConfig {
             || a.machine.pc98.sound_rom != b.machine.pc98.sound_rom
             || a.machine.pc98.sasi_rom != b.machine.pc98.sasi_rom
         {
-            changed.push("ROM Paths");
+            changed.push(ConfigChangeSection::RomPaths);
         }
         if a.machine.pc98.fd0 != b.machine.pc98.fd0 {
-            changed.push("FDD1 (A:) Image");
+            changed.push(ConfigChangeSection::Fdd1Image);
         }
         if a.machine.pc98.fd0_write_protect != b.machine.pc98.fd0_write_protect {
-            changed.push("FDD1 (A:) Write Protect");
+            changed.push(ConfigChangeSection::Fdd1WriteProtect);
         }
         if a.machine.pc98.fd1 != b.machine.pc98.fd1 {
-            changed.push("FDD2 (B:) Image");
+            changed.push(ConfigChangeSection::Fdd2Image);
         }
         if a.machine.pc98.fd1_write_protect != b.machine.pc98.fd1_write_protect {
-            changed.push("FDD2 (B:) Write Protect");
+            changed.push(ConfigChangeSection::Fdd2WriteProtect);
         }
         if a.machine.pc98.hd0 != b.machine.pc98.hd0 {
-            changed.push("HDD1 (SASI #0) Image");
+            changed.push(ConfigChangeSection::Hdd1Image);
         }
         if a.machine.pc98.hd1 != b.machine.pc98.hd1 {
-            changed.push("HDD2 (SASI #1) Image");
+            changed.push(ConfigChangeSection::Hdd2Image);
         }
         if a.machine.pc98.dipsw != b.machine.pc98.dipsw {
-            changed.push("DIP Switches (SW1-SW3)");
+            changed.push(ConfigChangeSection::DipSwitches);
         }
         if a.machine.pc98.memsw != b.machine.pc98.memsw {
-            changed.push("Memory Switches (MSW1-MSW8)");
+            changed.push(ConfigChangeSection::MemorySwitches);
         }
         if a.machine.pc98.enable_sound86 != b.machine.pc98.enable_sound86
             || a.machine.pc98.sound86_irq != b.machine.pc98.sound86_irq
             || a.machine.pc98.sound86_adpcm != b.machine.pc98.sound86_adpcm
         {
-            changed.push("PC-9801-86 Sound Board");
+            changed.push(ConfigChangeSection::Sound86);
         }
         if a.machine.pc98.enable_mpu98ii != b.machine.pc98.enable_mpu98ii
             || a.machine.pc98.mpu98ii_port != b.machine.pc98.mpu98ii_port
             || a.machine.pc98.mpu98ii_irq != b.machine.pc98.mpu98ii_irq
         {
-            changed.push("MPU-PC98II MIDI Board");
+            changed.push(ConfigChangeSection::Mpu98ii);
         }
         if a.machine.pc98.midi_sf2 != b.machine.pc98.midi_sf2 {
-            changed.push("MIDI SoundFont (.sf2)");
+            changed.push(ConfigChangeSection::MidiSf2);
         }
         if !approx_eq_f32(a.machine.pc98.volume.master, b.machine.pc98.volume.master)
             || !approx_eq_f32(a.machine.pc98.volume.opna, b.machine.pc98.volume.opna)
@@ -239,16 +278,31 @@ impl EditableConfig {
             || !approx_eq_f32(a.machine.pc98.volume.beep, b.machine.pc98.volume.beep)
             || !approx_eq_f32(a.machine.pc98.volume.midi, b.machine.pc98.volume.midi)
         {
-            changed.push("Audio Volume Balance");
+            changed.push(ConfigChangeSection::AudioVolume);
+        }
+        if a.ui.language != b.ui.language {
+            changed.push(ConfigChangeSection::DisplayLanguage);
         }
         if !approx_eq_f32(a.ui.mouse_sensitivity, b.ui.mouse_sensitivity) {
-            changed.push("Mouse Sensitivity");
+            changed.push(ConfigChangeSection::MouseSensitivity);
+        }
+        if a.ui.soft_keyboard_physical_input != b.ui.soft_keyboard_physical_input {
+            changed.push(ConfigChangeSection::SoftKeyboardPhysicalInput);
         }
         if a.ui.keymap_file != b.ui.keymap_file || a.ui.keymap != b.ui.keymap {
-            changed.push("Keyboard Mapping");
+            changed.push(ConfigChangeSection::KeyboardMapping);
         }
 
         changed
+    }
+
+    /// Returns human-readable section labels in English that differ from `initial`.
+    #[cfg(test)]
+    pub fn change_summary(&self, initial: &Self) -> Vec<&'static str> {
+        self.change_sections(initial)
+            .into_iter()
+            .map(|s| s.label(UiLanguage::Eng))
+            .collect()
     }
 
     /// Returns `true` if switching from `running` to `self` requires restarting the machine.
@@ -838,8 +892,18 @@ fn apply_editable_to_doc(doc: &mut DocumentMut, cfg: &EditableConfig) {
     let ui_tbl = ensure_subtable(doc.as_table_mut(), "ui");
     set_value_preserving_decor(
         ui_tbl,
+        "language",
+        Value::from(cfg.ui.language.config_str()),
+    );
+    set_value_preserving_decor(
+        ui_tbl,
         "mouse_sensitivity",
         Value::from(round2_f64(f64::from(cfg.ui.mouse_sensitivity))),
+    );
+    set_value_preserving_decor(
+        ui_tbl,
+        "soft_keyboard_physical_input",
+        Value::from(cfg.ui.soft_keyboard_physical_input),
     );
     set_opt_string(ui_tbl, "keymap_file", &cfg.ui.keymap_file);
 
@@ -1175,5 +1239,34 @@ mouse_sensitivity = 0.75
             Some("./bin98/sound_font2/Timbres of Heaven GM_GS_XG_SFX V 3.4 Final.sf2")
         );
         assert!((loaded.machine.pc98.volume.midi - 0.80).abs() < 1e-3);
+    }
+
+    #[test]
+    fn ui_language_and_soft_kbd_physical_input_roundtrip_without_restart() {
+        let base = EditableConfig::default();
+        assert_eq!(base.ui.language, UiLanguage::Eng);
+        assert!(!base.ui.soft_keyboard_physical_input);
+
+        let mut modified = base.clone();
+        modified.ui.language = UiLanguage::Jpn;
+        modified.ui.soft_keyboard_physical_input = true;
+
+        let sections = modified.change_sections(&base);
+        assert!(sections.contains(&ConfigChangeSection::DisplayLanguage));
+        assert!(sections.contains(&ConfigChangeSection::SoftKeyboardPhysicalInput));
+        assert!(!modified.requires_restart_vs(&base));
+
+        let tmp =
+            generate_temp_path_in(&std::env::temp_dir(), "cfg_ui_i18n").with_extension("toml");
+        ConfigStore::save_atomic(&tmp, &modified).unwrap();
+        let raw = fs::read_to_string(&tmp).unwrap();
+        let loaded = ConfigStore::read_editable(&tmp).unwrap();
+        let _ = fs::remove_file(&tmp);
+
+        assert!(raw.contains("language = \"jpn\""));
+        assert!(raw.contains("soft_keyboard_physical_input = true"));
+        assert_eq!(loaded.ui.language, UiLanguage::Jpn);
+        assert!(loaded.ui.soft_keyboard_physical_input);
+        assert!(!loaded.differs_from(&modified));
     }
 }

@@ -5,6 +5,9 @@ use crate::color_map::{
     LED_READ_FILL, LED_READ_STROKE, LED_WRITE_FILL, LED_WRITE_STROKE, STATUS_ERROR,
 };
 use crate::emulator::EmuStatusSnapshot;
+use crate::i18n::{
+    fmt_cpu_clock_menu, fmt_fdd_tooltip, fmt_hdd_menu_detail, fmt_hdd_tooltip, texts, UiLanguage,
+};
 use crate::keymap::KeyMapConfig;
 use crate::settings_ui::CLOCK_PRESETS_MHZ;
 use eframe::egui::{
@@ -17,7 +20,6 @@ use std::time::Instant;
 
 const TOP_BAR_ID: &str = "top_bar";
 const SCREEN_TEXTURE_NAME: &str = "emu_screen";
-const WAITING_MESSAGE: &str = "Waiting for video signal...";
 const BASE_TITLE: &str = "QuteBee";
 const FPS_WINDOW: usize = 30;
 const MOUSE_REL_MIN: f32 = -128.0;
@@ -39,6 +41,7 @@ pub enum MenuAction {
     ToggleWriteProtect { drive: usize, protected: bool },
     FlushFloppies,
     ToggleSoftwareKeyboard,
+    SetLanguage(UiLanguage),
     DismissError,
 }
 
@@ -183,45 +186,47 @@ impl EguiConsole {
         status: &EmuStatusSnapshot,
         config_dirty: bool,
         soft_kbd_open: bool,
+        lang: UiLanguage,
     ) -> Vec<MenuAction> {
+        let tr = texts(lang);
         let mut actions = Vec::new();
         egui::Panel::top(TOP_BAR_ID).show(ui, |ui| {
             ui.add_enabled_ui(!self.grabbed(), |ui| {
                 egui::MenuBar::new().ui(ui, |ui| {
-                    ui.menu_button("File", |ui| {
+                    ui.menu_button(tr.menu_file, |ui| {
                         let any_dirty = status.fdd.iter().any(|d| d.dirty)
                             || status.hdd.iter().any(|d| d.dirty);
                         if ui
-                            .add_enabled(any_dirty, egui::Button::new("Save Disk Changes"))
+                            .add_enabled(any_dirty, egui::Button::new(tr.menu_save_disk_changes))
                             .clicked()
                         {
                             actions.push(MenuAction::FlushFloppies);
                         }
                         if ui
-                            .add_enabled(config_dirty, egui::Button::new("Save Config"))
+                            .add_enabled(config_dirty, egui::Button::new(tr.menu_save_config))
                             .clicked()
                         {
                             actions.push(MenuAction::SaveConfig);
                         }
                         ui.separator();
-                        if ui.button("Create Disk Image...").clicked() {
+                        if ui.button(tr.menu_create_disk_image).clicked() {
                             actions.push(MenuAction::OpenCreateDiskDialog);
                         }
                         ui.separator();
-                        if ui.button("Exit").clicked() {
+                        if ui.button(tr.menu_exit).clicked() {
                             actions.push(MenuAction::Exit);
                         }
                     });
 
-                    ui.menu_button("Emulate", |ui| {
-                        if ui.button("Soft Reset").clicked() {
+                    ui.menu_button(tr.menu_emulate, |ui| {
+                        if ui.button(tr.menu_soft_reset).clicked() {
                             actions.push(MenuAction::ResetSoft);
                         }
-                        if ui.button("Hard Reset").clicked() {
+                        if ui.button(tr.menu_hard_reset).clicked() {
                             actions.push(MenuAction::ResetHard);
                         }
                         ui.separator();
-                        ui.menu_button(format!("CPU Clock ({:.1} MHz)", status.clock_mhz), |ui| {
+                        ui.menu_button(fmt_cpu_clock_menu(lang, status.clock_mhz), |ui| {
                             let mut clk = status
                                 .clock_mhz
                                 .clamp(PC98_CLOCK_MIN_MHZ, PC98_CLOCK_MAX_MHZ);
@@ -250,20 +255,33 @@ impl EguiConsole {
                             }
                         });
                         ui.separator();
-                        if ui.button("Settings...").clicked() {
+                        if ui.button(tr.menu_settings).clicked() {
                             actions.push(MenuAction::OpenSettings);
                         }
                     });
 
-                    Self::draw_fdd_menu(ui, 0, "FDD1 (A:)", &status.fdd[0], &mut actions);
-                    Self::draw_fdd_menu(ui, 1, "FDD2 (B:)", &status.fdd[1], &mut actions);
-                    Self::draw_hdd_menu(ui, &status.hdd, &mut actions);
+                    Self::draw_fdd_menu(ui, 0, "FDD1 (A:)", &status.fdd[0], lang, &mut actions);
+                    Self::draw_fdd_menu(ui, 1, "FDD2 (B:)", &status.fdd[1], lang, &mut actions);
+                    Self::draw_hdd_menu(ui, &status.hdd, lang, &mut actions);
 
-                    ui.menu_button("Window", |ui| {
+                    ui.menu_button(tr.menu_window, |ui| {
                         let mut kbd_open = soft_kbd_open;
-                        if ui.checkbox(&mut kbd_open, "Software Keyboard").changed() {
+                        if ui
+                            .checkbox(&mut kbd_open, tr.menu_software_keyboard)
+                            .changed()
+                        {
                             actions.push(MenuAction::ToggleSoftwareKeyboard);
                         }
+                        ui.separator();
+                        ui.menu_button(tr.menu_language, |ui| {
+                            for candidate in [UiLanguage::Eng, UiLanguage::Jpn] {
+                                let btn = egui::Button::new(candidate.display_name())
+                                    .selected(lang == candidate);
+                                if ui.add(btn).clicked() && lang != candidate {
+                                    actions.push(MenuAction::SetLanguage(candidate));
+                                }
+                            }
+                        });
                     });
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -286,7 +304,7 @@ impl EguiConsole {
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.colored_label(STATUS_ERROR, err);
-                    if ui.small_button("Dismiss").clicked() {
+                    if ui.small_button(tr.btn_dismiss).clicked() {
                         actions.push(MenuAction::DismissError);
                     }
                 });
@@ -295,10 +313,10 @@ impl EguiConsole {
         actions
     }
 
-    pub fn draw_screen(&mut self, ui: &mut egui::Ui, allow_grab: bool) {
+    pub fn draw_screen(&mut self, ui: &mut egui::Ui, allow_grab: bool, lang: UiLanguage) {
         let Some(texture) = self.screen_texture.as_ref() else {
             ui.centered_and_justified(|ui| {
-                ui.label(WAITING_MESSAGE);
+                ui.label(texts(lang).waiting_video_signal);
             });
             return;
         };
@@ -476,35 +494,41 @@ impl EguiConsole {
     }
 
     /// Mouse capture status text shown in the window title bar.
-    pub fn status_text(&self) -> &'static str {
+    pub fn status_text(&self, lang: UiLanguage) -> &'static str {
+        let tr = texts(lang);
         if self.grabbed {
-            "mouse: captured (Ctrl+Alt / middle-click releases)"
+            tr.title_mouse_captured
         } else {
-            "mouse: free (click screen to capture)"
+            tr.title_mouse_free
         }
     }
 
-    pub fn set_launcher_title(&mut self, ctx: &egui::Context, config_dirty: bool) {
+    pub fn set_launcher_title(
+        &mut self,
+        ctx: &egui::Context,
+        config_dirty: bool,
+        lang: UiLanguage,
+    ) {
         let prefix = if config_dirty {
             format!("{}*", self.base_title)
         } else {
             self.base_title.clone()
         };
-        let title = format!("{prefix} - Settings");
+        let title = format!("{prefix} - {}", texts(lang).title_settings_suffix);
         if title != self.last_title {
             self.last_title = title.clone();
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         }
     }
 
-    pub fn update_title(&mut self, ctx: &egui::Context, config_dirty: bool) {
+    pub fn update_title(&mut self, ctx: &egui::Context, config_dirty: bool, lang: UiLanguage) {
         let prefix = if config_dirty {
             format!("{}*", self.base_title)
         } else {
             self.base_title.clone()
         };
         let size = self.size_text();
-        let mouse = self.status_text();
+        let mouse = self.status_text(lang);
         let title = match self.fps_text() {
             Some(fps_text) => format!("{prefix} - {size} - {mouse} - {fps_text}"),
             None => format!("{prefix} - {size} - {mouse}"),
@@ -515,7 +539,8 @@ impl EguiConsole {
         }
     }
 
-    pub fn draw_status_bar(&self, ui: &mut egui::Ui, status: &EmuStatusSnapshot) {
+    pub fn draw_status_bar(&self, ui: &mut egui::Ui, status: &EmuStatusSnapshot, lang: UiLanguage) {
+        let tr = texts(lang);
         egui::Panel::bottom(STATUS_BAR_ID)
             .resizable(false)
             .show(ui, |ui| {
@@ -526,14 +551,14 @@ impl EguiConsole {
                         "FDD1",
                         status.fdd[0].inserted,
                         status.fdd_activity[0],
-                        Self::fdd_tooltip("FDD1 (A:)", &status.fdd[0], status.fdd_activity[0]),
+                        fmt_fdd_tooltip(lang, "FDD1 (A:)", &status.fdd[0], status.fdd_activity[0]),
                     );
                     Self::draw_drive_led(
                         ui,
                         "FDD2",
                         status.fdd[1].inserted,
                         status.fdd_activity[1],
-                        Self::fdd_tooltip("FDD2 (B:)", &status.fdd[1], status.fdd_activity[1]),
+                        fmt_fdd_tooltip(lang, "FDD2 (B:)", &status.fdd[1], status.fdd_activity[1]),
                     );
                     ui.separator();
                     Self::draw_drive_led(
@@ -541,21 +566,21 @@ impl EguiConsole {
                         "HDD1",
                         status.hdd[0].mounted,
                         status.hdd_activity[0],
-                        Self::hdd_tooltip("HDD1 (#0)", &status.hdd[0], status.hdd_activity[0]),
+                        fmt_hdd_tooltip(lang, "HDD1 (#0)", &status.hdd[0], status.hdd_activity[0]),
                     );
                     Self::draw_drive_led(
                         ui,
                         "HDD2",
                         status.hdd[1].mounted,
                         status.hdd_activity[1],
-                        Self::hdd_tooltip("HDD2 (#1)", &status.hdd[1], status.hdd_activity[1]),
+                        fmt_hdd_tooltip(lang, "HDD2 (#1)", &status.hdd[1], status.hdd_activity[1]),
                     );
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let hint = if self.grabbed {
-                            "Mouse Captured (Ctrl+Alt or Middle Click to release)"
+                            tr.status_mouse_captured
                         } else {
-                            "Click screen to capture mouse"
+                            tr.status_mouse_free
                         };
                         ui.small(hint);
                     });
@@ -609,8 +634,10 @@ impl EguiConsole {
         drive: usize,
         label: &str,
         info: &FddDriveStatus,
+        lang: UiLanguage,
         actions: &mut Vec<MenuAction>,
     ) {
+        let tr = texts(lang);
         ui.menu_button(label, |ui| {
             let file_label = match info.path.as_ref() {
                 Some(path) => {
@@ -624,8 +651,8 @@ impl EguiConsole {
                         name.to_string()
                     }
                 }
-                None if info.inserted => "(In-memory image)".to_string(),
-                None => "(Empty)".to_string(),
+                None if info.inserted => tr.menu_fdd_in_memory.to_string(),
+                None => tr.menu_fdd_empty.to_string(),
             };
             let lbl = ui.add(egui::Label::new(egui::RichText::new(file_label).italics()));
             if let Some(ref path) = info.path {
@@ -633,11 +660,11 @@ impl EguiConsole {
             }
             ui.separator();
 
-            if ui.button("Open...").clicked() {
+            if ui.button(tr.menu_fdd_open).clicked() {
                 actions.push(MenuAction::OpenFloppy(drive));
             }
             if ui
-                .add_enabled(info.inserted, egui::Button::new("Eject"))
+                .add_enabled(info.inserted, egui::Button::new(tr.menu_fdd_eject))
                 .clicked()
             {
                 actions.push(MenuAction::EjectFloppy(drive));
@@ -645,7 +672,10 @@ impl EguiConsole {
             ui.separator();
 
             let mut wp = info.write_protected;
-            let resp = ui.add_enabled(info.inserted, egui::Checkbox::new(&mut wp, "Write Protect"));
+            let resp = ui.add_enabled(
+                info.inserted,
+                egui::Checkbox::new(&mut wp, tr.menu_fdd_write_protect),
+            );
             if resp.changed() {
                 actions.push(MenuAction::ToggleWriteProtect {
                     drive,
@@ -655,27 +685,16 @@ impl EguiConsole {
         });
     }
 
-    fn draw_hdd_menu(ui: &mut egui::Ui, hdd: &[SasiDriveStatus; 2], actions: &mut Vec<MenuAction>) {
-        ui.menu_button("HDD", |ui| {
+    fn draw_hdd_menu(
+        ui: &mut egui::Ui,
+        hdd: &[SasiDriveStatus; 2],
+        lang: UiLanguage,
+        actions: &mut Vec<MenuAction>,
+    ) {
+        let tr = texts(lang);
+        ui.menu_button(tr.menu_hdd, |ui| {
             for (unit, info) in hdd.iter().enumerate() {
-                let title = format!("HDD{} (#{unit})", unit + 1);
-                let detail = match (info.path.as_ref(), info.geometry) {
-                    (Some(path), Some(geom)) => {
-                        let name = path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("(unnamed)");
-                        let dirty_mark = if info.dirty { " *" } else { "" };
-                        let ro_mark = if info.write_protected { " [RO]" } else { "" };
-                        format!(
-                            "{title}: {name}{dirty_mark}{ro_mark} ({} {} {})",
-                            geom.interface.label(),
-                            geom.format.label(),
-                            geom.capacity_label()
-                        )
-                    }
-                    _ => format!("{title}: (Not mounted)"),
-                };
+                let detail = fmt_hdd_menu_detail(lang, unit, info);
                 let lbl = ui.add(egui::Label::new(egui::RichText::new(detail).italics()));
                 if let Some(ref path) = info.path {
                     lbl.on_hover_text(path.display().to_string());
@@ -684,15 +703,15 @@ impl EguiConsole {
             ui.separator();
             let any_hdd_dirty = hdd.iter().any(|d| d.dirty);
             if ui
-                .add_enabled(any_hdd_dirty, egui::Button::new("Flush HDD Changes"))
+                .add_enabled(any_hdd_dirty, egui::Button::new(tr.menu_hdd_flush_changes))
                 .clicked()
             {
                 actions.push(MenuAction::FlushFloppies);
             }
-            if ui.button("Create Blank Disk Image...").clicked() {
+            if ui.button(tr.menu_hdd_create_blank).clicked() {
                 actions.push(MenuAction::OpenCreateDiskDialog);
             }
-            if ui.button("Configure HDD in Settings...").clicked() {
+            if ui.button(tr.menu_hdd_configure).clicked() {
                 actions.push(MenuAction::OpenSettings);
             }
         });
@@ -730,58 +749,6 @@ impl EguiConsole {
             })
             .response;
         resp.on_hover_text(tooltip);
-    }
-
-    fn fdd_tooltip(title: &str, info: &FddDriveStatus, act: DiskActivityKind) -> String {
-        let state = match act {
-            DiskActivityKind::Idle => {
-                if info.inserted {
-                    "Idle"
-                } else {
-                    "Empty"
-                }
-            }
-            DiskActivityKind::Read => "Reading",
-            DiskActivityKind::Write => "Writing",
-        };
-        match info
-            .path
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-        {
-            Some(name) => format!("{title}: {name} [{state}]"),
-            None => format!("{title}: [{state}]"),
-        }
-    }
-
-    fn hdd_tooltip(title: &str, info: &SasiDriveStatus, act: DiskActivityKind) -> String {
-        let state = match act {
-            DiskActivityKind::Idle => {
-                if info.mounted {
-                    "Idle"
-                } else {
-                    "Not mounted"
-                }
-            }
-            DiskActivityKind::Read => "Reading",
-            DiskActivityKind::Write => "Writing",
-        };
-        match (
-            info.path
-                .as_ref()
-                .and_then(|p| p.file_name())
-                .and_then(|n| n.to_str()),
-            info.geometry,
-        ) {
-            (Some(name), Some(geom)) => format!(
-                "{title}: {name} ({} {} {}) [{state}]",
-                geom.interface.label(),
-                geom.format.label(),
-                geom.capacity_label()
-            ),
-            _ => format!("{title}: [{state}]"),
-        }
     }
 }
 

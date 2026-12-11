@@ -9,6 +9,7 @@ mod cpal_audio;
 mod disk_creator;
 mod egui_console;
 mod emulator;
+mod i18n;
 mod keymap;
 mod settings_ui;
 mod soft_keyboard;
@@ -97,7 +98,10 @@ fn main() {
     if let Err(e) = eframe::run_native(
         APP_NAME,
         options,
-        Box::new(move |_cc| Ok(Box::new(QuteBeeApp::new(store, autostart)))),
+        Box::new(move |cc| {
+            i18n::apply_ui_fonts(&cc.egui_ctx, store.config.ui.language);
+            Ok(Box::new(QuteBeeApp::new(store, autostart)))
+        }),
     ) {
         eprintln!("Error: {e}");
         std::process::exit(EXIT_FAILURE);

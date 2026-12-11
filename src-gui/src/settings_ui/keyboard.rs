@@ -5,6 +5,10 @@ use crate::color_map::{
     CAPTURE_PROMPT_AMBER, CUSTOM_BINDING_BLUE, DUPLICATE_KEYMAP_WARNING, STATUS_ERROR, STATUS_OK,
 };
 use crate::config::{ConfigStore, EditableConfig};
+use crate::i18n::{
+    fmt_key_assign_outcome, fmt_key_category, fmt_keymap_cleared, fmt_keymap_duplicates,
+    fmt_keymap_reset, fmt_not_found, texts,
+};
 use crate::keymap::{KeyMapConfig, Pc98KeyCategory, PC98_KEY_CATALOG};
 use eframe::egui;
 use std::path::Path;
@@ -19,11 +23,22 @@ impl SettingsUiState {
         cfg: &mut EditableConfig,
         is_running: bool,
     ) {
-        ui.heading("PC-9801 Keyboard Mapping (Key Swapping)");
+        let lang = cfg.ui.language;
+        let tr = texts(lang);
+
+        ui.heading(tr.kbd_heading);
         if is_running {
-            ui.small("Keymap changes take effect immediately on Apply.");
+            ui.small(tr.kbd_live_hint);
         }
         ui.add_space(4.0);
+
+        ui.checkbox(
+            &mut cfg.ui.soft_keyboard_physical_input,
+            tr.kbd_soft_phys_checkbox,
+        )
+        .on_hover_text(tr.kbd_soft_phys_hover);
+        ui.add_space(6.0);
+        ui.separator();
 
         let base_map = cfg.resolve_base_keymap(config_path);
         let default_map = KeyMapConfig::default_pc98();
@@ -31,7 +46,7 @@ impl SettingsUiState {
         let mut effective_changed = false;
 
         ui.horizontal_wrapped(|ui| {
-            ui.label("Keymap file:");
+            ui.label(tr.kbd_file_label);
             match cfg
                 .ui
                 .keymap_file
@@ -43,14 +58,14 @@ impl SettingsUiState {
                     let resolved = ConfigStore::resolve_entry_path(config_path, entry);
                     ui.monospace(entry);
                     if resolved.is_file() {
-                        ui.colored_label(STATUS_OK, "[OK]");
+                        ui.colored_label(STATUS_OK, tr.status_badge_ok);
                     } else {
-                        ui.colored_label(STATUS_ERROR, "[Missing]")
-                            .on_hover_text(format!("Not found: {}", resolved.display()));
+                        ui.colored_label(STATUS_ERROR, tr.status_badge_missing)
+                            .on_hover_text(fmt_not_found(lang, &resolved));
                     }
                 }
                 None => {
-                    ui.small("(Built-in Default)");
+                    ui.small(tr.kbd_builtin_default);
                 }
             }
         });
@@ -58,14 +73,14 @@ impl SettingsUiState {
         ui.horizontal_wrapped(|ui| {
             let dialog_busy = self.pending_dialog.is_open();
             if ui
-                .add_enabled(!dialog_busy, egui::Button::new("Load Keymap..."))
+                .add_enabled(!dialog_busy, egui::Button::new(tr.kbd_load_btn))
                 .clicked()
             {
                 self.capturing_pc98_id = None;
                 let mut dialog = rfd::AsyncFileDialog::new()
-                    .set_title("Load Keymap TOML")
-                    .add_filter("Keymap TOML", KEYMAP_DIALOG_EXTENSIONS)
-                    .add_filter("All Files", &["*"]);
+                    .set_title(tr.kbd_load_dialog)
+                    .add_filter(tr.filter_keymap_toml, KEYMAP_DIALOG_EXTENSIONS)
+                    .add_filter(tr.filter_all_files, &["*"]);
                 let dir = ConfigStore::config_base_dir(config_path);
                 if dir.is_dir() {
                     dialog = dialog.set_directory(dir);
@@ -75,15 +90,15 @@ impl SettingsUiState {
             }
 
             if ui
-                .add_enabled(!dialog_busy, egui::Button::new("Save Keymap..."))
+                .add_enabled(!dialog_busy, egui::Button::new(tr.kbd_save_btn))
                 .clicked()
             {
                 self.capturing_pc98_id = None;
                 let mut dialog = rfd::AsyncFileDialog::new()
-                    .set_title("Save Keymap TOML")
+                    .set_title(tr.kbd_save_dialog)
                     .set_file_name("keymap.toml")
-                    .add_filter("Keymap TOML", KEYMAP_DIALOG_EXTENSIONS)
-                    .add_filter("All Files", &["*"]);
+                    .add_filter(tr.filter_keymap_toml, KEYMAP_DIALOG_EXTENSIONS)
+                    .add_filter(tr.filter_all_files, &["*"]);
                 let dir = ConfigStore::config_base_dir(config_path);
                 if dir.is_dir() {
                     dialog = dialog.set_directory(dir);
@@ -95,25 +110,23 @@ impl SettingsUiState {
             if ui
                 .add_enabled(
                     cfg.ui.keymap_file.is_some(),
-                    egui::Button::new("Detach File"),
+                    egui::Button::new(tr.kbd_detach_btn),
                 )
-                .on_hover_text(
-                    "Stop referencing external keymap file (keeps current edits inline in config.toml).",
-                )
+                .on_hover_text(tr.kbd_detach_hover)
                 .clicked()
             {
                 self.capturing_pc98_id = None;
                 cfg.ui.keymap_file = None;
                 cfg.ui.keymap = effective.diff_against(&default_map);
-                self.keymap_status = Some((false, "Detached keymap file (stored inline)".into()));
+                self.keymap_status = Some((false, tr.kbd_detached_msg.into()));
             }
 
-            if ui.button("Reset All to Default").clicked() {
+            if ui.button(tr.kbd_reset_all_btn).clicked() {
                 self.capturing_pc98_id = None;
                 cfg.ui.keymap_file = None;
                 cfg.ui.keymap.clear();
                 effective = KeyMapConfig::default_pc98();
-                self.keymap_status = Some((false, "Restored built-in default keymap".into()));
+                self.keymap_status = Some((false, tr.kbd_restored_default_msg.into()));
             }
         });
 
@@ -132,7 +145,7 @@ impl SettingsUiState {
                 .join("; ");
             ui.colored_label(
                 DUPLICATE_KEYMAP_WARNING,
-                format!("Duplicate host key bindings detected: {details}"),
+                fmt_keymap_duplicates(lang, &details),
             );
         }
 
@@ -150,9 +163,10 @@ impl SettingsUiState {
                 })
             });
             if let Some(host_key) = captured_key {
-                let msg = effective.assign_primary(target_id, host_key, self.swap_on_conflict);
+                let outcome =
+                    effective.assign_primary_outcome(target_id, host_key, self.swap_on_conflict);
                 self.capturing_pc98_id = None;
-                self.keymap_status = Some((false, msg));
+                self.keymap_status = Some((false, fmt_key_assign_outcome(lang, &outcome)));
                 effective_changed = true;
             }
         }
@@ -161,7 +175,7 @@ impl SettingsUiState {
         ui.separator();
 
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.keymap_category, None, "All");
+            ui.selectable_value(&mut self.keymap_category, None, tr.kbd_cat_all);
             for cat in [
                 Pc98KeyCategory::Main,
                 Pc98KeyCategory::Function,
@@ -169,22 +183,23 @@ impl SettingsUiState {
                 Pc98KeyCategory::Tenkey,
                 Pc98KeyCategory::Modifier,
             ] {
-                ui.selectable_value(&mut self.keymap_category, Some(cat), cat.label());
+                ui.selectable_value(
+                    &mut self.keymap_category,
+                    Some(cat),
+                    fmt_key_category(lang, cat),
+                );
             }
         });
 
         ui.horizontal_wrapped(|ui| {
-            ui.label("Search:");
+            ui.label(tr.kbd_search_label);
             ui.add(
                 egui::TextEdit::singleline(&mut self.keymap_filter)
-                    .hint_text("e.g. HELP, XFER, Shift, F1")
+                    .hint_text(tr.kbd_search_hint)
                     .desired_width(180.0),
             );
-            ui.checkbox(&mut self.swap_on_conflict, "Swap on conflict")
-                .on_hover_text(
-                    "When checked, assigning a host key already bound to another PC-98 key \
-                     swaps the two bindings automatically.",
-                );
+            ui.checkbox(&mut self.swap_on_conflict, tr.kbd_swap_on_conflict)
+                .on_hover_text(tr.kbd_swap_on_conflict_hover);
         });
         ui.add_space(4.0);
 
@@ -195,10 +210,10 @@ impl SettingsUiState {
             .striped(true)
             .spacing([10.0, 4.0])
             .show(ui, |ui| {
-                ui.strong("PC-98 Key");
-                ui.strong("Scan");
-                ui.strong("Host Key(s)");
-                ui.strong("Actions");
+                ui.strong(tr.kbd_col_pc98_key);
+                ui.strong(tr.kbd_col_scan);
+                ui.strong(tr.kbd_col_host_keys);
+                ui.strong(tr.kbd_col_actions);
                 ui.end_row();
 
                 for def in PC98_KEY_CATALOG {
@@ -211,7 +226,7 @@ impl SettingsUiState {
                     let bound = effective.host_keys_for(def.id);
                     let has_binding = !bound.is_empty();
                     let bound_text = if !has_binding {
-                        "(Unassigned)".to_string()
+                        tr.kbd_unassigned.to_string()
                     } else {
                         bound.join(", ")
                     };
@@ -236,7 +251,7 @@ impl SettingsUiState {
                     ui.monospace(format!("0x{:02X}", def.scan_code));
 
                     if is_capturing {
-                        ui.colored_label(CAPTURE_PROMPT_AMBER, "Press any host key...");
+                        ui.colored_label(CAPTURE_PROMPT_AMBER, tr.kbd_press_any_key);
                     } else if has_binding {
                         ui.small(&bound_text);
                     } else {
@@ -245,30 +260,28 @@ impl SettingsUiState {
 
                     ui.horizontal(|ui| {
                         if is_capturing {
-                            if ui.small_button("Cancel").clicked() {
+                            if ui.small_button(tr.btn_cancel).clicked() {
                                 self.capturing_pc98_id = None;
                             }
-                        } else if ui.small_button("Assign").clicked() {
+                        } else if ui.small_button(tr.kbd_btn_assign).clicked() {
                             self.capturing_pc98_id = Some(def.id);
                         }
                         if ui
-                            .add_enabled(has_binding, egui::Button::new("Clear").small())
+                            .add_enabled(has_binding, egui::Button::new(tr.btn_clear).small())
                             .clicked()
                         {
                             self.capturing_pc98_id = None;
                             effective.clear_binding(def.id);
-                            self.keymap_status =
-                                Some((false, format!("Cleared binding for '{}'", def.label)));
+                            self.keymap_status = Some((false, fmt_keymap_cleared(lang, def.label)));
                             effective_changed = true;
                         }
                         if ui
-                            .add_enabled(is_custom, egui::Button::new("Reset").small())
+                            .add_enabled(is_custom, egui::Button::new(tr.btn_reset).small())
                             .clicked()
                         {
                             self.capturing_pc98_id = None;
                             effective.reset_key(def.id);
-                            self.keymap_status =
-                                Some((false, format!("Reset '{}' to default", def.label)));
+                            self.keymap_status = Some((false, fmt_keymap_reset(lang, def.label)));
                             effective_changed = true;
                         }
                     });

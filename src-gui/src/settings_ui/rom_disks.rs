@@ -3,6 +3,7 @@
 use super::{SettingsDialogTarget, SettingsUiState, FDD_DIALOG_EXTENSIONS, HDD_DIALOG_EXTENSIONS};
 use crate::color_map::{RESTART_REQUIRED_WARNING, STATUS_ERROR, STATUS_OK};
 use crate::config::{ConfigStore, EditableConfig};
+use crate::i18n::{fmt_hdd_incompatible, fmt_hdd_ok, texts, UiLanguage};
 use eframe::egui;
 use qutebee_core::emu_api::HddImage;
 use std::path::Path;
@@ -17,22 +18,22 @@ impl SettingsUiState {
         cfg: &mut EditableConfig,
         is_running: bool,
     ) {
+        let lang = cfg.ui.language;
+        let tr = texts(lang);
+
         ui.add_space(12.0);
         ui.separator();
         ui.horizontal(|ui| {
-            ui.heading("Floppy Disk Images (FDD)");
+            ui.heading(tr.rd_fdd_heading);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Create Blank Disk Image (*.img)...").clicked() {
+                if ui.button(tr.rd_create_blank_btn).clicked() {
                     self.create_disk_requested = true;
                 }
             });
         });
-        ui.small(
-            "Supported formats: FDI, D88/D98, NFD (R0/R1), FDD (VFD), FIX, FIM, DCU/DCP, DIP, \
-             HDM, FLP, BIN, IMG, TFD, DSK, 2HD (raw), HD5, HDB.",
-        );
+        ui.small(tr.rd_fdd_formats);
         if is_running {
-            ui.small("FDD image and write-protect changes applied here take effect immediately.");
+            ui.small(tr.rd_fdd_live_hint);
         }
         ui.add_space(4.0);
 
@@ -43,7 +44,8 @@ impl SettingsUiState {
             &mut cfg.machine.pc98.fd0,
             &mut cfg.machine.pc98.fd0_write_protect,
             SettingsDialogTarget::Fd0,
-            "Select FDD1 (A:) Image",
+            tr.rd_fdd1_dialog_title,
+            lang,
         );
         self.draw_fdd_row(
             ui,
@@ -52,20 +54,16 @@ impl SettingsUiState {
             &mut cfg.machine.pc98.fd1,
             &mut cfg.machine.pc98.fd1_write_protect,
             SettingsDialogTarget::Fd1,
-            "Select FDD2 (B:) Image",
+            tr.rd_fdd2_dialog_title,
+            lang,
         );
 
         ui.add_space(12.0);
         ui.separator();
-        ui.heading("Hard Disk Images (SASI <=40MB / IDE >40MB..=2GB)");
-        ui.small(
-            "Supported formats: HDI, NHD, THD, VHD/HDD, IMG (SASI 256B/sec or IDE 256B/512B/sec up to 2GB).",
-        );
+        ui.heading(tr.rd_hdd_heading);
+        ui.small(tr.rd_hdd_formats);
         if is_running {
-            ui.colored_label(
-                RESTART_REQUIRED_WARNING,
-                "Changing HDD images requires restarting the emulator (use 'Apply & Restart').",
-            );
+            ui.colored_label(RESTART_REQUIRED_WARNING, tr.rd_hdd_restart_warn);
         }
         ui.add_space(4.0);
 
@@ -76,7 +74,8 @@ impl SettingsUiState {
             "HDD1 (SASI #0)",
             &mut cfg.machine.pc98.hd0,
             SettingsDialogTarget::Hd0,
-            "Select HDD1 (SASI #0) Image",
+            tr.rd_hdd1_dialog_title,
+            lang,
         );
         self.draw_hdd_row(
             ui,
@@ -85,72 +84,75 @@ impl SettingsUiState {
             "HDD2 (SASI #1)",
             &mut cfg.machine.pc98.hd1,
             SettingsDialogTarget::Hd1,
-            "Select HDD2 (SASI #1) Image",
+            tr.rd_hdd2_dialog_title,
+            lang,
         );
 
-        ui.heading("PC-9801 ROM Images");
+        ui.heading(tr.rd_rom_heading);
         if is_running {
-            ui.colored_label(
-                RESTART_REQUIRED_WARNING,
-                "Changing ROM paths requires restarting the emulator (use 'Apply & Restart').",
-            );
+            ui.colored_label(RESTART_REQUIRED_WARNING, tr.rd_rom_restart_warn);
         }
         ui.add_space(4.0);
 
         self.draw_path_row(
             ui,
             config_path,
-            "BIOS ROM (96KB, required)",
+            tr.rd_bios_label,
             &mut cfg.machine.pc98.bios_rom,
             SettingsDialogTarget::BiosRom,
-            "Select PC-98 BIOS ROM (96KB)",
-            "ROM Files",
+            tr.rd_bios_dialog,
+            tr.filter_rom_files,
             ROM_DIALOG_EXTENSIONS,
             true,
+            lang,
         );
         self.draw_path_row(
             ui,
             config_path,
-            "ITF ROM (32KB, required)",
+            tr.rd_itf_label,
             &mut cfg.machine.pc98.itf_rom,
             SettingsDialogTarget::ItfRom,
-            "Select PC-98 ITF ROM (32KB)",
-            "ROM Files",
+            tr.rd_itf_dialog,
+            tr.filter_rom_files,
             ROM_DIALOG_EXTENSIONS,
             true,
+            lang,
         );
         self.draw_path_row(
             ui,
             config_path,
-            "Font ROM (optional)",
+            tr.rd_font_label,
             &mut cfg.machine.pc98.font_rom,
             SettingsDialogTarget::FontRom,
-            "Select PC-98 Font ROM",
-            "ROM Files",
+            tr.rd_font_dialog,
+            tr.filter_rom_files,
             ROM_DIALOG_EXTENSIONS,
             false,
+            lang,
         );
         self.draw_path_row(
             ui,
             config_path,
-            "Sound ROM (16KB, optional)",
+            tr.rd_sound_rom_label,
             &mut cfg.machine.pc98.sound_rom,
             SettingsDialogTarget::SoundRom,
-            "Select PC-9801-86 Sound ROM (16KB)",
-            "ROM Files",
+            tr.rd_sound_rom_dialog,
+            tr.filter_rom_files,
             ROM_DIALOG_EXTENSIONS,
             false,
+            lang,
         );
         self.draw_path_row(
             ui,
             config_path,
-            "SASI BIOS ROM (4KB, optional — built-in stub used when omitted)",
+            tr.rd_sasi_rom_label,
             &mut cfg.machine.pc98.sasi_rom,
             SettingsDialogTarget::SasiRom,
-            "Select PC-98 SASI Extension BIOS ROM (4KB)",
-            "ROM Files",
+            tr.rd_sasi_rom_dialog,
+            tr.filter_rom_files,
             ROM_DIALOG_EXTENSIONS,
             false,
+            lang,
         );
     }
 
@@ -164,7 +166,9 @@ impl SettingsUiState {
         write_protect: &mut bool,
         target: SettingsDialogTarget,
         dialog_title: &str,
+        lang: UiLanguage,
     ) {
+        let tr = texts(lang);
         self.draw_path_row(
             ui,
             config_path,
@@ -172,17 +176,15 @@ impl SettingsUiState {
             slot,
             target,
             dialog_title,
-            "PC-98 Floppy Images",
+            tr.filter_pc98_floppy,
             FDD_DIALOG_EXTENSIONS,
             false,
+            lang,
         );
         ui.horizontal(|ui| {
             ui.add_space(16.0);
-            ui.checkbox(write_protect, "Write Protect (read-only)")
-                .on_hover_text(
-                    "Prevents the guest OS/software from writing to this floppy image. \
-                     Host read-only files and D88 header flags are also respected.",
-                );
+            ui.checkbox(write_protect, tr.rd_fdd_wp_checkbox)
+                .on_hover_text(tr.rd_fdd_wp_hover);
         });
         ui.add_space(4.0);
     }
@@ -197,7 +199,9 @@ impl SettingsUiState {
         slot: &mut Option<String>,
         target: SettingsDialogTarget,
         dialog_title: &str,
+        lang: UiLanguage,
     ) {
+        let tr = texts(lang);
         self.draw_path_row(
             ui,
             config_path,
@@ -205,9 +209,10 @@ impl SettingsUiState {
             slot,
             target,
             dialog_title,
-            "PC-98 SASI HDD Images",
+            tr.filter_pc98_hdd,
             HDD_DIALOG_EXTENSIONS,
             false,
+            lang,
         );
         if let Some(entry) = slot.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let resolved = ConfigStore::resolve_entry_path(config_path, entry);
@@ -224,22 +229,10 @@ impl SettingsUiState {
                         ui.add_space(16.0);
                         match probe_res {
                             Ok(geom) => {
-                                ui.colored_label(
-                                    STATUS_OK,
-                                    format!(
-                                        "{} OK: {} {} ({}C x {}H x {}S x {}B)",
-                                        geom.interface.label(),
-                                        geom.format.label(),
-                                        geom.capacity_label(),
-                                        geom.cylinders,
-                                        geom.surfaces,
-                                        geom.sectors,
-                                        geom.sector_size
-                                    ),
-                                );
+                                ui.colored_label(STATUS_OK, fmt_hdd_ok(lang, geom));
                             }
                             Err(err) => {
-                                ui.colored_label(STATUS_ERROR, format!("HDD incompatible: {err}"));
+                                ui.colored_label(STATUS_ERROR, fmt_hdd_incompatible(lang, err));
                             }
                         }
                     });

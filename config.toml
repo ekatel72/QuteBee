@@ -48,3 +48,5 @@ midi = 1.0
 
 [ui]
 mouse_sensitivity = 0.75
+language = "eng"
+soft_keyboard_physical_input = false

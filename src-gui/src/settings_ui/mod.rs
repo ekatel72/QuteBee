@@ -9,6 +9,10 @@ mod system;
 use crate::async_dialog::PendingFileDialog;
 use crate::color_map::{STATUS_ERROR, STATUS_OK};
 use crate::config::{ConfigStore, EditableConfig};
+use crate::i18n::{
+    fmt_keymap_load_failed, fmt_keymap_loaded, fmt_keymap_save_failed, fmt_keymap_saved,
+    fmt_not_found, texts, UiLanguage,
+};
 use crate::keymap::{KeyMapConfig, Pc98KeyCategory};
 use eframe::egui;
 use qutebee_core::emu_api::{HddGeometry, Sf2Metadata};
@@ -100,6 +104,7 @@ impl SettingsUiState {
         ctx: &egui::Context,
         config_path: &Path,
         cfg: &mut EditableConfig,
+        lang: UiLanguage,
     ) {
         let Some((target, Some(picked))) = self.pending_dialog.poll(ctx) else {
             return;
@@ -151,10 +156,10 @@ impl SettingsUiState {
                     let rel = ConfigStore::path_to_config_string(config_path, &picked);
                     cfg.ui.keymap_file = Some(rel.clone());
                     cfg.ui.keymap.clear();
-                    self.keymap_status = Some((false, format!("Loaded keymap: {rel}")));
+                    self.keymap_status = Some((false, fmt_keymap_loaded(lang, &rel)));
                 }
                 Err(err) => {
-                    self.keymap_status = Some((true, format!("Load failed: {err:#}")));
+                    self.keymap_status = Some((true, fmt_keymap_load_failed(lang, &err)));
                 }
             },
             SettingsDialogTarget::SaveKeymap => {
@@ -164,10 +169,10 @@ impl SettingsUiState {
                         let rel = ConfigStore::path_to_config_string(config_path, &picked);
                         cfg.ui.keymap_file = Some(rel.clone());
                         cfg.ui.keymap.clear();
-                        self.keymap_status = Some((false, format!("Saved keymap: {rel}")));
+                        self.keymap_status = Some((false, fmt_keymap_saved(lang, &rel)));
                     }
                     Err(err) => {
-                        self.keymap_status = Some((true, format!("Save failed: {err:#}")));
+                        self.keymap_status = Some((true, fmt_keymap_save_failed(lang, &err)));
                     }
                 }
             }
@@ -181,18 +186,20 @@ impl SettingsUiState {
         cfg: &mut EditableConfig,
         is_running: bool,
     ) {
-        self.poll_pending_dialog(ui.ctx(), config_path, cfg);
+        let lang = cfg.ui.language;
+        let tr = texts(lang);
+        self.poll_pending_dialog(ui.ctx(), config_path, cfg, lang);
 
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.active_tab, SettingsTab::System, "System / Clock");
-            ui.selectable_value(&mut self.active_tab, SettingsTab::RomDisks, "ROM & Disks");
-            ui.selectable_value(&mut self.active_tab, SettingsTab::Sound, "Sound");
-            ui.selectable_value(&mut self.active_tab, SettingsTab::Keyboard, "Keyboard");
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.active_tab, SettingsTab::System, tr.tab_system);
             ui.selectable_value(
                 &mut self.active_tab,
-                SettingsTab::Switches,
-                "DIPSW & Memory SW",
+                SettingsTab::RomDisks,
+                tr.tab_rom_disks,
             );
+            ui.selectable_value(&mut self.active_tab, SettingsTab::Sound, tr.tab_sound);
+            ui.selectable_value(&mut self.active_tab, SettingsTab::Keyboard, tr.tab_keyboard);
+            ui.selectable_value(&mut self.active_tab, SettingsTab::Switches, tr.tab_switches);
         });
         if self.active_tab != SettingsTab::Keyboard {
             self.capturing_pc98_id = None;
@@ -225,24 +232,26 @@ impl SettingsUiState {
         filter_name: &str,
         extensions: &[&str],
         required: bool,
+        lang: UiLanguage,
     ) {
+        let tr = texts(lang);
         ui.horizontal(|ui| {
             ui.label(label);
             match slot.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 Some(entry) => {
                     let resolved = ConfigStore::resolve_entry_path(config_path, entry);
                     if resolved.is_file() {
-                        ui.colored_label(STATUS_OK, "[OK]");
+                        ui.colored_label(STATUS_OK, tr.status_badge_ok);
                     } else {
-                        ui.colored_label(STATUS_ERROR, "[Missing]")
-                            .on_hover_text(format!("Not found: {}", resolved.display()));
+                        ui.colored_label(STATUS_ERROR, tr.status_badge_missing)
+                            .on_hover_text(fmt_not_found(lang, &resolved));
                     }
                 }
                 None if required => {
-                    ui.colored_label(STATUS_ERROR, "[Required]");
+                    ui.colored_label(STATUS_ERROR, tr.status_badge_required);
                 }
                 None => {
-                    ui.small("(None)");
+                    ui.small(tr.status_badge_none);
                 }
             }
         });
@@ -251,7 +260,7 @@ impl SettingsUiState {
             let mut text = slot.clone().unwrap_or_default();
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut text)
-                    .desired_width((ui.available_width() - 130.0).max(160.0)),
+                    .desired_width((ui.available_width() - 135.0).max(160.0)),
             );
             if resp.changed() {
                 let trimmed = text.trim();
@@ -265,14 +274,14 @@ impl SettingsUiState {
             if ui
                 .add_enabled(
                     !self.pending_dialog.is_open(),
-                    egui::Button::new("Browse..."),
+                    egui::Button::new(tr.btn_browse),
                 )
                 .clicked()
             {
                 let mut dialog = rfd::AsyncFileDialog::new()
                     .set_title(dialog_title)
                     .add_filter(filter_name, extensions)
-                    .add_filter("All Files", &["*"]);
+                    .add_filter(tr.filter_all_files, &["*"]);
                 let initial_dir = slot
                     .as_deref()
                     .map(|s| ConfigStore::resolve_entry_path(config_path, s))
@@ -286,7 +295,7 @@ impl SettingsUiState {
             }
 
             if ui
-                .add_enabled(slot.is_some(), egui::Button::new("Clear"))
+                .add_enabled(slot.is_some(), egui::Button::new(tr.btn_clear))
                 .clicked()
             {
                 *slot = None;
