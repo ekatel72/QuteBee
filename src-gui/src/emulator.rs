@@ -4,8 +4,8 @@ use crate::cpal_audio::{AudioRingBuffer, CpalAudio};
 use anyhow::{anyhow, Result};
 use eframe::egui;
 use qutebee_core::emu_api::{
-    AudioVolumeConfig, CpuModel, DiskActivityKind, EmuCore, FddDriveStatus, LoadedSoundFont,
-    ResetKind, SasiDriveStatus, PC98_DEFAULT_DIPSW, PC98_DEFAULT_MEMSW,
+    AudioVolumeConfig, CpuModel, DiagnosticCapture, DiskActivityKind, EmuCore, FddDriveStatus,
+    LoadedSoundFont, ResetKind, SasiDriveStatus, PC98_DEFAULT_DIPSW, PC98_DEFAULT_MEMSW,
 };
 use qutebee_core::input_adapter::InputProcessor;
 use qutebee_core::machine::MachineConfig;
@@ -61,6 +61,10 @@ pub enum EmuCommand {
     ApplySettings(LiveSettingsUpdate),
     SetSoundFont {
         loaded: Option<LoadedSoundFont>,
+    },
+    CaptureDiagnostic {
+        frames: u32,
+        reply_tx: Sender<DiagnosticCapture>,
     },
     Shutdown,
 }
@@ -237,6 +241,12 @@ impl EmulatorRunner {
         self.send_command(EmuCommand::SetSoundFont { loaded });
     }
 
+    pub fn request_diagnostic_capture(&self, frames: u32) -> Receiver<DiagnosticCapture> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.send_command(EmuCommand::CaptureDiagnostic { frames, reply_tx });
+        reply_rx
+    }
+
     pub fn status_snapshot(&self) -> EmuStatusSnapshot {
         lock_unpoisoned(&self.status).clone()
     }
@@ -344,6 +354,7 @@ impl EmulatorRunner {
         let mut hdd_hold: [(DiskActivityKind, u8); 2] = [(DiskActivityKind::Idle, 0); 2];
         let mut last_fdd_act = [DiskActivityKind::Idle; 2];
         let mut last_hdd_act = [DiskActivityKind::Idle; 2];
+        let mut pending_diag_reply: Option<Sender<DiagnosticCapture>> = None;
 
         while running.load(Ordering::Relaxed) {
             // 1. Drain control commands from GUI.
@@ -407,6 +418,7 @@ impl EmulatorRunner {
                     }
                     EmuCommand::Reset { kind, held_keys } => {
                         local_events.clear();
+                        pending_diag_reply = None;
                         lock_unpoisoned(&input_events).clear();
                         if let Err(e) = machine.reset(kind) {
                             log::error!("System reset ({kind:?}) failed: {e}");
@@ -452,8 +464,18 @@ impl EmulatorRunner {
                         }
                         status_changed = true;
                     }
+                    EmuCommand::CaptureDiagnostic { frames, reply_tx } => {
+                        if frames == 0 {
+                            let _ = reply_tx.send(machine.capture_instant_diagnostic());
+                            egui_ctx.request_repaint();
+                        } else {
+                            machine.start_debug_probe(frames, false);
+                            pending_diag_reply = Some(reply_tx);
+                        }
+                    }
                     EmuCommand::Shutdown => {
                         running.store(false, Ordering::Relaxed);
+                        pending_diag_reply = None;
                         break;
                     }
                 }
@@ -470,6 +492,14 @@ impl EmulatorRunner {
             }
             let frame_out =
                 machine.run_frame_output(&mut local_events, FrameCaptureOptions::default());
+            if pending_diag_reply.is_some() {
+                if let Some(capture) = machine.take_diagnostic_capture() {
+                    if let Some(tx) = pending_diag_reply.take() {
+                        let _ = tx.send(capture);
+                        egui_ctx.request_repaint();
+                    }
+                }
+            }
 
             // 3. Debounced auto-flush when guest writes to a floppy/HDD image.
             if machine.has_dirty_disk() {

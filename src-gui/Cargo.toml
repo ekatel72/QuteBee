@@ -21,3 +21,4 @@ rfd = "0.17"
 serde = { version = "1.0.229", features = ["derive"] }
 toml = "1.0.7"
 toml_edit = "0.25.21"
+chrono = "0.4"

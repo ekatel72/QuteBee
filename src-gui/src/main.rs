@@ -6,6 +6,7 @@ mod cli;
 mod color_map;
 mod config;
 mod cpal_audio;
+mod diagnostic;
 mod disk_creator;
 mod egui_console;
 mod emulator;

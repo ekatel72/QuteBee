@@ -2,7 +2,7 @@
 
 use crate::color_map::{
     LED_IDLE_ABSENT_FILL, LED_IDLE_ABSENT_STROKE, LED_IDLE_PRESENT_FILL, LED_IDLE_PRESENT_STROKE,
-    LED_READ_FILL, LED_READ_STROKE, LED_WRITE_FILL, LED_WRITE_STROKE, STATUS_ERROR,
+    LED_READ_FILL, LED_READ_STROKE, LED_WRITE_FILL, LED_WRITE_STROKE, STATUS_ERROR, STATUS_OK,
 };
 use crate::emulator::EmuStatusSnapshot;
 use crate::i18n::{
@@ -42,7 +42,11 @@ pub enum MenuAction {
     FlushFloppies,
     ToggleSoftwareKeyboard,
     SetLanguage(UiLanguage),
+    ExportDiagnosticText,
+    ExportDiagnosticJson,
+    OpenAbout,
     DismissError,
+    DismissNotice,
 }
 
 fn convert_argb_to_rgba(fb: &FrameBuffer, dst: &mut [Color32]) {
@@ -180,12 +184,15 @@ impl EguiConsole {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_top_bar(
         &self,
         ui: &mut egui::Ui,
         status: &EmuStatusSnapshot,
         config_dirty: bool,
         soft_kbd_open: bool,
+        diag_collecting: bool,
+        notice: Option<&str>,
         lang: UiLanguage,
     ) -> Vec<MenuAction> {
         let tr = texts(lang);
@@ -284,6 +291,31 @@ impl EguiConsole {
                         });
                     });
 
+                    ui.menu_button(tr.menu_help, |ui| {
+                        let txt_resp = ui
+                            .add_enabled(
+                                !diag_collecting,
+                                egui::Button::new(tr.menu_export_diag_text),
+                            )
+                            .on_disabled_hover_text(tr.menu_export_diag_busy_hover);
+                        if txt_resp.clicked() {
+                            actions.push(MenuAction::ExportDiagnosticText);
+                        }
+                        let json_resp = ui
+                            .add_enabled(
+                                !diag_collecting,
+                                egui::Button::new(tr.menu_export_diag_json),
+                            )
+                            .on_disabled_hover_text(tr.menu_export_diag_busy_hover);
+                        if json_resp.clicked() {
+                            actions.push(MenuAction::ExportDiagnosticJson);
+                        }
+                        ui.separator();
+                        if ui.button(tr.menu_about).clicked() {
+                            actions.push(MenuAction::OpenAbout);
+                        }
+                    });
+
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let mem_suffix = if status.ext_mem_kb > 0 {
                             format!(", +{}", format_ext_mem_label(status.ext_mem_kb))
@@ -306,6 +338,21 @@ impl EguiConsole {
                     ui.colored_label(STATUS_ERROR, err);
                     if ui.small_button(tr.btn_dismiss).clicked() {
                         actions.push(MenuAction::DismissError);
+                    }
+                });
+            }
+            if diag_collecting {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(tr.diag_collecting_notice);
+                });
+            } else if let Some(msg) = notice {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.colored_label(STATUS_OK, msg);
+                    if ui.small_button(tr.btn_dismiss).clicked() {
+                        actions.push(MenuAction::DismissNotice);
                     }
                 });
             }

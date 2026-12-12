@@ -253,6 +253,21 @@ pub struct Texts {
     pub menu_software_keyboard: &'static str,
     pub menu_language: &'static str,
     pub btn_dismiss: &'static str,
+    pub menu_help: &'static str,
+    pub menu_export_diag_text: &'static str,
+    pub menu_export_diag_json: &'static str,
+    pub menu_export_diag_busy_hover: &'static str,
+    pub menu_about: &'static str,
+    pub diag_collecting_notice: &'static str,
+    pub diag_save_dialog_title_text: &'static str,
+    pub diag_save_dialog_title_json: &'static str,
+    pub filter_text_files: &'static str,
+    pub filter_json_files: &'static str,
+    pub about_title: &'static str,
+    pub about_tagline: &'static str,
+    pub about_license_label: &'static str,
+    pub about_privacy_note: &'static str,
+    pub btn_close: &'static str,
 
     // --- Main Viewport & Status Bar ---
     pub waiting_video_signal: &'static str,
@@ -494,6 +509,22 @@ pub const TEXTS_ENG: Texts = Texts {
     menu_software_keyboard: "Software Keyboard",
     menu_language: "Language",
     btn_dismiss: "Dismiss",
+    menu_help: "Help",
+    menu_export_diag_text: "Export Diagnostic Report (Text)...",
+    menu_export_diag_json: "Export Diagnostic Report (JSON)...",
+    menu_export_diag_busy_hover: "Diagnostic capture is already in progress...",
+    menu_about: "About QuteBee...",
+    diag_collecting_notice: "Collecting diagnostic report (30 frames)...",
+    diag_save_dialog_title_text: "Export Diagnostic Report (Text)",
+    diag_save_dialog_title_json: "Export Diagnostic Report (JSON)",
+    filter_text_files: "Text Files (*.txt)",
+    filter_json_files: "JSON Files (*.json)",
+    about_title: "About QuteBee",
+    about_tagline: "NEC PC-9801VX21 Emulator written in Rust",
+    about_license_label: "License: GNU General Public License v2.0 or later (GPL-2.0-or-later)",
+    about_privacy_note:
+        "Diagnostic reports redact all local ROM/disk/SoundFont file paths before saving.",
+    btn_close: "Close",
 
     // --- Main Viewport & Status Bar ---
     waiting_video_signal: "Waiting for video signal...",
@@ -811,6 +842,22 @@ pub const TEXTS_JPN: Texts = Texts {
     menu_software_keyboard: "ソフトウェアキーボード",
     menu_language: "言語 / Language",
     btn_dismiss: "閉じる",
+    menu_help: "ヘルプ",
+    menu_export_diag_text: "診断レポートを出力 (テキスト)...",
+    menu_export_diag_json: "診断レポートを出力 (JSON)...",
+    menu_export_diag_busy_hover: "診断レポートを収集中です...",
+    menu_about: "QuteBee について...",
+    diag_collecting_notice: "診断レポートを収集中 (30 フレーム)...",
+    diag_save_dialog_title_text: "診断レポートを保存 (テキスト)",
+    diag_save_dialog_title_json: "診断レポートを保存 (JSON)",
+    filter_text_files: "テキストファイル (*.txt)",
+    filter_json_files: "JSON ファイル (*.json)",
+    about_title: "QuteBee について",
+    about_tagline: "Rust 製 NEC PC-9801VX21 エミュレータ",
+    about_license_label: "ライセンス: GNU General Public License v2.0 or later (GPL-2.0-or-later)",
+    about_privacy_note:
+        "診断レポート出力時、ローカルの ROM・ディスク・SoundFont パスはすべて伏字化されます。",
+    btn_close: "閉じる",
 
     // --- Main Viewport & Status Bar ---
     waiting_video_signal: "映像信号を待機中...",
@@ -1640,6 +1687,36 @@ pub fn fmt_hdd_menu_detail(lang: UiLanguage, unit: usize, info: &SasiDriveStatus
     }
 }
 
+pub fn fmt_diag_exported(lang: UiLanguage, path: &Path) -> String {
+    match lang {
+        UiLanguage::Eng => format!("Diagnostic report saved: {}", path.display()),
+        UiLanguage::Jpn => format!("診断レポートを保存しました: {}", path.display()),
+    }
+}
+
+pub fn fmt_diag_export_failed(lang: UiLanguage, err: &str) -> String {
+    match lang {
+        UiLanguage::Eng => format!("Failed to export diagnostic report: {err}"),
+        UiLanguage::Jpn => format!("診断レポートの出力に失敗しました: {err}"),
+    }
+}
+
+pub fn fmt_diag_cancelled(lang: UiLanguage) -> String {
+    match lang {
+        UiLanguage::Eng => {
+            "Diagnostic capture was cancelled (emulator reset or stopped).".to_string()
+        }
+        UiLanguage::Jpn => "診断レポートの収集が中断されました (リセットまたは停止)。".to_string(),
+    }
+}
+
+pub fn fmt_about_version(lang: UiLanguage, version: &str, profile: &str) -> String {
+    match lang {
+        UiLanguage::Eng => format!("Version {version} ({profile} build)"),
+        UiLanguage::Jpn => format!("バージョン {version} ({profile} ビルド)"),
+    }
+}
+
 pub const fn fmt_change_section(lang: UiLanguage, section: ConfigChangeSection) -> &'static str {
     match lang {
         UiLanguage::Eng => match section {
@@ -1793,6 +1870,10 @@ mod tests {
             assert!(tr.dipsw2_bits.iter().all(|s| !s.is_empty()));
             assert!(tr.dipsw3_bits.iter().all(|s| !s.is_empty()));
             assert!(tr.memsw_descs.iter().all(|s| !s.is_empty()));
+            assert!(!tr.menu_help.is_empty());
+            assert!(!tr.menu_export_diag_text.is_empty());
+            assert!(!tr.menu_export_diag_json.is_empty());
+            assert!(!tr.about_title.is_empty());
         }
     }
 }

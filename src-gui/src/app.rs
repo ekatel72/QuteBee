@@ -3,18 +3,20 @@
 use crate::async_dialog::PendingFileDialog;
 use crate::color_map::{RESTART_REQUIRED_WARNING, STATUS_ERROR};
 use crate::config::{ConfigStore, EditableConfig};
+use crate::diagnostic::{DiagnosticFormat, DiagnosticReport, DIAGNOSTIC_PROFILE_FRAMES};
 use crate::disk_creator::{CreatedDiskOutcome, DiskCreatorDialog, PostCreateMount};
 use crate::egui_console::{EguiConsole, MenuAction};
 use crate::emulator::{EmuStatusSnapshot, EmulatorRunner, LiveSettingsUpdate};
 use crate::i18n::{
-    apply_ui_fonts, fmt_autostart_failed, fmt_exit_target_file, fmt_failed_read_path,
+    apply_ui_fonts, fmt_about_version, fmt_autostart_failed, fmt_diag_cancelled,
+    fmt_diag_export_failed, fmt_diag_exported, fmt_exit_target_file, fmt_failed_read_path,
     fmt_failed_save_config, fmt_fdd_open_title, fmt_launcher_config_path, fmt_midi_sf2_error,
     fmt_missing_config_hint, fmt_save_failed, fmt_sf2_thread_error, texts, UiLanguage,
 };
 use crate::settings_ui::{SettingsUiState, FDD_DIALOG_EXTENSIONS};
 use crate::soft_keyboard::SoftKeyboardState;
 use eframe::egui;
-use qutebee_core::emu_api::{load_sf2_file, LoadedSoundFont, ResetKind};
+use qutebee_core::emu_api::{load_sf2_file, DiagnosticCapture, LoadedSoundFont, ResetKind};
 use qutebee_core::speed_control::clamp_clock_mhz;
 use qutebee_core::sync_state::EmuInputEvent;
 use std::fs;
@@ -31,6 +33,7 @@ enum AppMode {
 
 type PendingFddSwap = (usize, Option<PathBuf>, Option<Vec<u8>>, bool);
 type Sf2LoadResult = Result<(PathBuf, LoadedSoundFont), String>;
+type PendingDiagCapture = (PathBuf, DiagnosticFormat, mpsc::Receiver<DiagnosticCapture>);
 
 pub(crate) struct QuteBeeApp {
     mode: AppMode,
@@ -62,6 +65,10 @@ pub(crate) struct QuteBeeApp {
     pending_fdd_dialog: PendingFileDialog<usize>,
     pending_sf2_load: Option<mpsc::Receiver<Sf2LoadResult>>,
     disk_creator: DiskCreatorDialog,
+    pending_diag_dialog: PendingFileDialog<DiagnosticFormat>,
+    pending_diag_capture: Option<PendingDiagCapture>,
+    status_notice: Option<String>,
+    about_open: bool,
 }
 
 impl QuteBeeApp {
@@ -108,6 +115,10 @@ impl QuteBeeApp {
             pending_fdd_dialog: PendingFileDialog::new(),
             pending_sf2_load: None,
             disk_creator: DiskCreatorDialog::new(),
+            pending_diag_dialog: PendingFileDialog::new(),
+            pending_diag_capture: None,
+            status_notice: None,
+            about_open: false,
         }
     }
 
@@ -184,6 +195,9 @@ impl QuteBeeApp {
         self.console.release_grab(ctx);
         self.pending_fdd_dialog.clear();
         self.pending_sf2_load = None;
+        self.pending_diag_dialog.clear();
+        self.pending_diag_capture = None;
+        self.status_notice = None;
         let ticks = self.console.ticks_ms();
         let _ = self.soft_keyboard.release_all(ticks, false);
         if let Some(mut old_runner) = self.runner.take() {
@@ -442,6 +456,19 @@ impl QuteBeeApp {
                     self.settings_draft.ui.language = new_lang;
                 }
             }
+            MenuAction::ExportDiagnosticText => {
+                self.open_diagnostic_save_dialog(ctx, DiagnosticFormat::Text);
+            }
+            MenuAction::ExportDiagnosticJson => {
+                self.open_diagnostic_save_dialog(ctx, DiagnosticFormat::Json);
+            }
+            MenuAction::OpenAbout => {
+                self.console.release_grab(ctx);
+                self.about_open = true;
+            }
+            MenuAction::DismissNotice => {
+                self.status_notice = None;
+            }
         }
     }
 
@@ -476,6 +503,126 @@ impl QuteBeeApp {
         }
 
         self.pending_fdd_dialog.start_pick(ctx, drive, dialog);
+    }
+
+    fn open_diagnostic_save_dialog(&mut self, ctx: &egui::Context, fmt: DiagnosticFormat) {
+        if self.runner.is_none()
+            || self.pending_diag_dialog.is_open()
+            || self.pending_diag_capture.is_some()
+        {
+            return;
+        }
+        self.console.release_grab(ctx);
+        let tr = texts(self.lang());
+        let (title, filter_name) = match fmt {
+            DiagnosticFormat::Text => (tr.diag_save_dialog_title_text, tr.filter_text_files),
+            DiagnosticFormat::Json => (tr.diag_save_dialog_title_json, tr.filter_json_files),
+        };
+        let default_dir = ConfigStore::config_base_dir(&self.config_path);
+        let mut dialog = rfd::AsyncFileDialog::new()
+            .set_title(title)
+            .set_file_name(fmt.default_filename())
+            .add_filter(filter_name, &[fmt.extension()])
+            .add_filter(tr.filter_all_files, &["*"]);
+        if default_dir.is_dir() {
+            dialog = dialog.set_directory(default_dir);
+        }
+        self.pending_diag_dialog.start_save(ctx, fmt, dialog);
+    }
+
+    fn start_diagnostic_capture(&mut self, path: PathBuf, fmt: DiagnosticFormat) {
+        let Some(runner) = self.runner.as_ref() else {
+            return;
+        };
+        self.status_notice = None;
+        let rx = runner.request_diagnostic_capture(DIAGNOSTIC_PROFILE_FRAMES);
+        self.pending_diag_capture = Some((path, fmt, rx));
+    }
+
+    fn poll_diagnostic_export(&mut self, ctx: &egui::Context) {
+        if let Some((fmt, Some(mut path))) = self.pending_diag_dialog.poll(ctx) {
+            if path.extension().is_none() {
+                path.set_extension(fmt.extension());
+            }
+            self.start_diagnostic_capture(path, fmt);
+        }
+
+        let Some((path, fmt, rx)) = self.pending_diag_capture.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(capture) => {
+                let lang = self.lang();
+                let status = self
+                    .runner
+                    .as_ref()
+                    .map(EmulatorRunner::status_snapshot)
+                    .unwrap_or_default();
+                let report = DiagnosticReport::new(
+                    &self.config_path,
+                    &self.current_config,
+                    &status,
+                    capture,
+                );
+                match report.save_atomic(&path, fmt) {
+                    Ok(()) => {
+                        log::info!("Exported diagnostic report to {}", path.display());
+                        self.status_notice = Some(fmt_diag_exported(lang, &path));
+                    }
+                    Err(err) => {
+                        let msg = fmt_diag_export_failed(lang, &format!("{err:#}"));
+                        log::error!("{msg}");
+                        if let Some(runner) = self.runner.as_ref() {
+                            runner.set_last_error(msg);
+                        }
+                    }
+                }
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                self.pending_diag_capture = Some((path, fmt, rx));
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                let msg = fmt_diag_cancelled(self.lang());
+                log::warn!("{msg}");
+                if let Some(runner) = self.runner.as_ref() {
+                    runner.set_last_error(msg);
+                }
+            }
+        }
+    }
+
+    fn draw_about_modal(&mut self, ctx: &egui::Context) {
+        if !self.about_open {
+            return;
+        }
+        let lang = self.lang();
+        let tr = texts(lang);
+        let profile = if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        };
+        let modal = egui::Modal::new(egui::Id::unique("about_qutebee_modal")).show(ctx, |ui| {
+            ui.set_min_width(380.0);
+            ui.heading(tr.about_title);
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("QuteBee").strong().size(16.0));
+            ui.label(tr.about_tagline);
+            ui.label(fmt_about_version(lang, env!("CARGO_PKG_VERSION"), profile));
+            ui.add_space(6.0);
+            ui.small(tr.about_license_label);
+            ui.small(tr.about_privacy_note);
+            ui.add_space(10.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button(tr.btn_close).clicked() {
+                    self.about_open = false;
+                }
+            });
+        });
+        if modal.should_close() {
+            self.about_open = false;
+        }
     }
 
     fn finish_open_floppy(&self, drive: usize, path: PathBuf) {
@@ -808,6 +955,7 @@ impl eframe::App for QuteBeeApp {
                 if let Some((drive, Some(path))) = self.pending_fdd_dialog.poll(&ctx) {
                     self.finish_open_floppy(drive, path);
                 }
+                self.poll_diagnostic_export(&ctx);
                 if let Some(rx) = self.pending_sf2_load.as_ref() {
                     match rx.try_recv() {
                         Ok(Ok((path, loaded))) => {
@@ -837,7 +985,9 @@ impl eframe::App for QuteBeeApp {
                 let ui_modal_active = self.settings_open
                     || self.show_exit_confirm
                     || self.pending_fdd_dialog.is_open()
-                    || self.disk_creator.is_open();
+                    || self.disk_creator.is_open()
+                    || self.pending_diag_dialog.is_open()
+                    || self.about_open;
                 let ticks_ms = self.console.ticks_ms();
                 if ui_modal_active {
                     self.console.release_grab(&ctx);
@@ -903,6 +1053,8 @@ impl eframe::App for QuteBeeApp {
                     &status,
                     dirty,
                     self.soft_keyboard.is_open(),
+                    self.pending_diag_capture.is_some(),
+                    self.status_notice.as_deref(),
                     lang,
                 );
                 for action in actions {
@@ -928,6 +1080,7 @@ impl eframe::App for QuteBeeApp {
             self.apply_created_disk(outcome);
         }
 
+        self.draw_about_modal(&ctx);
         self.draw_exit_confirm_modal(&ctx);
         self.sync_ui_fonts(&ctx);
     }
@@ -935,6 +1088,8 @@ impl eframe::App for QuteBeeApp {
     fn on_exit(&mut self) {
         self.pending_fdd_dialog.clear();
         self.disk_creator.clear_pending();
+        self.pending_diag_dialog.clear();
+        self.pending_diag_capture = None;
         if let Some(mut runner) = self.runner.take() {
             runner.shutdown();
         }

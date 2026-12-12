@@ -18,7 +18,10 @@ pub use cbus::{CbusAction, CbusDevice, CbusDeviceKind, CbusIoCtx, CbusSlotId, Cb
 pub use chipset::pc98_sys::PC98_DEFAULT_DIPSW;
 pub use chipset::upd4990::{RtcClockSource, RtcDateTime};
 pub use cpu::CpuModel;
-pub use debug_probe::{DebugProbe, PROFILE_FRAMES};
+pub use debug_probe::{
+    DebugProbe, DiagnosticCapture, DiagnosticHotspot, DiagnosticIoEntry, DiagnosticProfileSummary,
+    DiagnosticSoftInt, PROFILE_FRAMES,
+};
 pub use machine_definition::{
     AudioVolumeConfig, Machine, MachineConfig, Pc98Config, Pc98FddImage, ResetKind,
 };
@@ -43,7 +46,7 @@ pub use snapshot::{
     Mpu98iiStatusSnapshot, PicSnapshot, PicUnitSnapshot, PitChannelSnapshot, PitSnapshot,
     PpiSnapshot, SasiStatusSnapshot, SegmentCacheSnapshot, Sound86StatusSnapshot, SysIoSnapshot,
     SystemSnapshot, CBUS_KIND_CUSTOM, CBUS_KIND_EMPTY, CBUS_KIND_IDE, CBUS_KIND_MPU98II,
-    CBUS_KIND_SASI, CBUS_KIND_SOUND86, CPU_MODEL_I286, CPU_MODEL_V30, SNAPSHOT_CBUS_MAX_SLOTS,
-    SNAPSHOT_NONE_U8,
+    CBUS_KIND_SASI, CBUS_KIND_SOUND86, CPU_MODEL_I286, CPU_MODEL_V30, SNAPSHOT_ABI_VERSION,
+    SNAPSHOT_CBUS_MAX_SLOTS, SNAPSHOT_NONE_U8,
 };
 pub use timing::Timing;

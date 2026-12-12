@@ -14,6 +14,8 @@ target/
 *.raw
 *.log
 AGENTS.md
+__pycache__/
+dist/
 
 # macOS
 .DS_Store

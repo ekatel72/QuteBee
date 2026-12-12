@@ -5,6 +5,10 @@
 // (no `bool`, `Option`, `usize`, `Vec`, or `String`) so `src-ffi` / `cbindgen` can
 // expose them directly across `extern "C"` boundaries.
 
+/// Monotonic ABI version for `#[repr(C)]` snapshot structs consumed by `src-ffi` / `cbindgen`.
+/// Increment whenever any field type, ordering, or size changes in this module.
+pub const SNAPSHOT_ABI_VERSION: u32 = 1;
+
 /// C-Bus slot count mirrored as a constant for fixed-size POD arrays.
 pub const SNAPSHOT_CBUS_MAX_SLOTS: usize = 8;
 
@@ -400,22 +404,63 @@ pub struct SystemSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::mem::{align_of, offset_of, size_of};
 
     fn assert_pod<T: Copy + Clone + Default>() {}
 
     #[test]
     fn snapshot_types_are_copy_pod_and_non_empty() {
+        assert_pod::<SegmentCacheSnapshot>();
+        assert_pod::<DescriptorTableSnapshot>();
         assert_pod::<CpuSnapshot>();
+        assert_pod::<PicUnitSnapshot>();
         assert_pod::<PicSnapshot>();
+        assert_pod::<PitChannelSnapshot>();
         assert_pod::<PitSnapshot>();
+        assert_pod::<DmacChannelSnapshot>();
         assert_pod::<DmacSnapshot>();
         assert_pod::<PpiSnapshot>();
         assert_pod::<SysIoSnapshot>();
+        assert_pod::<GdcUnitSnapshot>();
+        assert_pod::<GrcgSnapshot>();
+        assert_pod::<EgcSnapshot>();
         assert_pod::<GdcSnapshot>();
+        assert_pod::<Sound86StatusSnapshot>();
+        assert_pod::<Mpu98iiStatusSnapshot>();
+        assert_pod::<SasiStatusSnapshot>();
+        assert_pod::<IdeStatusSnapshot>();
         assert_pod::<CbusSlotSnapshot>();
         assert_pod::<CbusSnapshot>();
         assert_pod::<SystemSnapshot>();
-        assert!(std::mem::size_of::<SystemSnapshot>() > 0);
-        assert_eq!(std::mem::align_of::<SystemSnapshot>(), 8);
+        assert_eq!(SNAPSHOT_ABI_VERSION, 1);
+        assert!(size_of::<SystemSnapshot>() > 0);
+        assert_eq!(align_of::<SystemSnapshot>(), 8);
+    }
+
+    #[test]
+    fn snapshot_c_abi_alignment_and_field_order_invariants() {
+        // Every top-level POD section must be 8-byte aligned or cleanly packed without
+        // platform-dependent `usize` / `bool` / `Option` types.
+        assert_eq!(size_of::<SegmentCacheSnapshot>(), 8);
+        assert_eq!(size_of::<DescriptorTableSnapshot>(), 8);
+        assert_eq!(align_of::<CpuSnapshot>(), 8);
+        assert_eq!(align_of::<PicSnapshot>(), 8);
+        assert_eq!(align_of::<PitSnapshot>(), 8);
+        assert_eq!(align_of::<DmacSnapshot>(), 4);
+        assert_eq!(align_of::<PpiSnapshot>(), 2);
+        assert_eq!(align_of::<SysIoSnapshot>(), 4);
+        assert_eq!(align_of::<GdcSnapshot>(), 8);
+        assert_eq!(align_of::<CbusSnapshot>(), 4);
+
+        // Verify key header field offsets on `SystemSnapshot` stay stable for `src-ffi`.
+        assert_eq!(offset_of!(SystemSnapshot, frame_number), 0);
+        assert_eq!(offset_of!(SystemSnapshot, total_cycles), 8);
+        assert_eq!(offset_of!(SystemSnapshot, cpu_freq_hz), 16);
+        assert_eq!(offset_of!(SystemSnapshot, target_frame_rate_hz), 24);
+        assert_eq!(offset_of!(SystemSnapshot, io_wait_enabled), 32);
+        assert_eq!(offset_of!(SystemSnapshot, cpu), 40);
+        assert_eq!(offset_of!(CpuSnapshot, ax), 0);
+        assert_eq!(offset_of!(CpuSnapshot, ip), 24);
+        assert_eq!(offset_of!(CpuSnapshot, flags), 28);
     }
 }

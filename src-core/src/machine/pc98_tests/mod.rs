@@ -5,6 +5,7 @@ mod boot_chipset;
 mod disk;
 mod i286_extmem;
 mod observer_snapshot;
+mod release_regression;
 mod timing_accuracy;
 mod video;
 

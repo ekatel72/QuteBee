@@ -10,6 +10,7 @@ use super::{
         ExecutionObserver, InstructionEvent, IoAccessEvent, IoTarget, ObserverControl,
         SoftwareIntEvent,
     },
+    snapshot::{SystemSnapshot, SNAPSHOT_ABI_VERSION},
 };
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -44,6 +45,61 @@ pub struct DebugIoStat {
     pub target: IoTarget,
 }
 
+/// Single aggregated I/O port entry recorded during a diagnostic profiling window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiagnosticIoEntry {
+    pub port: u16,
+    pub is_write: bool,
+    pub count: u64,
+    pub first_val: u16,
+    pub last_val: u16,
+    pub target: IoTarget,
+}
+
+/// Top executed `CS:IP` hotspot recorded during a diagnostic profiling window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiagnosticHotspot {
+    pub cs: u16,
+    pub ip: u16,
+    pub count: u64,
+    pub bytes: [u8; 3],
+}
+
+/// Aggregated software interrupt (`INT imm8` + `AH`) entry recorded during a profiling window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiagnosticSoftInt {
+    pub int_num: u8,
+    pub ah: u8,
+    pub count: u64,
+}
+
+/// Structured execution / IRQ / I/O statistics collected over `window_frames` frames.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DiagnosticProfileSummary {
+    pub window_frames: u32,
+    pub total_cycles: u64,
+    pub executed_instructions: u64,
+    pub hlt_cycles: u64,
+    pub hlt_loops: u64,
+    pub irq_raised_delta: [u64; 16],
+    pub irq_delivered_delta: [u64; 16],
+    pub top_hotspots: Vec<DiagnosticHotspot>,
+    pub top_io: Vec<DiagnosticIoEntry>,
+    pub unmapped_io: Vec<DiagnosticIoEntry>,
+    pub top_soft_ints: Vec<DiagnosticSoftInt>,
+}
+
+/// Host-clock-free structured diagnostic capture produced by `src-core`.
+#[derive(Debug, Clone)]
+pub struct DiagnosticCapture {
+    pub abi_version: u32,
+    pub snapshot: SystemSnapshot,
+    pub devices_summary: String,
+    pub text_screen_utf8: String,
+    pub text_screen_all_lines: Vec<String>,
+    pub profile: Option<DiagnosticProfileSummary>,
+}
+
 pub struct DebugProbe {
     active: bool,
     write_to_file: bool,
@@ -61,6 +117,7 @@ pub struct DebugProbe {
     io_stats: HashMap<(u16, bool), DebugIoStat>,
     initial_report: String,
     last_report: Option<String>,
+    last_capture: Option<DiagnosticCapture>,
 }
 
 impl Default for DebugProbe {
@@ -133,6 +190,7 @@ impl DebugProbe {
             io_stats: HashMap::new(),
             initial_report: String::new(),
             last_report: None,
+            last_capture: None,
         }
     }
 
@@ -145,6 +203,10 @@ impl DebugProbe {
         self.last_report.take()
     }
 
+    pub fn take_last_capture(&mut self) -> Option<DiagnosticCapture> {
+        self.last_capture.take()
+    }
+
     pub fn cancel(&mut self) {
         if self.active {
             self.active = false;
@@ -153,6 +215,7 @@ impl DebugProbe {
             self.int_counts.clear();
             self.io_stats.clear();
             self.initial_report.clear();
+            self.last_capture = None;
         }
     }
 
@@ -174,6 +237,7 @@ impl DebugProbe {
         self.int_counts.clear();
         self.io_stats.clear();
         self.initial_report.clear();
+        self.last_capture = None;
 
         let out = &mut self.initial_report;
         let _ = writeln!(
@@ -288,7 +352,7 @@ impl DebugProbe {
         );
     }
 
-    pub fn on_frame_end(&mut self, cpu: &Cpu, bus: &DataBus) {
+    pub fn on_frame_end(&mut self, cpu: &Cpu, bus: &DataBus, snapshot: SystemSnapshot) {
         if !self.active {
             return;
         }
@@ -331,6 +395,8 @@ impl DebugProbe {
             cpu.debug_snapshot()
         );
 
+        let mut irq_raised_delta = [0u64; 16];
+        let mut irq_delivered_delta = [0u64; 16];
         let _ = writeln!(report, "## 6. IRQ Activity Delta ({} frames)", window);
         let _ = writeln!(
             report,
@@ -341,12 +407,15 @@ impl DebugProbe {
         for i in 0..16 {
             let dr = end_raised[i].saturating_sub(self.start_irq_raised[i]);
             let dd = end_delivered[i].saturating_sub(self.start_irq_delivered[i]);
+            irq_raised_delta[i] = dr;
+            irq_delivered_delta[i] = dd;
             let _ = writeln!(report, "  {:<24} | {:>10} | {:>10}", IRQ_NAMES[i], dr, dd);
         }
         let _ = writeln!(report);
 
         let mut pcs: Vec<((u16, u16), u64)> = self.pc_counts.drain().collect();
         pcs.sort_by_key(|a| std::cmp::Reverse(a.1));
+        let mut top_hotspots = Vec::with_capacity(pcs.len().min(20));
         let _ = writeln!(report, "## 7. Top 20 Hotspot CS:IP");
         for (rank, &((cs, ip), count)) in pcs.iter().take(20).enumerate() {
             let pct = if self.exec_instructions > 0 {
@@ -357,6 +426,12 @@ impl DebugProbe {
             let op = bus.peek_segment_u8(cs, ip);
             let op1 = bus.peek_segment_u8(cs, ip.wrapping_add(1));
             let op2 = bus.peek_segment_u8(cs, ip.wrapping_add(2));
+            top_hotspots.push(DiagnosticHotspot {
+                cs,
+                ip,
+                count,
+                bytes: [op, op1, op2],
+            });
             let _ = writeln!(
                 report,
                 "  #{:02} {:04X}:{:04X}  count={:>9} ({:>5.1}%)  bytes=[{:02X} {:02X} {:02X}]",
@@ -393,6 +468,18 @@ impl DebugProbe {
 
         let mut ios: Vec<((u16, bool), DebugIoStat)> = io_stats.into_iter().collect();
         ios.sort_by_key(|a| std::cmp::Reverse(a.1.count));
+        let top_io: Vec<DiagnosticIoEntry> = ios
+            .iter()
+            .take(25)
+            .map(|&((port, is_write), st)| DiagnosticIoEntry {
+                port,
+                is_write,
+                count: st.count,
+                first_val: st.first_val,
+                last_val: st.last_val,
+                target: st.target,
+            })
+            .collect();
         let _ = writeln!(report, "## 8. Top 25 I/O Port Accesses");
         let _ = writeln!(
             report,
@@ -404,10 +491,10 @@ impl DebugProbe {
             "  {:-<6}-+-{:-<3}-+-{:-<10}-+-{:-<9}-+-{:-<8}-+-{:-<10}",
             "", "", "", "", "", ""
         );
-        for &((port, is_write), st) in ios.iter().take(25) {
-            let dir = if is_write { "OUT" } else { "IN " };
+        for entry in &top_io {
+            let dir = if entry.is_write { "OUT" } else { "IN " };
             let status_buf: String;
-            let status: &str = match st.target {
+            let status: &str = match entry.target {
                 IoTarget::Onboard => "onboard",
                 IoTarget::Cbus(slot) => {
                     status_buf = format!("cbus#{slot}");
@@ -418,60 +505,75 @@ impl DebugProbe {
             let _ = writeln!(
                 report,
                 "  0x{:04X} | {} | {:>10} |    0x{:04X} |   0x{:04X} | {}",
-                port, dir, st.count, st.first_val, st.last_val, status
+                entry.port, dir, entry.count, entry.first_val, entry.last_val, status
             );
         }
         let _ = writeln!(report);
 
-        let unmapped: Vec<_> = ios
+        let unmapped_io: Vec<DiagnosticIoEntry> = ios
             .iter()
             .filter(|(_, st)| st.target == IoTarget::Unmapped)
+            .map(|&((port, is_write), st)| DiagnosticIoEntry {
+                port,
+                is_write,
+                count: st.count,
+                first_val: st.first_val,
+                last_val: st.last_val,
+                target: st.target,
+            })
             .collect();
 
         let _ = writeln!(
             report,
             "### Unmapped I/O Port Accesses ({} entries)",
-            unmapped.len()
+            unmapped_io.len()
         );
-        for &&((port, is_write), st) in &unmapped {
-            let dir = if is_write { "OUT" } else { "IN " };
+        for entry in &unmapped_io {
+            let dir = if entry.is_write { "OUT" } else { "IN " };
             let _ = writeln!(
                 report,
                 "  0x{:04X} {} count={} first=0x{:04X} last=0x{:04X}",
-                port, dir, st.count, st.first_val, st.last_val
+                entry.port, dir, entry.count, entry.first_val, entry.last_val
             );
         }
         let _ = writeln!(report);
 
         let mut ints: Vec<((u8, u8), u64)> = self.int_counts.drain().collect();
         ints.sort_by_key(|a| std::cmp::Reverse(a.1));
+        let top_soft_ints: Vec<DiagnosticSoftInt> = ints
+            .iter()
+            .take(20)
+            .map(|&((int_num, ah), count)| DiagnosticSoftInt { int_num, ah, count })
+            .collect();
         let _ = writeln!(report, "## 9. Top 20 Software INT Calls");
-        if ints.is_empty() {
+        if top_soft_ints.is_empty() {
             let _ = writeln!(report, "  (none)");
         } else {
-            for &((int_num, ah), count) in ints.iter().take(20) {
+            for entry in &top_soft_ints {
                 let _ = writeln!(
                     report,
                     "  INT {:02X}h (AH={:02X}h) : count={}",
-                    int_num, ah, count
+                    entry.int_num, entry.ah, entry.count
                 );
             }
         }
         let _ = writeln!(report);
 
+        let devices_summary = bus.debug_devices_summary();
         let _ = writeln!(
             report,
             "## 10. Peripheral Devices State (after {} frames)",
             window
         );
-        let _ = writeln!(report, "{}\n", bus.debug_devices_summary());
+        let _ = writeln!(report, "{}\n", devices_summary);
 
+        let text_screen_utf8 = bus.read_text_screen_utf8();
+        let text_screen_all_lines = bus.read_text_screen_lines(true);
         let _ = writeln!(report, "## 11. Text Screen (UTF-8)");
-        let text = bus.read_text_screen_utf8();
-        if text.is_empty() {
+        if text_screen_utf8.is_empty() {
             let _ = writeln!(report, "  (text display disabled or empty)");
         } else {
-            for line in text.lines() {
+            for line in text_screen_utf8.lines() {
                 let _ = writeln!(report, "  |{}", line);
             }
         }
@@ -493,6 +595,26 @@ impl DebugProbe {
             }
         }
 
+        self.last_capture = Some(DiagnosticCapture {
+            abi_version: SNAPSHOT_ABI_VERSION,
+            snapshot,
+            devices_summary,
+            text_screen_utf8,
+            text_screen_all_lines,
+            profile: Some(DiagnosticProfileSummary {
+                window_frames: window,
+                total_cycles,
+                executed_instructions: self.exec_instructions,
+                hlt_cycles: self.hlt_cycles,
+                hlt_loops: self.hlt_loops,
+                irq_raised_delta,
+                irq_delivered_delta,
+                top_hotspots,
+                top_io,
+                unmapped_io,
+                top_soft_ints,
+            }),
+        });
         self.last_report = Some(report);
     }
 }

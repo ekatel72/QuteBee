@@ -9,8 +9,9 @@ pub use crate::machine::modules::disk::hdd::{
 pub use crate::machine::modules::video::pc98_grcg::PC98_GRAM_PLANE_SIZE;
 pub use crate::machine::{
     clear_sf2_cache, load_sf2_file, probe_sf2_file, AudioVolumeConfig, CbusSlotSnapshot,
-    CbusSnapshot, CpuModel, CpuSnapshot, DebugProbe, DescriptorTableSnapshot, DmaDirection,
-    DmaTransferEvent, DmacChannelSnapshot, DmacSnapshot, EgcSnapshot, ExecutionLimit,
+    CbusSnapshot, CpuModel, CpuSnapshot, DebugProbe, DescriptorTableSnapshot, DiagnosticCapture,
+    DiagnosticHotspot, DiagnosticIoEntry, DiagnosticProfileSummary, DiagnosticSoftInt,
+    DmaDirection, DmaTransferEvent, DmacChannelSnapshot, DmacSnapshot, EgcSnapshot, ExecutionLimit,
     ExecutionObserver, GdcSnapshot, GdcTimingParams, GdcUnitSnapshot, GrcgSnapshot,
     IdeStatusSnapshot, InstructionEvent, InstructionPostEvent, IoAccessEvent, IoTarget,
     IrqDeliveredEvent, IrqEvent, LoadedSoundFont, MemoryAccessEvent, MidiMode, Mpu98iiStatus,
@@ -20,7 +21,7 @@ pub use crate::machine::{
     Sound86StatusSnapshot, StopReason, SysIoSnapshot, SystemSnapshot, CBUS_KIND_CUSTOM,
     CBUS_KIND_EMPTY, CBUS_KIND_IDE, CBUS_KIND_MPU98II, CBUS_KIND_SASI, CBUS_KIND_SOUND86,
     CPU_MODEL_I286, CPU_MODEL_V30, PC98_DEFAULT_DIPSW, PC98_DEFAULT_MEMSW, PROFILE_FRAMES,
-    SNAPSHOT_CBUS_MAX_SLOTS, SNAPSHOT_NONE_U8,
+    SNAPSHOT_ABI_VERSION, SNAPSHOT_CBUS_MAX_SLOTS, SNAPSHOT_NONE_U8,
 };
 use crate::machine::{Machine, MachineConfig};
 pub use crate::sync_state::{
@@ -255,6 +256,18 @@ impl EmuCore {
 
     pub fn take_debug_probe_report(&mut self) -> Option<String> {
         self.inner.take_debug_probe_report()
+    }
+
+    pub fn is_debug_probe_active(&self) -> bool {
+        self.inner.is_debug_probe_active()
+    }
+
+    pub fn take_diagnostic_capture(&mut self) -> Option<DiagnosticCapture> {
+        self.inner.take_diagnostic_capture()
+    }
+
+    pub fn capture_instant_diagnostic(&self) -> DiagnosticCapture {
+        self.inner.capture_instant_diagnostic()
     }
 
     pub fn debug_devices_summary(&self) -> String {

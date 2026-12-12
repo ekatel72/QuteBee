@@ -5,7 +5,7 @@
 
 use super::{
     cpu::{CpuFault, REG_BP, REG_CS, REG_SS},
-    debug_probe::PROFILE_FRAMES,
+    debug_probe::{DiagnosticCapture, PROFILE_FRAMES},
     modules::{
         audio::{pc98_mpu98ii::Mpu98iiStatus, sf2_synth::LoadedSoundFont},
         disk::{fdc::FddDriveStatus, hdd::SasiDriveStatus},
@@ -15,7 +15,7 @@ use super::{
         observer_bus_mask, BusEvent, ExecutionLimit, ExecutionObserver, InstructionEvent,
         InstructionPostEvent, IrqDeliveredEvent, NoopObserver, RunOptions, RunResult, StopReason,
     },
-    snapshot::SystemSnapshot,
+    snapshot::{SystemSnapshot, SNAPSHOT_ABI_VERSION},
     AudioVolumeConfig, Machine, ResetKind,
 };
 use crate::{
@@ -102,6 +102,27 @@ impl Machine {
     /// Returns the most recently completed `DebugProbe` report (if any).
     pub fn take_debug_probe_report(&mut self) -> Option<String> {
         self.debug_probe.take_last_report()
+    }
+
+    pub fn is_debug_probe_active(&self) -> bool {
+        self.debug_probe.is_active()
+    }
+
+    /// Returns the most recently completed structured diagnostic capture (if any).
+    pub fn take_diagnostic_capture(&mut self) -> Option<DiagnosticCapture> {
+        self.debug_probe.take_last_capture()
+    }
+
+    /// Captures an immediate structured diagnostic snapshot without running a profiling window.
+    pub fn capture_instant_diagnostic(&self) -> DiagnosticCapture {
+        DiagnosticCapture {
+            abi_version: SNAPSHOT_ABI_VERSION,
+            snapshot: self.snapshot(),
+            devices_summary: self.data_bus.debug_devices_summary(),
+            text_screen_utf8: self.data_bus.read_text_screen_utf8(),
+            text_screen_all_lines: self.data_bus.read_text_screen_lines(true),
+            profile: None,
+        }
     }
 
     pub fn debug_devices_summary(&self) -> String {
@@ -220,7 +241,8 @@ impl Machine {
         if self.debug_probe.is_active() {
             let mut probe = std::mem::take(&mut self.debug_probe);
             let res = self.run_frame_with_observer(input_events, &mut probe);
-            probe.on_frame_end(&self.cpu, &self.data_bus);
+            let snapshot = self.snapshot();
+            probe.on_frame_end(&self.cpu, &self.data_bus, snapshot);
             self.debug_probe = probe;
             res
         } else {
