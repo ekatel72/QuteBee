@@ -76,6 +76,7 @@ impl QuteBeeApp {
         let normalized = store.config.normalized();
         let mut console = EguiConsole::new();
         console.set_mouse_sensitivity(normalized.ui.mouse_sensitivity);
+        console.set_mouse_input_mode(None, normalized.ui.mouse_input_mode);
         console.set_keymap(normalized.effective_keymap(&store.config_path));
 
         let mut soft_keyboard = SoftKeyboardState::new();
@@ -175,6 +176,8 @@ impl QuteBeeApp {
         self.console
             .set_mouse_sensitivity(self.current_config.ui.mouse_sensitivity);
         self.console
+            .set_mouse_input_mode(Some(ctx), self.current_config.ui.mouse_input_mode);
+        self.console
             .set_keymap(self.current_config.effective_keymap(&self.config_path));
         let ticks = self.console.ticks_ms();
         let _ = self
@@ -243,7 +246,7 @@ impl QuteBeeApp {
         }
     }
 
-    fn apply_draft_live(&mut self) -> Result<(), String> {
+    fn apply_draft_live(&mut self, ctx: &egui::Context) -> Result<(), String> {
         let draft = self.settings_draft.normalized();
         let lang = draft.ui.language;
         let prev_fd = [
@@ -359,6 +362,8 @@ impl QuteBeeApp {
         self.console
             .set_mouse_sensitivity(draft.ui.mouse_sensitivity);
         self.console
+            .set_mouse_input_mode(Some(ctx), draft.ui.mouse_input_mode);
+        self.console
             .set_keymap(draft.effective_keymap(&self.config_path));
         self.current_config = draft;
         Ok(())
@@ -449,6 +454,13 @@ impl QuteBeeApp {
                 let ticks = self.console.ticks_ms();
                 let released = self.soft_keyboard.toggle_open(ticks);
                 self.pending_soft_events.extend(released);
+            }
+            MenuAction::SetMouseInputMode(mode) => {
+                self.current_config.ui.mouse_input_mode = mode;
+                if self.settings_open {
+                    self.settings_draft.ui.mouse_input_mode = mode;
+                }
+                self.console.set_mouse_input_mode(Some(ctx), mode);
             }
             MenuAction::SetLanguage(new_lang) => {
                 self.current_config.ui.language = new_lang;
@@ -840,7 +852,7 @@ impl QuteBeeApp {
             self.settings_open = false;
             self.settings_error = None;
         } else if do_apply {
-            match self.apply_draft_live() {
+            match self.apply_draft_live(ctx) {
                 Ok(()) => {
                     self.settings_error = None;
                     self.settings_open = false;

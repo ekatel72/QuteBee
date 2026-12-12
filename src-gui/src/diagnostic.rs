@@ -150,6 +150,7 @@ pub struct RedactedConfigSummary {
     pub volume: AudioVolumeConfig,
     pub ui_language: &'static str,
     pub mouse_sensitivity: f32,
+    pub mouse_input_mode: &'static str,
     pub soft_keyboard_physical_input: bool,
     pub custom_keymap_entries: usize,
     pub bios_rom: RedactedPath,
@@ -231,6 +232,7 @@ impl RedactedConfigSummary {
             volume: p.volume,
             ui_language: cfg.ui.language.config_str(),
             mouse_sensitivity: cfg.ui.mouse_sensitivity,
+            mouse_input_mode: cfg.ui.mouse_input_mode.config_str(),
             soft_keyboard_physical_input: cfg.ui.soft_keyboard_physical_input,
             custom_keymap_entries: cfg.ui.keymap.len(),
             bios_rom: RedactedPath::from_entry(config_path, p.bios_rom.as_deref()),
@@ -384,9 +386,10 @@ impl DiagnosticReport {
         );
         let _ = writeln!(
             out,
-            "  ui                 : lang={} mouse_sens={:.2} soft_kbd_phys={} custom_keys={}",
+            "  ui                 : lang={} mouse_sens={:.2} mouse_mode={} soft_kbd_phys={} custom_keys={}",
             c.ui_language,
             c.mouse_sensitivity,
+            c.mouse_input_mode,
             c.soft_keyboard_physical_input,
             c.custom_keymap_entries
         );
@@ -694,6 +697,7 @@ impl DiagnosticReport {
         j.begin_obj();
         j.field_str("language", c.ui_language);
         j.field_f64("mouse_sensitivity", f64::from(c.mouse_sensitivity));
+        j.field_str("mouse_input_mode", c.mouse_input_mode);
         j.field_bool(
             "soft_keyboard_physical_input",
             c.soft_keyboard_physical_input,

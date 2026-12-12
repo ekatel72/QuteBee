@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-use crate::config::ConfigChangeSection;
+use crate::config::{ConfigChangeSection, MouseInputMode};
 use crate::keymap::{KeyAssignOutcome, Pc98KeyCategory};
 use eframe::egui;
 use qutebee_core::emu_api::{
@@ -252,6 +252,7 @@ pub struct Texts {
     pub menu_window: &'static str,
     pub menu_software_keyboard: &'static str,
     pub menu_language: &'static str,
+    pub menu_mouse_input_mode: &'static str,
     pub btn_dismiss: &'static str,
     pub menu_help: &'static str,
     pub menu_export_diag_text: &'static str,
@@ -346,6 +347,12 @@ pub struct Texts {
     pub sys_language_label: &'static str,
     pub sys_language_hint: &'static str,
     pub sys_mouse_sens_label: &'static str,
+    pub sys_mouse_mode_label: &'static str,
+    pub sys_mouse_mode_auto: &'static str,
+    pub sys_mouse_mode_raw: &'static str,
+    pub sys_mouse_mode_pointer_delta: &'static str,
+    pub sys_mouse_mode_hint: &'static str,
+    pub mouse_mode_auto_fallback_tag: &'static str,
 
     // --- Settings: ROM & Disks Tab ---
     pub rd_fdd_heading: &'static str,
@@ -508,6 +515,7 @@ pub const TEXTS_ENG: Texts = Texts {
     menu_window: "Window",
     menu_software_keyboard: "Software Keyboard",
     menu_language: "Language",
+    menu_mouse_input_mode: "Mouse Input Mode",
     btn_dismiss: "Dismiss",
     menu_help: "Help",
     menu_export_diag_text: "Export Diagnostic Report (Text)...",
@@ -611,6 +619,13 @@ pub const TEXTS_ENG: Texts = Texts {
     sys_language_label: "Display language:",
     sys_language_hint: "Applies immediately without restarting.",
     sys_mouse_sens_label: "Bus mouse sensitivity:",
+    sys_mouse_mode_label: "Mouse input mode:",
+    sys_mouse_mode_auto: "Auto (Guard RDP/VM)",
+    sys_mouse_mode_raw: "Raw Input",
+    sys_mouse_mode_pointer_delta: "Pointer Delta (RDP/VM)",
+    sys_mouse_mode_hint:
+        "Use 'Pointer Delta (RDP/VM)' if the mouse sticks to a corner under Remote Desktop or Tart/VM guests.",
+    mouse_mode_auto_fallback_tag: "Auto (Fallback: Delta)",
 
     // --- Settings: ROM & Disks Tab ---
     rd_fdd_heading: "Floppy Disk Images (FDD)",
@@ -841,6 +856,7 @@ pub const TEXTS_JPN: Texts = Texts {
     menu_window: "ウィンドウ",
     menu_software_keyboard: "ソフトウェアキーボード",
     menu_language: "言語 / Language",
+    menu_mouse_input_mode: "マウス入力モード",
     btn_dismiss: "閉じる",
     menu_help: "ヘルプ",
     menu_export_diag_text: "診断レポートを出力 (テキスト)...",
@@ -943,6 +959,13 @@ pub const TEXTS_JPN: Texts = Texts {
     sys_language_label: "表示言語:",
     sys_language_hint: "再起動なしで即時反映されます。",
     sys_mouse_sens_label: "バスマウス感度:",
+    sys_mouse_mode_label: "マウス入力モード:",
+    sys_mouse_mode_auto: "自動 (RDP/VM 異常値ガード)",
+    sys_mouse_mode_raw: "Raw Input (標準相対入力)",
+    sys_mouse_mode_pointer_delta: "ポインタ差分 (RDP/VM 互換)",
+    sys_mouse_mode_hint:
+        "リモートデスクトップや Tart 等の仮想マシンでカーソルが端に張り付く場合は「ポインタ差分」を選択してください。",
+    mouse_mode_auto_fallback_tag: "自動 (差分へ切替済)",
 
     // --- Settings: ROM & Disks Tab ---
     rd_fdd_heading: "フロッピーディスクイメージ (FDD)",
@@ -1717,6 +1740,20 @@ pub fn fmt_about_version(lang: UiLanguage, version: &str, profile: &str) -> Stri
     }
 }
 
+pub const fn fmt_mouse_input_mode(
+    lang: UiLanguage,
+    mode: MouseInputMode,
+    auto_fallback_active: bool,
+) -> &'static str {
+    let tr = texts(lang);
+    match mode {
+        MouseInputMode::Auto if auto_fallback_active => tr.mouse_mode_auto_fallback_tag,
+        MouseInputMode::Auto => tr.sys_mouse_mode_auto,
+        MouseInputMode::Raw => tr.sys_mouse_mode_raw,
+        MouseInputMode::PointerDelta => tr.sys_mouse_mode_pointer_delta,
+    }
+}
+
 pub const fn fmt_change_section(lang: UiLanguage, section: ConfigChangeSection) -> &'static str {
     match lang {
         UiLanguage::Eng => match section {
@@ -1740,6 +1777,7 @@ pub const fn fmt_change_section(lang: UiLanguage, section: ConfigChangeSection) 
             ConfigChangeSection::AudioVolume => "Audio Volume Balance",
             ConfigChangeSection::DisplayLanguage => "Display Language",
             ConfigChangeSection::MouseSensitivity => "Mouse Sensitivity",
+            ConfigChangeSection::MouseInputMode => "Mouse Input Mode",
             ConfigChangeSection::SoftKeyboardPhysicalInput => "Software Keyboard Physical Input",
             ConfigChangeSection::KeyboardMapping => "Keyboard Mapping",
         },
@@ -1764,6 +1802,7 @@ pub const fn fmt_change_section(lang: UiLanguage, section: ConfigChangeSection) 
             ConfigChangeSection::AudioVolume => "音量バランス",
             ConfigChangeSection::DisplayLanguage => "表示言語",
             ConfigChangeSection::MouseSensitivity => "マウス感度",
+            ConfigChangeSection::MouseInputMode => "マウス入力モード",
             ConfigChangeSection::SoftKeyboardPhysicalInput => "ソフトキーボード物理入力併用",
             ConfigChangeSection::KeyboardMapping => "キーボードマッピング",
         },
@@ -1874,6 +1913,8 @@ mod tests {
             assert!(!tr.menu_export_diag_text.is_empty());
             assert!(!tr.menu_export_diag_json.is_empty());
             assert!(!tr.about_title.is_empty());
+            assert!(!tr.menu_mouse_input_mode.is_empty());
+            assert!(!tr.sys_mouse_mode_pointer_delta.is_empty());
         }
     }
 }

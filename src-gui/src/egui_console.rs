@@ -4,9 +4,11 @@ use crate::color_map::{
     LED_IDLE_ABSENT_FILL, LED_IDLE_ABSENT_STROKE, LED_IDLE_PRESENT_FILL, LED_IDLE_PRESENT_STROKE,
     LED_READ_FILL, LED_READ_STROKE, LED_WRITE_FILL, LED_WRITE_STROKE, STATUS_ERROR, STATUS_OK,
 };
+use crate::config::MouseInputMode;
 use crate::emulator::EmuStatusSnapshot;
 use crate::i18n::{
-    fmt_cpu_clock_menu, fmt_fdd_tooltip, fmt_hdd_menu_detail, fmt_hdd_tooltip, texts, UiLanguage,
+    fmt_cpu_clock_menu, fmt_fdd_tooltip, fmt_hdd_menu_detail, fmt_hdd_tooltip,
+    fmt_mouse_input_mode, texts, UiLanguage,
 };
 use crate::keymap::KeyMapConfig;
 use crate::settings_ui::CLOCK_PRESETS_MHZ;
@@ -25,6 +27,15 @@ const FPS_WINDOW: usize = 30;
 const MOUSE_REL_MIN: f32 = -128.0;
 const MOUSE_REL_MAX: f32 = 127.0;
 const DEFAULT_MOUSE_SENSITIVITY: f32 = 0.55;
+/// Per-frame `raw_motion` magnitude above this threshold is treated as an absolute-coordinate
+/// artifact from RDP (`MOUSE_MOVE_ABSOLUTE`) or a VM virtual tablet.
+const RAW_MOTION_ANOMALY_THRESHOLD: f32 = 250.0;
+/// Minimum `raw_motion` magnitude before checking ratio mismatch against a non-zero `pointer_delta`.
+const RAW_MOTION_MISMATCH_MIN: f32 = 80.0;
+/// Ratio `|raw_motion| / |pointer_delta|` above which `raw_motion` is rejected as anomalous.
+const RAW_MOTION_MISMATCH_RATIO: f32 = 8.0;
+/// Consecutive anomalous frames in `MouseInputMode::Auto` before latching to `pointer_delta`.
+const AUTO_FALLBACK_LATCH_STRIKES: u8 = 2;
 const STATUS_BAR_ID: &str = "status_bar";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -41,6 +52,7 @@ pub enum MenuAction {
     ToggleWriteProtect { drive: usize, protected: bool },
     FlushFloppies,
     ToggleSoftwareKeyboard,
+    SetMouseInputMode(MouseInputMode),
     SetLanguage(UiLanguage),
     ExportDiagnosticText,
     ExportDiagnosticJson,
@@ -62,6 +74,22 @@ fn convert_argb_to_rgba(fb: &FrameBuffer, dst: &mut [Color32]) {
             );
         }
     }
+}
+
+/// Returns `true` when `raw_motion` looks like an absolute-coordinate spike from RDP or a VM
+/// virtual tablet rather than genuine relative mouse movement.
+fn is_anomalous_raw_motion(raw: Vec2, pointer_delta: Vec2) -> bool {
+    if !raw.x.is_finite() || !raw.y.is_finite() {
+        return true;
+    }
+    let raw_max = raw.x.abs().max(raw.y.abs());
+    if raw_max >= RAW_MOTION_ANOMALY_THRESHOLD {
+        return true;
+    }
+    let delta_max = pointer_delta.x.abs().max(pointer_delta.y.abs());
+    delta_max > 0.0
+        && raw_max >= RAW_MOTION_MISMATCH_MIN
+        && raw_max > delta_max * RAW_MOTION_MISMATCH_RATIO
 }
 
 /// Translates a single `egui` physical/logical key transition into a PC-98 `EmuInputEvent`.
@@ -161,6 +189,11 @@ pub struct EguiConsole {
     base_title: String,
     last_title: String,
     keymap: KeyMapConfig,
+    mouse_input_mode: MouseInputMode,
+    auto_raw_suppressed: bool,
+    raw_anomaly_strikes: u8,
+    skip_next_mouse_delta: bool,
+    mouse_frac: Vec2,
 }
 
 impl EguiConsole {
@@ -181,6 +214,11 @@ impl EguiConsole {
             base_title: BASE_TITLE.to_string(),
             last_title: String::new(),
             keymap: KeyMapConfig::default_pc98(),
+            mouse_input_mode: MouseInputMode::Auto,
+            auto_raw_suppressed: false,
+            raw_anomaly_strikes: 0,
+            skip_next_mouse_delta: false,
+            mouse_frac: Vec2::ZERO,
         }
     }
 
@@ -279,6 +317,19 @@ impl EguiConsole {
                         {
                             actions.push(MenuAction::ToggleSoftwareKeyboard);
                         }
+                        ui.separator();
+                        ui.menu_button(tr.menu_mouse_input_mode, |ui| {
+                            for candidate in MouseInputMode::ALL {
+                                let show_fallback =
+                                    candidate == MouseInputMode::Auto && self.auto_raw_suppressed;
+                                let label = fmt_mouse_input_mode(lang, candidate, show_fallback);
+                                let btn = egui::Button::new(label)
+                                    .selected(self.mouse_input_mode == candidate);
+                                if ui.add(btn).clicked() && self.mouse_input_mode != candidate {
+                                    actions.push(MenuAction::SetMouseInputMode(candidate));
+                                }
+                            }
+                        });
                         ui.separator();
                         ui.menu_button(tr.menu_language, |ui| {
                             for candidate in [UiLanguage::Eng, UiLanguage::Jpn] {
@@ -423,6 +474,7 @@ impl EguiConsole {
         let mut raw_buttons: Vec<(Pos2, PointerButton, bool, egui::Modifiers)> = Vec::new();
         let mut raw_motion = Vec2::ZERO;
         let mut pointer_delta = Vec2::ZERO;
+        let mut pointer_pos: Option<Pos2> = None;
         ctx.input(|i| {
             for event in &i.events {
                 if let egui::Event::PointerButton {
@@ -439,15 +491,21 @@ impl EguiConsole {
                 raw_motion = motion;
             }
             pointer_delta = i.pointer.delta();
+            pointer_pos = i.pointer.latest_pos();
         });
 
-        for (_pos, button, pressed, modifiers) in raw_buttons {
+        let unconfined_grab = self.grabbed && self.current_grab_mode() == egui::CursorGrab::None;
+
+        for (pos, button, pressed, modifiers) in raw_buttons {
             if self.grabbed {
                 let ungrab = pressed
                     && ((button == PointerButton::Primary && modifiers.ctrl && modifiers.alt)
                         || button == PointerButton::Middle);
                 if ungrab {
                     self.set_grabbed(ctx, false);
+                    continue;
+                }
+                if unconfined_grab && !self.display_rect.is_some_and(|rect| rect.contains(pos)) {
                     continue;
                 }
                 let kind = match button {
@@ -462,22 +520,41 @@ impl EguiConsole {
         }
 
         if self.grabbed {
+            if self.skip_next_mouse_delta {
+                self.skip_next_mouse_delta = false;
+                return events;
+            }
             if let Some(rect) = self.display_rect {
                 if rect.width() > 0.0 && rect.height() > 0.0 {
-                    let delta = if raw_motion != Vec2::ZERO {
-                        raw_motion
-                    } else {
-                        pointer_delta
-                    };
+                    if unconfined_grab && !pointer_pos.is_some_and(|pos| rect.contains(pos)) {
+                        return events;
+                    }
+                    let was_suppressed = self.auto_raw_suppressed;
+                    let delta = self.resolve_mouse_delta(raw_motion, pointer_delta);
+                    if !was_suppressed && self.auto_raw_suppressed {
+                        log::warn!(
+                            "Anomalous raw mouse motion detected (RDP/VM absolute pointer); \
+                             auto-switching mouse capture to Pointer Delta fallback."
+                        );
+                        // Release `Locked` grab on macOS guests (e.g. Tart) so pointer deltas flow.
+                        ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(
+                            self.current_grab_mode(),
+                        ));
+                    }
+
                     let scale_x = self.fb_width.max(1) as f32 / rect.width();
                     let scale_y = self.fb_height.max(1) as f32 / rect.height();
-                    let scaled_x = delta.x * scale_x * self.mouse_sensitivity;
-                    let scaled_y = delta.y * scale_y * self.mouse_sensitivity;
-                    let mut event =
-                        Self::emu_event(EmuInputKind::MouseMove, 0, false, timestamp_ms);
-                    event.x_rel = MOUSE_REL_MIN.max(scaled_x.min(MOUSE_REL_MAX)) as i32;
-                    event.y_rel = MOUSE_REL_MIN.max(scaled_y.min(MOUSE_REL_MAX)) as i32;
-                    events.push(event);
+                    let (x_rel, y_rel) = self.accumulate_scaled_mouse(
+                        delta.x * scale_x * self.mouse_sensitivity,
+                        delta.y * scale_y * self.mouse_sensitivity,
+                    );
+                    if x_rel != 0 || y_rel != 0 {
+                        let mut event =
+                            Self::emu_event(EmuInputKind::MouseMove, 0, false, timestamp_ms);
+                        event.x_rel = x_rel;
+                        event.y_rel = y_rel;
+                        events.push(event);
+                    }
                 }
             }
         }
@@ -494,18 +571,82 @@ impl EguiConsole {
         }
     }
 
+    fn resolve_mouse_delta(&mut self, raw_motion: Vec2, pointer_delta: Vec2) -> Vec2 {
+        match self.mouse_input_mode {
+            MouseInputMode::PointerDelta => pointer_delta,
+            MouseInputMode::Raw => {
+                if raw_motion != Vec2::ZERO {
+                    raw_motion
+                } else {
+                    pointer_delta
+                }
+            }
+            MouseInputMode::Auto => {
+                if self.auto_raw_suppressed {
+                    return pointer_delta;
+                }
+                if raw_motion == Vec2::ZERO {
+                    return pointer_delta;
+                }
+                if is_anomalous_raw_motion(raw_motion, pointer_delta) {
+                    self.raw_anomaly_strikes = self.raw_anomaly_strikes.saturating_add(1);
+                    if self.raw_anomaly_strikes >= AUTO_FALLBACK_LATCH_STRIKES {
+                        self.auto_raw_suppressed = true;
+                    }
+                    pointer_delta
+                } else {
+                    self.raw_anomaly_strikes = 0;
+                    raw_motion
+                }
+            }
+        }
+    }
+
+    /// Accumulates sub-pixel scaled mouse movement and emits clamped integer relative deltas.
+    fn accumulate_scaled_mouse(&mut self, scaled_x: f32, scaled_y: f32) -> (i32, i32) {
+        if !scaled_x.is_finite() || !scaled_y.is_finite() {
+            return (0, 0);
+        }
+        self.mouse_frac.x += scaled_x;
+        self.mouse_frac.y += scaled_y;
+        let ix = self.mouse_frac.x.trunc();
+        let iy = self.mouse_frac.y.trunc();
+        self.mouse_frac.x -= ix;
+        self.mouse_frac.y -= iy;
+        let x_rel = ix.clamp(MOUSE_REL_MIN, MOUSE_REL_MAX) as i32;
+        let y_rel = iy.clamp(MOUSE_REL_MIN, MOUSE_REL_MAX) as i32;
+        (x_rel, y_rel)
+    }
+
+    fn uses_pointer_delta_only(&self) -> bool {
+        self.mouse_input_mode == MouseInputMode::PointerDelta
+            || (self.mouse_input_mode == MouseInputMode::Auto && self.auto_raw_suppressed)
+    }
+
+    fn current_grab_mode(&self) -> egui::CursorGrab {
+        Self::grab_mode(self.grabbed, self.uses_pointer_delta_only())
+    }
+
     fn set_grabbed(&mut self, ctx: &egui::Context, grabbed: bool) {
         self.grabbed = grabbed;
-        ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(Self::grab_mode(grabbed)));
+        self.mouse_frac = Vec2::ZERO;
+        self.skip_next_mouse_delta = grabbed;
+        ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(self.current_grab_mode()));
         ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(!grabbed));
     }
 
-    fn grab_mode(grabbed: bool) -> egui::CursorGrab {
+    fn grab_mode(grabbed: bool, pointer_delta_only: bool) -> egui::CursorGrab {
         if !grabbed {
             return egui::CursorGrab::None;
         }
         if cfg!(target_os = "macos") {
-            egui::CursorGrab::Locked
+            if pointer_delta_only {
+                // macOS does not implement `Confined`, and `Locked` blocks virtual-tablet
+                // absolute pointer events inside Tart/VM guests; hide cursor without locking.
+                egui::CursorGrab::None
+            } else {
+                egui::CursorGrab::Locked
+            }
         } else {
             egui::CursorGrab::Confined
         }
@@ -641,6 +782,18 @@ impl EguiConsole {
 
     pub fn set_mouse_sensitivity(&mut self, sensitivity: f32) {
         self.mouse_sensitivity = sensitivity;
+    }
+
+    pub fn set_mouse_input_mode(&mut self, ctx: Option<&egui::Context>, mode: MouseInputMode) {
+        self.mouse_input_mode = mode;
+        self.auto_raw_suppressed = false;
+        self.raw_anomaly_strikes = 0;
+        self.mouse_frac = Vec2::ZERO;
+        if self.grabbed {
+            if let Some(ctx) = ctx {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(self.current_grab_mode()));
+            }
+        }
     }
 
     pub fn set_keymap(&mut self, keymap: KeyMapConfig) {
@@ -840,5 +993,68 @@ mod tests {
         let ev = translate_physical_key_event(egui::Key::F12, None, true, &map, 50, true).unwrap();
         assert_eq!(ev.kind, EmuInputKind::Key);
         assert_eq!(ev.scan_code, 0x3F);
+    }
+
+    #[test]
+    fn auto_mouse_mode_guards_rdp_absolute_spikes_and_latches_to_delta() {
+        let mut console = EguiConsole::new();
+        assert_eq!(console.mouse_input_mode, MouseInputMode::Auto);
+
+        // Normal relative raw motion passes through untouched
+        let ok = console.resolve_mouse_delta(Vec2::new(6.0, -4.0), Vec2::new(6.0, -4.0));
+        assert_eq!(ok, Vec2::new(6.0, -4.0));
+        assert!(!console.auto_raw_suppressed);
+
+        // First RDP absolute-coordinate spike falls back immediately to pointer_delta
+        let d1 = console.resolve_mouse_delta(Vec2::new(32768.0, 24000.0), Vec2::new(2.0, -1.0));
+        assert_eq!(d1, Vec2::new(2.0, -1.0));
+        assert!(!console.auto_raw_suppressed);
+
+        // Second consecutive spike latches auto_raw_suppressed so subsequent frames use delta
+        let d2 = console.resolve_mouse_delta(Vec2::new(32800.0, 24010.0), Vec2::new(3.0, 1.0));
+        assert_eq!(d2, Vec2::new(3.0, 1.0));
+        assert!(console.auto_raw_suppressed);
+
+        // Even smaller raw_motion values are ignored once latched until mode is reset
+        let d3 = console.resolve_mouse_delta(Vec2::new(50.0, 50.0), Vec2::new(-2.0, 4.0));
+        assert_eq!(d3, Vec2::new(-2.0, 4.0));
+    }
+
+    #[test]
+    fn pointer_delta_and_raw_mouse_modes_behave_distinctly() {
+        let mut console = EguiConsole::new();
+
+        console.set_mouse_input_mode(None, MouseInputMode::PointerDelta);
+        assert_eq!(
+            console.resolve_mouse_delta(Vec2::new(10.0, 10.0), Vec2::new(-3.0, 2.0)),
+            Vec2::new(-3.0, 2.0)
+        );
+        if cfg!(target_os = "macos") {
+            assert_eq!(EguiConsole::grab_mode(true, true), egui::CursorGrab::None);
+            assert_eq!(
+                EguiConsole::grab_mode(true, false),
+                egui::CursorGrab::Locked
+            );
+        } else {
+            assert_eq!(
+                EguiConsole::grab_mode(true, true),
+                egui::CursorGrab::Confined
+            );
+        }
+
+        console.set_mouse_input_mode(None, MouseInputMode::Raw);
+        assert_eq!(
+            console.resolve_mouse_delta(Vec2::new(400.0, -300.0), Vec2::new(1.0, 1.0)),
+            Vec2::new(400.0, -300.0)
+        );
+    }
+
+    #[test]
+    fn subpixel_mouse_accumulator_preserves_fractional_motion() {
+        let mut console = EguiConsole::new();
+        assert_eq!(console.accumulate_scaled_mouse(0.55, -0.55), (0, 0));
+        assert_eq!(console.accumulate_scaled_mouse(0.55, -0.55), (1, -1));
+        assert_eq!(console.accumulate_scaled_mouse(0.55, -0.55), (0, 0));
+        assert_eq!(console.accumulate_scaled_mouse(0.55, -0.55), (1, -1));
     }
 }

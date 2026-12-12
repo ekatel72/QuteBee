@@ -26,11 +26,47 @@ const CLI_HINT: &str = "Use -c/--config <PATH> to specify the config file explic
 const CONFIG_HEADER_COMMENT: &str =
     "# QuteBee PC-9801VX configuration. Paths are relative to this config file.\n\n";
 
+/// Mouse movement sampling strategy for the PC-98 bus mouse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum MouseInputMode {
+    /// Uses Raw Input on physical desktops and automatically falls back to window pointer deltas
+    /// if RDP/VM absolute-coordinate spikes are detected.
+    #[default]
+    #[serde(rename = "auto", alias = "Auto")]
+    Auto,
+    /// Always uses Raw Input (`pointer.motion()`) without anomaly suppression.
+    #[serde(rename = "raw", alias = "Raw")]
+    Raw,
+    /// RDP / VM compatibility mode: ignores Raw Input, uses window pointer coordinate deltas
+    /// (`pointer.delta()`), and avoids `CursorGrab::Locked` on macOS guests (e.g. Tart).
+    #[serde(
+        rename = "pointer_delta",
+        alias = "PointerDelta",
+        alias = "delta",
+        alias = "rdp",
+        alias = "vm"
+    )]
+    PointerDelta,
+}
+
+impl MouseInputMode {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Raw, Self::PointerDelta];
+
+    pub const fn config_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Raw => "raw",
+            Self::PointerDelta => "pointer_delta",
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 #[serde(default)]
 pub struct UiConfig {
     pub language: UiLanguage,
     pub mouse_sensitivity: f32,
+    pub mouse_input_mode: MouseInputMode,
     /// When `true`, physical keyboard input is forwarded even while the Software Keyboard viewport has focus.
     pub soft_keyboard_physical_input: bool,
     /// Optional external keymap TOML path (relative to `config.toml` or absolute).
@@ -45,6 +81,7 @@ impl Default for UiConfig {
         Self {
             language: UiLanguage::Eng,
             mouse_sensitivity: default_mouse_sensitivity(),
+            mouse_input_mode: MouseInputMode::Auto,
             soft_keyboard_physical_input: false,
             keymap_file: None,
             keymap: BTreeMap::new(),
@@ -75,6 +112,7 @@ pub enum ConfigChangeSection {
     AudioVolume,
     DisplayLanguage,
     MouseSensitivity,
+    MouseInputMode,
     SoftKeyboardPhysicalInput,
     KeyboardMapping,
 }
@@ -285,6 +323,9 @@ impl EditableConfig {
         }
         if !approx_eq_f32(a.ui.mouse_sensitivity, b.ui.mouse_sensitivity) {
             changed.push(ConfigChangeSection::MouseSensitivity);
+        }
+        if a.ui.mouse_input_mode != b.ui.mouse_input_mode {
+            changed.push(ConfigChangeSection::MouseInputMode);
         }
         if a.ui.soft_keyboard_physical_input != b.ui.soft_keyboard_physical_input {
             changed.push(ConfigChangeSection::SoftKeyboardPhysicalInput);
@@ -961,6 +1002,11 @@ fn apply_editable_to_doc(doc: &mut DocumentMut, cfg: &EditableConfig) {
     );
     set_value_preserving_decor(
         ui_tbl,
+        "mouse_input_mode",
+        Value::from(cfg.ui.mouse_input_mode.config_str()),
+    );
+    set_value_preserving_decor(
+        ui_tbl,
         "soft_keyboard_physical_input",
         Value::from(cfg.ui.soft_keyboard_physical_input),
     );
@@ -1368,5 +1414,34 @@ mouse_sensitivity = 0.75
             }),
             project_cwd.join("config.toml")
         );
+    }
+
+    #[test]
+    fn mouse_input_mode_roundtrip_aliases_and_live_diff() {
+        let base = EditableConfig::default();
+        assert_eq!(base.ui.mouse_input_mode, MouseInputMode::Auto);
+
+        let mut modified = base.clone();
+        modified.ui.mouse_input_mode = MouseInputMode::PointerDelta;
+        assert!(modified
+            .change_sections(&base)
+            .contains(&ConfigChangeSection::MouseInputMode));
+        assert!(!modified.requires_restart_vs(&base));
+
+        let tmp =
+            generate_temp_path_in(&std::env::temp_dir(), "cfg_mouse_mode").with_extension("toml");
+        ConfigStore::save_atomic(&tmp, &modified).unwrap();
+        let raw = fs::read_to_string(&tmp).unwrap();
+        let loaded = ConfigStore::read_editable(&tmp).unwrap();
+        let _ = fs::remove_file(&tmp);
+
+        assert!(raw.contains("mouse_input_mode = \"pointer_delta\""));
+        assert_eq!(loaded.ui.mouse_input_mode, MouseInputMode::PointerDelta);
+
+        // Verify short aliases ("rdp" / "vm" / "raw") parse cleanly
+        let rdp_cfg: EditableConfig = toml::from_str("[ui]\nmouse_input_mode = \"rdp\"\n").unwrap();
+        assert_eq!(rdp_cfg.ui.mouse_input_mode, MouseInputMode::PointerDelta);
+        let raw_cfg: EditableConfig = toml::from_str("[ui]\nmouse_input_mode = \"raw\"\n").unwrap();
+        assert_eq!(raw_cfg.ui.mouse_input_mode, MouseInputMode::Raw);
     }
 }

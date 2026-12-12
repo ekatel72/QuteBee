@@ -2,8 +2,10 @@
 
 use super::{SettingsUiState, CLOCK_PRESETS_MHZ};
 use crate::color_map::{INACTIVE_HINT_GRAY, RESTART_REQUIRED_WARNING};
-use crate::config::EditableConfig;
-use crate::i18n::{fmt_effective_ext_ram, fmt_machine_arch, texts, UiLanguage};
+use crate::config::{EditableConfig, MouseInputMode};
+use crate::i18n::{
+    fmt_effective_ext_ram, fmt_machine_arch, fmt_mouse_input_mode, texts, UiLanguage,
+};
 use eframe::egui;
 use qutebee_core::emu_api::CpuModel;
 use qutebee_core::types::{
@@ -133,6 +135,18 @@ impl SettingsUiState {
                 cfg.ui.mouse_sensitivity = (sens * 100.0).round() / 100.0;
             }
         });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tr.sys_mouse_mode_label);
+            for mode in MouseInputMode::ALL {
+                ui.selectable_value(
+                    &mut cfg.ui.mouse_input_mode,
+                    mode,
+                    fmt_mouse_input_mode(lang, mode, false),
+                );
+            }
+        });
+        ui.small(tr.sys_mouse_mode_hint);
 
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
