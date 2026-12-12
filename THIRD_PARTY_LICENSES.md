@@ -60,6 +60,7 @@ PC-9801 hardware register behaviors, I/O maps, and timings were researched and v
 | `toml` / `toml_edit` | `MIT OR Apache-2.0` | Comment-preserving `config.toml` reading and atomic writing |
 | `chrono` | `MIT OR Apache-2.0` | Diagnostic report timestamps |
 | `env_logger` | `MIT OR Apache-2.0` | Runtime log filter backend |
+| `winresource` | `MIT` | Windows build-time `.ico` icon and version resource embedding (`src-gui/build.rs`, Windows build dependency only) |
 
 ---
 
