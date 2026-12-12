@@ -390,10 +390,7 @@ impl ConfigStore {
             }
         }
 
-        let default_path = candidates
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| PathBuf::from(CONFIG_FILE_NAME));
+        let default_path = Self::default_save_config_path();
         log::warn!(
             "No existing {} found; starting launcher with default settings (save target: {})",
             CONFIG_FILE_NAME,
@@ -669,6 +666,27 @@ impl ConfigStore {
             .map(|entry| resolve_path_from_dir(base_dir, entry));
     }
 
+    fn user_config_dir() -> Option<PathBuf> {
+        ProjectDirs::from(
+            APP_DIRS_QUALIFIER,
+            APP_DIRS_ORGANIZATION,
+            APP_DIRS_APPLICATION,
+        )
+        .map(|dir| dir.config_dir().to_path_buf())
+    }
+
+    fn default_save_config_path() -> PathBuf {
+        let cwd = std::env::current_dir().ok();
+        let exe = std::env::current_exe().ok();
+        let user_dir = Self::user_config_dir();
+        choose_default_save_path(
+            cwd.as_deref(),
+            exe.as_deref(),
+            user_dir.as_deref(),
+            is_dir_writable,
+        )
+    }
+
     fn config_search_paths() -> Vec<PathBuf> {
         let mut candidates = Vec::new();
         if let Ok(cwd) = std::env::current_dir() {
@@ -679,15 +697,56 @@ impl ConfigStore {
                 candidates.push(dir.join(CONFIG_FILE_NAME));
             }
         }
-        if let Some(dir) = ProjectDirs::from(
-            APP_DIRS_QUALIFIER,
-            APP_DIRS_ORGANIZATION,
-            APP_DIRS_APPLICATION,
-        ) {
-            candidates.push(dir.config_dir().join(CONFIG_FILE_NAME));
+        if let Some(dir) = Self::user_config_dir() {
+            candidates.push(dir.join(CONFIG_FILE_NAME));
         }
         candidates
     }
+}
+
+fn is_macos_app_bundle_exe(exe_path: &Path) -> bool {
+    let comps: Vec<_> = exe_path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect();
+    comps.windows(3).any(|w| {
+        w[0].ends_with(".app")
+            && w[1].eq_ignore_ascii_case("Contents")
+            && w[2].eq_ignore_ascii_case("MacOS")
+    })
+}
+
+fn is_dir_writable(dir: &Path) -> bool {
+    let probe = generate_temp_path_in(dir, "qutebee_probe");
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn choose_default_save_path(
+    cwd: Option<&Path>,
+    exe_path: Option<&Path>,
+    user_config_dir: Option<&Path>,
+    cwd_writable: impl FnOnce(&Path) -> bool,
+) -> PathBuf {
+    let user_cfg = user_config_dir.map(|d| d.join(CONFIG_FILE_NAME));
+    let in_app_bundle = exe_path.is_some_and(is_macos_app_bundle_exe);
+    if !in_app_bundle {
+        if let Some(dir) = cwd {
+            if dir.parent().is_some() && cwd_writable(dir) {
+                return dir.join(CONFIG_FILE_NAME);
+            }
+        }
+    }
+    user_cfg.unwrap_or_else(|| PathBuf::from(CONFIG_FILE_NAME))
 }
 
 fn ensure_subtable<'a>(parent: &'a mut Table, key: &str) -> &'a mut Table {
@@ -1268,5 +1327,46 @@ mouse_sensitivity = 0.75
         assert_eq!(loaded.ui.language, UiLanguage::Jpn);
         assert!(loaded.ui.soft_keyboard_physical_input);
         assert!(!loaded.differs_from(&modified));
+    }
+
+    #[test]
+    fn default_save_path_prefers_user_config_dir_for_macos_app_bundle_and_unwritable_cwd() {
+        let user_dir = Path::new("/Users/tester/Library/Application Support/qutebee");
+        let app_exe = Path::new("/Applications/QuteBee.app/Contents/MacOS/qutebee");
+        let normal_exe = Path::new("/Users/tester/dev/QuteBee/target/release/qutebee");
+        let project_cwd = Path::new("/Users/tester/dev/QuteBee");
+
+        // macOS .app bundle always saves to user config dir even if cwd were writable
+        assert_eq!(
+            choose_default_save_path(Some(project_cwd), Some(app_exe), Some(user_dir), |_| true),
+            user_dir.join("config.toml")
+        );
+
+        // Root directory ("/") falls back to user config dir
+        assert_eq!(
+            choose_default_save_path(
+                Some(Path::new("/")),
+                Some(normal_exe),
+                Some(user_dir),
+                |_| { true }
+            ),
+            user_dir.join("config.toml")
+        );
+
+        // Read-only / unwritable cwd (e.g. Program Files) falls back to user config dir
+        assert_eq!(
+            choose_default_save_path(Some(project_cwd), Some(normal_exe), Some(user_dir), |_| {
+                false
+            }),
+            user_dir.join("config.toml")
+        );
+
+        // Normal writable working directory keeps portable cwd/config.toml behavior
+        assert_eq!(
+            choose_default_save_path(Some(project_cwd), Some(normal_exe), Some(user_dir), |_| {
+                true
+            }),
+            project_cwd.join("config.toml")
+        );
     }
 }
