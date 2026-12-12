@@ -57,6 +57,20 @@ fn load_app_icon() -> Option<egui::IconData> {
     })
 }
 
+fn build_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
+    let mut cfg = eframe::egui_wgpu::WgpuConfiguration::default();
+    if cfg!(target_os = "windows") {
+        if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut setup) = cfg.wgpu_setup {
+            use eframe::wgpu::Backends;
+            // Prefer DX12/GL on Windows to avoid Intel Vulkan ICD (`igvk64.dll`) crashes
+            // on older iGPUs and RDP sessions, while still honoring `WGPU_BACKEND`.
+            setup.instance_descriptor.backends =
+                Backends::from_env().unwrap_or(Backends::DX12 | Backends::GL);
+        }
+    }
+    cfg
+}
+
 fn main() {
     env_logger::init();
 
@@ -91,6 +105,7 @@ fn main() {
 
     let options = eframe::NativeOptions {
         viewport,
+        wgpu_options: build_wgpu_options(),
         clipboard_shortcuts: false,
         ..Default::default()
     };
