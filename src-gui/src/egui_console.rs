@@ -36,6 +36,9 @@ const RAW_MOTION_MISMATCH_MIN: f32 = 80.0;
 const RAW_MOTION_MISMATCH_RATIO: f32 = 8.0;
 /// Consecutive anomalous frames in `MouseInputMode::Auto` before latching to `pointer_delta`.
 const AUTO_FALLBACK_LATCH_STRIKES: u8 = 2;
+/// Number of frames to ignore pointer deltas right after grabbing or changing grab mode,
+/// absorbing 1-2 frame OS/RDP cursor-recenter warps.
+const GRAB_TRANSITION_SKIP_FRAMES: u8 = 2;
 const STATUS_BAR_ID: &str = "status_bar";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -192,7 +195,7 @@ pub struct EguiConsole {
     mouse_input_mode: MouseInputMode,
     auto_raw_suppressed: bool,
     raw_anomaly_strikes: u8,
-    skip_next_mouse_delta: bool,
+    skip_mouse_delta_frames: u8,
     mouse_frac: Vec2,
 }
 
@@ -217,7 +220,7 @@ impl EguiConsole {
             mouse_input_mode: MouseInputMode::Auto,
             auto_raw_suppressed: false,
             raw_anomaly_strikes: 0,
-            skip_next_mouse_delta: false,
+            skip_mouse_delta_frames: 0,
             mouse_frac: Vec2::ZERO,
         }
     }
@@ -475,6 +478,7 @@ impl EguiConsole {
         let mut raw_motion = Vec2::ZERO;
         let mut pointer_delta = Vec2::ZERO;
         let mut pointer_pos: Option<Pos2> = None;
+        let mut hover_pos: Option<Pos2> = None;
         ctx.input(|i| {
             for event in &i.events {
                 if let egui::Event::PointerButton {
@@ -492,6 +496,7 @@ impl EguiConsole {
             }
             pointer_delta = i.pointer.delta();
             pointer_pos = i.pointer.latest_pos();
+            hover_pos = i.pointer.hover_pos();
         });
 
         let unconfined_grab = self.grabbed && self.current_grab_mode() == egui::CursorGrab::None;
@@ -520,8 +525,8 @@ impl EguiConsole {
         }
 
         if self.grabbed {
-            if self.skip_next_mouse_delta {
-                self.skip_next_mouse_delta = false;
+            if self.skip_mouse_delta_frames > 0 {
+                self.skip_mouse_delta_frames -= 1;
                 return events;
             }
             if let Some(rect) = self.display_rect {
@@ -529,6 +534,7 @@ impl EguiConsole {
                     if unconfined_grab && !pointer_pos.is_some_and(|pos| rect.contains(pos)) {
                         return events;
                     }
+                    let prev_grab = self.current_grab_mode();
                     let was_suppressed = self.auto_raw_suppressed;
                     let delta = self.resolve_mouse_delta(raw_motion, pointer_delta);
                     if !was_suppressed && self.auto_raw_suppressed {
@@ -536,10 +542,14 @@ impl EguiConsole {
                             "Anomalous raw mouse motion detected (RDP/VM absolute pointer); \
                              auto-switching mouse capture to Pointer Delta fallback."
                         );
-                        // Release `Locked` grab on macOS guests (e.g. Tart) so pointer deltas flow.
-                        ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(
-                            self.current_grab_mode(),
-                        ));
+                        let next_grab = self.current_grab_mode();
+                        if next_grab != prev_grab {
+                            // Release `Locked` (macOS) / `Confined` (Windows RDP) grab so pointer
+                            // deltas flow, and absorb the 1-2 frame OS/RDP pointer-recenter warp.
+                            self.skip_mouse_delta_frames = GRAB_TRANSITION_SKIP_FRAMES;
+                            self.mouse_frac = Vec2::ZERO;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(next_grab));
+                        }
                     }
 
                     let scale_x = self.fb_width.max(1) as f32 / rect.width();
@@ -557,6 +567,13 @@ impl EguiConsole {
                     }
                 }
             }
+        } else if hover_pos.is_some()
+            && self.observe_ungrabbed_raw_motion(raw_motion, pointer_delta)
+        {
+            log::warn!(
+                "Anomalous raw mouse motion detected before capture (RDP/VM absolute pointer); \
+                 pre-selecting Pointer Delta fallback."
+            );
         }
         events
     }
@@ -569,6 +586,29 @@ impl EguiConsole {
         if self.grabbed {
             self.set_grabbed(ctx, false);
         }
+    }
+
+    /// Passively inspects raw mouse motion while hovering over the window before capture starts.
+    /// Under Windows RDP, `WM_INPUT` already delivers `MOUSE_MOVE_ABSOLUTE` spikes prior to grab;
+    /// latching `auto_raw_suppressed` early ensures the very first capture uses `CursorGrab::None`
+    /// instead of briefly triggering RDP's `ClipCursor` + `ShowCursor(FALSE)` center lock.
+    fn observe_ungrabbed_raw_motion(&mut self, raw_motion: Vec2, pointer_delta: Vec2) -> bool {
+        if self.mouse_input_mode != MouseInputMode::Auto
+            || self.auto_raw_suppressed
+            || raw_motion == Vec2::ZERO
+        {
+            return false;
+        }
+        if is_anomalous_raw_motion(raw_motion, pointer_delta) {
+            self.raw_anomaly_strikes = self.raw_anomaly_strikes.saturating_add(1);
+            if self.raw_anomaly_strikes >= AUTO_FALLBACK_LATCH_STRIKES {
+                self.auto_raw_suppressed = true;
+                return true;
+            }
+        } else {
+            self.raw_anomaly_strikes = 0;
+        }
+        false
     }
 
     fn resolve_mouse_delta(&mut self, raw_motion: Vec2, pointer_delta: Vec2) -> Vec2 {
@@ -630,7 +670,11 @@ impl EguiConsole {
     fn set_grabbed(&mut self, ctx: &egui::Context, grabbed: bool) {
         self.grabbed = grabbed;
         self.mouse_frac = Vec2::ZERO;
-        self.skip_next_mouse_delta = grabbed;
+        self.skip_mouse_delta_frames = if grabbed {
+            GRAB_TRANSITION_SKIP_FRAMES
+        } else {
+            0
+        };
         ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(self.current_grab_mode()));
         ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(!grabbed));
     }
@@ -647,6 +691,11 @@ impl EguiConsole {
             } else {
                 egui::CursorGrab::Locked
             }
+        } else if cfg!(target_os = "windows") && pointer_delta_only {
+            // Under Windows Remote Desktop (RDP), combining `ClipCursor` (`Confined`) with
+            // `ShowCursor(FALSE)` triggers RDP's center-locked relative mouse mode, stopping
+            // `WM_MOUSEMOVE` (`pointer_delta`) updates. Hide cursor without confining.
+            egui::CursorGrab::None
         } else {
             egui::CursorGrab::Confined
         }
@@ -785,13 +834,18 @@ impl EguiConsole {
     }
 
     pub fn set_mouse_input_mode(&mut self, ctx: Option<&egui::Context>, mode: MouseInputMode) {
+        let prev_grab = self.current_grab_mode();
         self.mouse_input_mode = mode;
         self.auto_raw_suppressed = false;
         self.raw_anomaly_strikes = 0;
         self.mouse_frac = Vec2::ZERO;
         if self.grabbed {
-            if let Some(ctx) = ctx {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(self.current_grab_mode()));
+            let next_grab = self.current_grab_mode();
+            if next_grab != prev_grab {
+                self.skip_mouse_delta_frames = GRAB_TRANSITION_SKIP_FRAMES;
+                if let Some(ctx) = ctx {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(next_grab));
+                }
             }
         }
     }
@@ -1035,9 +1089,19 @@ mod tests {
                 EguiConsole::grab_mode(true, false),
                 egui::CursorGrab::Locked
             );
+        } else if cfg!(target_os = "windows") {
+            assert_eq!(EguiConsole::grab_mode(true, true), egui::CursorGrab::None);
+            assert_eq!(
+                EguiConsole::grab_mode(true, false),
+                egui::CursorGrab::Confined
+            );
         } else {
             assert_eq!(
                 EguiConsole::grab_mode(true, true),
+                egui::CursorGrab::Confined
+            );
+            assert_eq!(
+                EguiConsole::grab_mode(true, false),
                 egui::CursorGrab::Confined
             );
         }
@@ -1056,5 +1120,35 @@ mod tests {
         assert_eq!(console.accumulate_scaled_mouse(0.55, -0.55), (1, -1));
         assert_eq!(console.accumulate_scaled_mouse(0.55, -0.55), (0, 0));
         assert_eq!(console.accumulate_scaled_mouse(0.55, -0.55), (1, -1));
+    }
+
+    #[test]
+    fn ungrabbed_rdp_spikes_preselect_pointer_delta_before_capture() {
+        let mut console = EguiConsole::new();
+        assert_eq!(console.mouse_input_mode, MouseInputMode::Auto);
+        assert!(!console.auto_raw_suppressed);
+
+        // Normal hover raw motion on a physical desktop does not latch fallback
+        assert!(!console.observe_ungrabbed_raw_motion(Vec2::new(8.0, -5.0), Vec2::new(8.0, -5.0)));
+        assert!(!console.auto_raw_suppressed);
+        assert_eq!(console.raw_anomaly_strikes, 0);
+
+        // Two consecutive RDP MOUSE_MOVE_ABSOLUTE spikes while hovering pre-latch fallback
+        assert!(
+            !console.observe_ungrabbed_raw_motion(Vec2::new(24388.0, 36985.0), Vec2::new(0.0, 0.0))
+        );
+        assert!(!console.auto_raw_suppressed);
+        assert!(
+            console.observe_ungrabbed_raw_motion(Vec2::new(48776.0, 73848.0), Vec2::new(0.0, -1.0))
+        );
+        assert!(console.auto_raw_suppressed);
+        assert!(console.uses_pointer_delta_only());
+
+        // Raw mode does not latch fallback during ungrabbed observation
+        console.set_mouse_input_mode(None, MouseInputMode::Raw);
+        assert!(
+            !console.observe_ungrabbed_raw_motion(Vec2::new(32000.0, 32000.0), Vec2::new(1.0, 0.0))
+        );
+        assert!(!console.auto_raw_suppressed);
     }
 }

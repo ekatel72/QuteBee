@@ -38,7 +38,8 @@ pub enum MouseInputMode {
     #[serde(rename = "raw", alias = "Raw")]
     Raw,
     /// RDP / VM compatibility mode: ignores Raw Input, uses window pointer coordinate deltas
-    /// (`pointer.delta()`), and avoids `CursorGrab::Locked` on macOS guests (e.g. Tart).
+    /// (`pointer.delta()`), and avoids OS cursor locking/confining on macOS guests (e.g. Tart)
+    /// and Windows RDP sessions.
     #[serde(
         rename = "pointer_delta",
         alias = "PointerDelta",
