@@ -158,27 +158,22 @@ impl EmulatorRunner {
         let emulated_frames = Arc::new(AtomicU64::new(0));
 
         let emu_thread = {
-            let running = running.clone();
-            let input_events = input_events.clone();
-            let latest_frame = latest_frame.clone();
-            let status = status.clone();
-            let emulated_frames = emulated_frames.clone();
-            let egui_ctx = egui_ctx.clone();
+            let state = EmuThreadState::new(
+                machine,
+                EmuThreadShared {
+                    running: Arc::clone(&running),
+                    cmd_rx,
+                    input_events: Arc::clone(&input_events),
+                    latest_frame: Arc::clone(&latest_frame),
+                    status: Arc::clone(&status),
+                    emulated_frames: Arc::clone(&emulated_frames),
+                    audio_ring,
+                    egui_ctx,
+                },
+            );
             thread::Builder::new()
                 .name(EMU_THREAD_NAME.to_string())
-                .spawn(move || {
-                    Self::emulator_thread(
-                        machine,
-                        running,
-                        cmd_rx,
-                        input_events,
-                        latest_frame,
-                        status,
-                        emulated_frames,
-                        audio_ring,
-                        egui_ctx,
-                    );
-                })?
+                .spawn(move || state.run())?
         };
 
         Ok(EmulatorRunner {
@@ -325,304 +320,370 @@ impl EmulatorRunner {
     pub fn quit_requested(&self) -> bool {
         self.input_processor.quit_requested() || !self.running.load(Ordering::Relaxed)
     }
+}
 
-    #[allow(clippy::too_many_arguments)]
-    fn emulator_thread(
-        mut machine: EmuCore,
-        running: Arc<AtomicBool>,
-        cmd_rx: Receiver<EmuCommand>,
-        input_events: Arc<Mutex<VecDeque<EmuInputEvent>>>,
-        latest_frame: Arc<Mutex<Option<FrameBuffer>>>,
-        status: Arc<Mutex<EmuStatusSnapshot>>,
-        emulated_frames: Arc<AtomicU64>,
-        audio_ring: Arc<AudioRingBuffer>,
-        egui_ctx: egui::Context,
-    ) {
-        let silence = vec![0.0f32; MAX_AUDIO_FRAMES_PER_VIDEO_FRAME * 2];
-        let initial_pad_samples =
-            ((SAMPLE_RATE / machine.target_frame_rate_hz()).ceil() as usize * 2).min(silence.len());
-        audio_ring.write(&silence[..initial_pad_samples]);
+struct EmuThreadShared {
+    running: Arc<AtomicBool>,
+    cmd_rx: Receiver<EmuCommand>,
+    input_events: Arc<Mutex<VecDeque<EmuInputEvent>>>,
+    latest_frame: Arc<Mutex<Option<FrameBuffer>>>,
+    status: Arc<Mutex<EmuStatusSnapshot>>,
+    emulated_frames: Arc<AtomicU64>,
+    audio_ring: Arc<AudioRingBuffer>,
+    egui_ctx: egui::Context,
+}
 
-        let mut next_frame_time = Instant::now();
-        let mut local_events: VecDeque<EmuInputEvent> = VecDeque::new();
-        let mut dirty_since: Option<Instant> = None;
-        let mut last_dirty_flags = [false, false];
-        let mut last_hdd_dirty_flags = [false, false];
-        let mut last_dipsw = machine.dipsw();
-        let mut last_memsw = machine.memsw();
-        let mut fdd_hold: [(DiskActivityKind, u8); 2] = [(DiskActivityKind::Idle, 0); 2];
-        let mut hdd_hold: [(DiskActivityKind, u8); 2] = [(DiskActivityKind::Idle, 0); 2];
-        let mut last_fdd_act = [DiskActivityKind::Idle; 2];
-        let mut last_hdd_act = [DiskActivityKind::Idle; 2];
-        let mut pending_diag_reply: Option<Sender<DiagnosticCapture>> = None;
+#[derive(Default)]
+struct CommandEffects {
+    status_changed: bool,
+    last_error: Option<String>,
+    clear_error: bool,
+}
 
-        while running.load(Ordering::Relaxed) {
-            // 1. Drain control commands from GUI.
-            let mut status_changed = false;
-            let mut last_error: Option<String> = None;
-            let mut clear_error = false;
-            while let Ok(cmd) = cmd_rx.try_recv() {
-                match cmd {
-                    EmuCommand::InsertFloppy {
-                        drive,
-                        path,
-                        data,
-                        write_protected,
-                    } => {
-                        match machine.insert_disk_with_protect(
-                            drive,
-                            &data,
-                            Some(path.clone()),
-                            write_protected,
-                        ) {
-                            Ok(()) => {
-                                log::info!("Inserted FDD{} image: {}", drive + 1, path.display());
-                                dirty_since = None;
-                                clear_error = true;
-                            }
-                            Err(e) => {
-                                log::error!("Failed to insert FDD{}: {e}", drive + 1);
-                                last_error = Some(format!("FDD{} open failed: {e}", drive + 1));
-                            }
-                        }
-                        status_changed = true;
-                    }
-                    EmuCommand::EjectFloppy { drive } => {
-                        if let Err(e) = machine.eject_disk(drive) {
-                            log::error!("Failed to eject FDD{}: {e}", drive + 1);
-                            last_error = Some(format!("FDD{} eject failed: {e}", drive + 1));
-                        } else {
-                            log::info!("Ejected FDD{}", drive + 1);
-                            clear_error = true;
-                        }
-                        status_changed = true;
-                    }
-                    EmuCommand::SetFloppyWriteProtect { drive, protected } => {
-                        if let Err(e) = machine.set_disk_write_protected(drive, protected) {
-                            log::error!("Failed to update FDD{} write protect: {e}", drive + 1);
-                            last_error = Some(e);
-                        } else {
-                            clear_error = true;
-                        }
-                        status_changed = true;
-                    }
-                    EmuCommand::FlushFloppies => {
-                        if let Err(e) = machine.flush_to_disk() {
-                            log::error!("Failed to flush disk images: {e}");
-                            last_error = Some(e);
-                        } else {
-                            dirty_since = None;
-                            clear_error = true;
-                        }
-                        status_changed = true;
-                    }
-                    EmuCommand::Reset { kind, held_keys } => {
-                        local_events.clear();
-                        pending_diag_reply = None;
-                        lock_unpoisoned(&input_events).clear();
-                        if let Err(e) = machine.reset(kind) {
-                            log::error!("System reset ({kind:?}) failed: {e}");
-                            last_error = Some(e);
-                        } else {
-                            log::info!("System reset executed ({kind:?})");
-                            dirty_since = None;
-                            clear_error = true;
-                            fdd_hold = [(DiskActivityKind::Idle, 0); 2];
-                            hdd_hold = [(DiskActivityKind::Idle, 0); 2];
-                            for scan_code in held_keys {
-                                local_events.push_back(EmuInputEvent {
-                                    kind: EmuInputKind::Key,
-                                    timestamp_ms: 0,
-                                    fire_cycle: 0,
-                                    scan_code: scan_code & 0x7F,
-                                    pressed: true,
-                                    x_rel: 0,
-                                    y_rel: 0,
-                                });
-                            }
-                        }
-                        status_changed = true;
-                    }
-                    EmuCommand::ApplySettings(upd) => {
-                        machine.set_clock_mhz(upd.clock_mhz);
-                        machine.set_dipsw(upd.dipsw);
-                        machine.set_memsw(upd.memsw);
-                        machine.set_audio_volumes(upd.volume);
-                        machine.set_io_wait_enabled(upd.io_wait_enabled);
-                        clear_error = true;
-                        status_changed = true;
-                    }
-                    EmuCommand::SetSoundFont { loaded } => {
-                        match machine.set_midi_soundfont(loaded) {
-                            Ok(()) => {
-                                clear_error = true;
-                            }
-                            Err(e) => {
-                                log::error!("Failed to apply SoundFont: {e}");
-                                last_error = Some(format!("MIDI SoundFont error: {e}"));
-                            }
-                        }
-                        status_changed = true;
-                    }
-                    EmuCommand::CaptureDiagnostic { frames, reply_tx } => {
-                        if frames == 0 {
-                            let _ = reply_tx.send(machine.capture_instant_diagnostic());
-                            egui_ctx.request_repaint();
-                        } else {
-                            machine.start_debug_probe(frames, false);
-                            pending_diag_reply = Some(reply_tx);
-                        }
-                    }
-                    EmuCommand::Shutdown => {
-                        running.store(false, Ordering::Relaxed);
-                        pending_diag_reply = None;
-                        break;
-                    }
+fn update_activity_hold(
+    hold: &mut [(DiskActivityKind, u8); 2],
+    raw: [DiskActivityKind; 2],
+) -> [DiskActivityKind; 2] {
+    let mut out = [DiskActivityKind::Idle; 2];
+    for i in 0..2 {
+        match raw[i] {
+            DiskActivityKind::Write => {
+                hold[i] = (DiskActivityKind::Write, ACTIVITY_HOLD_FRAMES);
+            }
+            DiskActivityKind::Read => {
+                if hold[i].0 == DiskActivityKind::Write && hold[i].1 > 0 {
+                    hold[i].1 = hold[i].1.saturating_sub(1);
+                } else {
+                    hold[i] = (DiskActivityKind::Read, ACTIVITY_HOLD_FRAMES);
                 }
             }
-
-            if !running.load(Ordering::Relaxed) {
-                break;
-            }
-
-            // 2. Execute one video frame and collect the unified `FrameOutput` package.
-            {
-                let mut shared = lock_unpoisoned(&input_events);
-                local_events.extend(shared.drain(..));
-            }
-            let frame_out =
-                machine.run_frame_output(&mut local_events, FrameCaptureOptions::default());
-            if pending_diag_reply.is_some() {
-                if let Some(capture) = machine.take_diagnostic_capture() {
-                    if let Some(tx) = pending_diag_reply.take() {
-                        let _ = tx.send(capture);
-                        egui_ctx.request_repaint();
+            DiskActivityKind::Idle => {
+                if hold[i].1 > 0 {
+                    hold[i].1 -= 1;
+                    if hold[i].1 == 0 {
+                        hold[i].0 = DiskActivityKind::Idle;
                     }
+                } else {
+                    hold[i].0 = DiskActivityKind::Idle;
                 }
-            }
-
-            // 3. Debounced auto-flush when guest writes to a floppy/HDD image.
-            if machine.has_dirty_disk() {
-                let started = *dirty_since.get_or_insert_with(Instant::now);
-                if started.elapsed() >= AUTO_FLUSH_DELAY {
-                    if let Err(e) = machine.flush_to_disk() {
-                        log::error!("Auto-flush failed: {e}");
-                        last_error = Some(e);
-                    }
-                    dirty_since = None;
-                    status_changed = true;
-                }
-            } else {
-                dirty_since = None;
-            }
-
-            let update_hold = |hold: &mut [(DiskActivityKind, u8); 2],
-                               raw: [DiskActivityKind; 2]|
-             -> [DiskActivityKind; 2] {
-                let mut out = [DiskActivityKind::Idle; 2];
-                for i in 0..2 {
-                    match raw[i] {
-                        DiskActivityKind::Write => {
-                            hold[i] = (DiskActivityKind::Write, ACTIVITY_HOLD_FRAMES);
-                        }
-                        DiskActivityKind::Read => {
-                            if hold[i].0 == DiskActivityKind::Write && hold[i].1 > 0 {
-                                hold[i].1 = hold[i].1.saturating_sub(1);
-                            } else {
-                                hold[i] = (DiskActivityKind::Read, ACTIVITY_HOLD_FRAMES);
-                            }
-                        }
-                        DiskActivityKind::Idle => {
-                            if hold[i].1 > 0 {
-                                hold[i].1 -= 1;
-                                if hold[i].1 == 0 {
-                                    hold[i].0 = DiskActivityKind::Idle;
-                                }
-                            } else {
-                                hold[i].0 = DiskActivityKind::Idle;
-                            }
-                        }
-                    }
-                    out[i] = hold[i].0;
-                }
-                out
-            };
-            let cur_fdd_act = update_hold(&mut fdd_hold, frame_out.fdd_activity);
-            let cur_hdd_act = update_hold(&mut hdd_hold, frame_out.hdd_activity);
-
-            // 4. Publish status snapshot when state, activity, or error changes.
-            let cur_statuses = machine.fdd_statuses();
-            let cur_hdd_statuses = machine.hdd_statuses();
-            let cur_dirty = [cur_statuses[0].dirty, cur_statuses[1].dirty];
-            let cur_hdd_dirty = [cur_hdd_statuses[0].dirty, cur_hdd_statuses[1].dirty];
-            let cur_dipsw = machine.dipsw();
-            let cur_memsw = machine.memsw();
-            if status_changed
-                || cur_dirty != last_dirty_flags
-                || cur_hdd_dirty != last_hdd_dirty_flags
-                || cur_fdd_act != last_fdd_act
-                || cur_hdd_act != last_hdd_act
-                || cur_dipsw != last_dipsw
-                || cur_memsw != last_memsw
-                || last_error.is_some()
-                || clear_error
-            {
-                last_dirty_flags = cur_dirty;
-                last_hdd_dirty_flags = cur_hdd_dirty;
-                last_fdd_act = cur_fdd_act;
-                last_hdd_act = cur_hdd_act;
-                last_dipsw = cur_dipsw;
-                last_memsw = cur_memsw;
-                let mut snap = lock_unpoisoned(&status);
-                snap.fdd = cur_statuses;
-                snap.hdd = cur_hdd_statuses;
-                snap.fdd_activity = cur_fdd_act;
-                snap.hdd_activity = cur_hdd_act;
-                snap.dipsw = cur_dipsw;
-                snap.memsw = cur_memsw;
-                snap.clock_mhz = machine.clock_mhz();
-                if let Some(err) = last_error {
-                    snap.last_error = Some(err);
-                } else if clear_error {
-                    snap.last_error = None;
-                }
-            }
-
-            *lock_unpoisoned(&latest_frame) = Some(frame_out.framebuffer);
-            emulated_frames.fetch_add(1, Ordering::Release);
-            egui_ctx.request_repaint();
-
-            let frame_hz = frame_out.target_frame_rate_hz.clamp(20.0, 120.0);
-            let min_audio_samples =
-                ((SAMPLE_RATE / frame_hz).ceil() as usize * 2).min(silence.len());
-
-            audio_ring.write(&frame_out.audio_samples);
-            let current_len = audio_ring.len();
-            if current_len < min_audio_samples {
-                let padding = min_audio_samples - current_len;
-                audio_ring.write(&silence[..padding]);
-            }
-
-            if !running.load(Ordering::Relaxed) {
-                break;
-            }
-
-            let target_frame_duration = Duration::from_secs_f64(1.0 / frame_hz);
-            next_frame_time += target_frame_duration;
-            let now = Instant::now();
-            if let Some(remaining) = next_frame_time.checked_duration_since(now) {
-                thread::sleep(remaining);
-            } else {
-                next_frame_time = now;
             }
         }
+        out[i] = hold[i].0;
+    }
+    out
+}
 
-        if let Err(e) = machine.flush_to_disk() {
+struct EmuThreadState {
+    machine: EmuCore,
+    shared: EmuThreadShared,
+    silence: Vec<f32>,
+    next_frame_time: Instant,
+    local_events: VecDeque<EmuInputEvent>,
+    dirty_since: Option<Instant>,
+    last_dirty_flags: [bool; 2],
+    last_hdd_dirty_flags: [bool; 2],
+    last_dipsw: [u8; 3],
+    last_memsw: [u8; 8],
+    fdd_hold: [(DiskActivityKind, u8); 2],
+    hdd_hold: [(DiskActivityKind, u8); 2],
+    last_fdd_act: [DiskActivityKind; 2],
+    last_hdd_act: [DiskActivityKind; 2],
+    pending_diag_reply: Option<Sender<DiagnosticCapture>>,
+}
+
+impl EmuThreadState {
+    fn new(machine: EmuCore, shared: EmuThreadShared) -> Self {
+        let last_dipsw = machine.dipsw();
+        let last_memsw = machine.memsw();
+        Self {
+            machine,
+            shared,
+            silence: vec![0.0f32; MAX_AUDIO_FRAMES_PER_VIDEO_FRAME * 2],
+            next_frame_time: Instant::now(),
+            local_events: VecDeque::new(),
+            dirty_since: None,
+            last_dirty_flags: [false, false],
+            last_hdd_dirty_flags: [false, false],
+            last_dipsw,
+            last_memsw,
+            fdd_hold: [(DiskActivityKind::Idle, 0); 2],
+            hdd_hold: [(DiskActivityKind::Idle, 0); 2],
+            last_fdd_act: [DiskActivityKind::Idle; 2],
+            last_hdd_act: [DiskActivityKind::Idle; 2],
+            pending_diag_reply: None,
+        }
+    }
+
+    fn run(mut self) {
+        let initial_pad_samples =
+            ((SAMPLE_RATE / self.machine.target_frame_rate_hz()).ceil() as usize * 2)
+                .min(self.silence.len());
+        self.shared
+            .audio_ring
+            .write(&self.silence[..initial_pad_samples]);
+
+        while self.shared.running.load(Ordering::Relaxed) {
+            let mut fx = CommandEffects::default();
+
+            // 1. Drain control commands from GUI.
+            while let Ok(cmd) = self.shared.cmd_rx.try_recv() {
+                if !self.handle_command(cmd, &mut fx) {
+                    break;
+                }
+            }
+
+            if !self.shared.running.load(Ordering::Relaxed) {
+                break;
+            }
+
+            // 2. Execute one video frame, update status/framebuffer, and pace audio/video.
+            self.run_frame(fx);
+        }
+
+        if let Err(e) = self.machine.flush_to_disk() {
             log::error!("Failed to flush disk images on shutdown: {e}");
         }
     }
-}
 
+    /// Processes a single `EmuCommand`. Returns `false` when `EmuCommand::Shutdown` is received.
+    fn handle_command(&mut self, cmd: EmuCommand, fx: &mut CommandEffects) -> bool {
+        match cmd {
+            EmuCommand::InsertFloppy {
+                drive,
+                path,
+                data,
+                write_protected,
+            } => {
+                match self.machine.insert_disk_with_protect(
+                    drive,
+                    &data,
+                    Some(path.clone()),
+                    write_protected,
+                ) {
+                    Ok(()) => {
+                        log::info!("Inserted FDD{} image: {}", drive + 1, path.display());
+                        self.dirty_since = None;
+                        fx.clear_error = true;
+                    }
+                    Err(e) => {
+                        log::error!("Failed to insert FDD{}: {e}", drive + 1);
+                        fx.last_error = Some(format!("FDD{} open failed: {e}", drive + 1));
+                    }
+                }
+                fx.status_changed = true;
+            }
+            EmuCommand::EjectFloppy { drive } => {
+                if let Err(e) = self.machine.eject_disk(drive) {
+                    log::error!("Failed to eject FDD{}: {e}", drive + 1);
+                    fx.last_error = Some(format!("FDD{} eject failed: {e}", drive + 1));
+                } else {
+                    log::info!("Ejected FDD{}", drive + 1);
+                    fx.clear_error = true;
+                }
+                fx.status_changed = true;
+            }
+            EmuCommand::SetFloppyWriteProtect { drive, protected } => {
+                if let Err(e) = self.machine.set_disk_write_protected(drive, protected) {
+                    log::error!("Failed to update FDD{} write protect: {e}", drive + 1);
+                    fx.last_error = Some(e);
+                } else {
+                    fx.clear_error = true;
+                }
+                fx.status_changed = true;
+            }
+            EmuCommand::FlushFloppies => {
+                if let Err(e) = self.machine.flush_to_disk() {
+                    log::error!("Failed to flush disk images: {e}");
+                    fx.last_error = Some(e);
+                } else {
+                    self.dirty_since = None;
+                    fx.clear_error = true;
+                }
+                fx.status_changed = true;
+            }
+            EmuCommand::Reset { kind, held_keys } => {
+                self.local_events.clear();
+                self.pending_diag_reply = None;
+                lock_unpoisoned(&self.shared.input_events).clear();
+                if let Err(e) = self.machine.reset(kind) {
+                    log::error!("System reset ({kind:?}) failed: {e}");
+                    fx.last_error = Some(e);
+                } else {
+                    log::info!("System reset executed ({kind:?})");
+                    self.dirty_since = None;
+                    fx.clear_error = true;
+                    self.fdd_hold = [(DiskActivityKind::Idle, 0); 2];
+                    self.hdd_hold = [(DiskActivityKind::Idle, 0); 2];
+                    for scan_code in held_keys {
+                        self.local_events.push_back(EmuInputEvent {
+                            kind: EmuInputKind::Key,
+                            timestamp_ms: 0,
+                            fire_cycle: 0,
+                            scan_code: scan_code & 0x7F,
+                            pressed: true,
+                            x_rel: 0,
+                            y_rel: 0,
+                        });
+                    }
+                }
+                fx.status_changed = true;
+            }
+            EmuCommand::ApplySettings(upd) => {
+                self.machine.set_clock_mhz(upd.clock_mhz);
+                self.machine.set_dipsw(upd.dipsw);
+                self.machine.set_memsw(upd.memsw);
+                self.machine.set_audio_volumes(upd.volume);
+                self.machine.set_io_wait_enabled(upd.io_wait_enabled);
+                fx.clear_error = true;
+                fx.status_changed = true;
+            }
+            EmuCommand::SetSoundFont { loaded } => {
+                match self.machine.set_midi_soundfont(loaded) {
+                    Ok(()) => {
+                        fx.clear_error = true;
+                    }
+                    Err(e) => {
+                        log::error!("Failed to apply SoundFont: {e}");
+                        fx.last_error = Some(format!("MIDI SoundFont error: {e}"));
+                    }
+                }
+                fx.status_changed = true;
+            }
+            EmuCommand::CaptureDiagnostic { frames, reply_tx } => {
+                if frames == 0 {
+                    let _ = reply_tx.send(self.machine.capture_instant_diagnostic());
+                    self.shared.egui_ctx.request_repaint();
+                } else {
+                    self.machine.start_debug_probe(frames, false);
+                    self.pending_diag_reply = Some(reply_tx);
+                }
+            }
+            EmuCommand::Shutdown => {
+                self.shared.running.store(false, Ordering::Relaxed);
+                self.pending_diag_reply = None;
+                return false;
+            }
+        }
+        true
+    }
+
+    fn run_frame(&mut self, mut fx: CommandEffects) {
+        {
+            let mut shared = lock_unpoisoned(&self.shared.input_events);
+            self.local_events.extend(shared.drain(..));
+        }
+        let frame_out = self
+            .machine
+            .run_frame_output(&mut self.local_events, FrameCaptureOptions::default());
+
+        if self.pending_diag_reply.is_some() {
+            if let Some(capture) = self.machine.take_diagnostic_capture() {
+                if let Some(tx) = self.pending_diag_reply.take() {
+                    let _ = tx.send(capture);
+                    self.shared.egui_ctx.request_repaint();
+                }
+            }
+        }
+
+        // 3. Debounced auto-flush when guest writes to a floppy/HDD image.
+        if self.machine.has_dirty_disk() {
+            let started = *self.dirty_since.get_or_insert_with(Instant::now);
+            if started.elapsed() >= AUTO_FLUSH_DELAY {
+                if let Err(e) = self.machine.flush_to_disk() {
+                    log::error!("Auto-flush failed: {e}");
+                    fx.last_error = Some(e);
+                }
+                self.dirty_since = None;
+                fx.status_changed = true;
+            }
+        } else {
+            self.dirty_since = None;
+        }
+
+        self.sync_status(frame_out.fdd_activity, frame_out.hdd_activity, fx);
+
+        *lock_unpoisoned(&self.shared.latest_frame) = Some(frame_out.framebuffer);
+        self.shared.emulated_frames.fetch_add(1, Ordering::Release);
+        self.shared.egui_ctx.request_repaint();
+
+        self.pace_and_write_audio(&frame_out.audio_samples, frame_out.target_frame_rate_hz);
+    }
+
+    fn sync_status(
+        &mut self,
+        fdd_raw: [DiskActivityKind; 2],
+        hdd_raw: [DiskActivityKind; 2],
+        fx: CommandEffects,
+    ) {
+        let cur_fdd_act = update_activity_hold(&mut self.fdd_hold, fdd_raw);
+        let cur_hdd_act = update_activity_hold(&mut self.hdd_hold, hdd_raw);
+
+        // 4. Publish status snapshot when state, activity, or error changes.
+        let cur_statuses = self.machine.fdd_statuses();
+        let cur_hdd_statuses = self.machine.hdd_statuses();
+        let cur_dirty = [cur_statuses[0].dirty, cur_statuses[1].dirty];
+        let cur_hdd_dirty = [cur_hdd_statuses[0].dirty, cur_hdd_statuses[1].dirty];
+        let cur_dipsw = self.machine.dipsw();
+        let cur_memsw = self.machine.memsw();
+
+        if fx.status_changed
+            || cur_dirty != self.last_dirty_flags
+            || cur_hdd_dirty != self.last_hdd_dirty_flags
+            || cur_fdd_act != self.last_fdd_act
+            || cur_hdd_act != self.last_hdd_act
+            || cur_dipsw != self.last_dipsw
+            || cur_memsw != self.last_memsw
+            || fx.last_error.is_some()
+            || fx.clear_error
+        {
+            self.last_dirty_flags = cur_dirty;
+            self.last_hdd_dirty_flags = cur_hdd_dirty;
+            self.last_fdd_act = cur_fdd_act;
+            self.last_hdd_act = cur_hdd_act;
+            self.last_dipsw = cur_dipsw;
+            self.last_memsw = cur_memsw;
+            let mut snap = lock_unpoisoned(&self.shared.status);
+            snap.fdd = cur_statuses;
+            snap.hdd = cur_hdd_statuses;
+            snap.fdd_activity = cur_fdd_act;
+            snap.hdd_activity = cur_hdd_act;
+            snap.dipsw = cur_dipsw;
+            snap.memsw = cur_memsw;
+            snap.clock_mhz = self.machine.clock_mhz();
+            if let Some(err) = fx.last_error {
+                snap.last_error = Some(err);
+            } else if fx.clear_error {
+                snap.last_error = None;
+            }
+        }
+    }
+
+    fn pace_and_write_audio(&mut self, audio_samples: &[f32], target_frame_rate_hz: f64) {
+        let frame_hz = target_frame_rate_hz.clamp(20.0, 120.0);
+        let min_audio_samples =
+            ((SAMPLE_RATE / frame_hz).ceil() as usize * 2).min(self.silence.len());
+
+        self.shared.audio_ring.write(audio_samples);
+        let current_len = self.shared.audio_ring.len();
+        if current_len < min_audio_samples {
+            let padding = min_audio_samples - current_len;
+            self.shared.audio_ring.write(&self.silence[..padding]);
+        }
+
+        if !self.shared.running.load(Ordering::Relaxed) {
+            return;
+        }
+
+        let target_frame_duration = Duration::from_secs_f64(1.0 / frame_hz);
+        self.next_frame_time += target_frame_duration;
+        let now = Instant::now();
+        if let Some(remaining) = self.next_frame_time.checked_duration_since(now) {
+            thread::sleep(remaining);
+        } else {
+            self.next_frame_time = now;
+        }
+    }
+}
 impl Drop for EmulatorRunner {
     fn drop(&mut self) {
         self.shutdown();
