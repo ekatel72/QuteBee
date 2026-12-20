@@ -202,6 +202,20 @@ impl ConfigChangeSection {
     pub const fn label(self, lang: UiLanguage) -> &'static str {
         fmt_change_section(lang, self)
     }
+
+    pub const fn requires_restart(self) -> bool {
+        matches!(
+            self,
+            Self::ExtendedMemory
+                | Self::CpuModel
+                | Self::PitClock
+                | Self::RomPaths
+                | Self::Hdd1Image
+                | Self::Hdd2Image
+                | Self::Sound86
+                | Self::Mpu98ii
+        )
+    }
 }
 
 fn default_mouse_sensitivity() -> f32 {
@@ -431,25 +445,9 @@ impl EditableConfig {
 
     /// Returns `true` if switching from `running` to `self` requires restarting the machine.
     pub fn requires_restart_vs(&self, running: &Self) -> bool {
-        let a = self.normalized();
-        let b = running.normalized();
-        a.machine.pc98.cpu != b.machine.pc98.cpu
-            || a.machine.pc98.ext_mem_kb != b.machine.pc98.ext_mem_kb
-            || a.machine.pc98.mem_hole_15m != b.machine.pc98.mem_hole_15m
-            || a.machine.pc98.bios_rom != b.machine.pc98.bios_rom
-            || a.machine.pc98.itf_rom != b.machine.pc98.itf_rom
-            || a.machine.pc98.font_rom != b.machine.pc98.font_rom
-            || a.machine.pc98.sound_rom != b.machine.pc98.sound_rom
-            || a.machine.pc98.sasi_rom != b.machine.pc98.sasi_rom
-            || a.machine.pc98.hd0 != b.machine.pc98.hd0
-            || a.machine.pc98.hd1 != b.machine.pc98.hd1
-            || a.machine.pc98.enable_sound86 != b.machine.pc98.enable_sound86
-            || a.machine.pc98.sound86_irq != b.machine.pc98.sound86_irq
-            || a.machine.pc98.sound86_adpcm != b.machine.pc98.sound86_adpcm
-            || a.machine.pc98.enable_mpu98ii != b.machine.pc98.enable_mpu98ii
-            || a.machine.pc98.mpu98ii_port != b.machine.pc98.mpu98ii_port
-            || a.machine.pc98.mpu98ii_irq != b.machine.pc98.mpu98ii_irq
-            || a.machine.pc98.pit_clock_8mhz != b.machine.pc98.pit_clock_8mhz
+        self.change_sections(running)
+            .into_iter()
+            .any(ConfigChangeSection::requires_restart)
     }
 
     /// Loads the base keymap from `ui.keymap_file` (falling back to built-in default if unset/missing).
