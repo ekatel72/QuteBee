@@ -804,8 +804,8 @@ impl ConfigStore {
             Ok(Some(path))
         };
 
-        machine.pc98.hd0_path = resolve_and_validate("hd0 (SASI #0)", machine.pc98.hd0.as_ref())?;
-        machine.pc98.hd1_path = resolve_and_validate("hd1 (SASI #1)", machine.pc98.hd1.as_ref())?;
+        machine.pc98.hd0_path = resolve_and_validate("hd0 (#0)", machine.pc98.hd0.as_ref())?;
+        machine.pc98.hd1_path = resolve_and_validate("hd1 (#1)", machine.pc98.hd1.as_ref())?;
         Ok(())
     }
 
@@ -1373,8 +1373,8 @@ mouse_sensitivity = 0.75
 
         let summary = modified.change_summary(&base);
         assert!(summary.contains(&"ROM Paths"));
-        assert!(summary.contains(&"HDD1 (SASI #0) Image"));
-        assert!(summary.contains(&"HDD2 (SASI #1) Image"));
+        assert!(summary.contains(&"HDD1 (#0) Image"));
+        assert!(summary.contains(&"HDD2 (#1) Image"));
         assert!(modified.requires_restart_vs(&base));
 
         let tmp =

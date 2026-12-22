@@ -84,6 +84,7 @@ pub struct DataBus {
     last_pit_cpu_cycles: u64,
     observe_mask: u8,
     observed_events: Vec<BusEvent>,
+    cpu_shutdown_reset_occurred: bool,
 }
 
 impl DataBus {
@@ -122,6 +123,7 @@ impl DataBus {
             last_pit_cpu_cycles: 0,
             observe_mask: 0,
             observed_events: Vec::new(),
+            cpu_shutdown_reset_occurred: false,
         }
     }
 
@@ -136,6 +138,11 @@ impl DataBus {
     pub fn trigger_cpu_shutdown_reset(&mut self) {
         self.pc98_sys.cpu_ctrl.disable_a20();
         self.mem_map.set_a20_enabled(false);
+        self.cpu_shutdown_reset_occurred = true;
+    }
+
+    pub fn take_cpu_shutdown_reset_occurred(&mut self) -> bool {
+        std::mem::take(&mut self.cpu_shutdown_reset_occurred)
     }
 
     pub fn a20_enabled(&self) -> bool {
@@ -381,6 +388,7 @@ impl DataBus {
         };
         self.printer_pc98.set_v30(!is_i286);
         self.pc98_sys.cpu_ctrl.set_i286(is_i286);
+        self.cpu_shutdown_reset_occurred = false;
         self.pc98_sys
             .necio
             .set_initial_mem_hole_15m(config.pc98.mem_hole_15m);
@@ -718,9 +726,19 @@ impl DataBus {
         let cpu_cycles = self.timing.cycles();
         let cpu_freq = self.timing.freq();
         let mut out = if self.cbus.sound86_enabled() {
-            self.cbus
+            let mixed = self
+                .cbus
                 .sound86_mut()
-                .drain_mixed_samples(cpu_cycles, cpu_freq, beep_samples)
+                .drain_mixed_samples(cpu_cycles, cpu_freq, beep_samples);
+            if let Some(irq) = self.cbus.sound86_mut().take_pending_irq() {
+                self.apply_pc98_sound86_action(
+                    crate::machine::modules::audio::pc98_sound86::Sound86Action {
+                        raise_irq: Some(irq),
+                        ..Default::default()
+                    },
+                );
+            }
+            mixed
         } else {
             beep_samples
         };

@@ -170,12 +170,59 @@ impl QuteBeeApp {
     }
 
     fn start_emulator(&mut self, ctx: &egui::Context) -> Result<(), String> {
-        let normalized = self.current_config.normalized();
+        let next = self.current_config.clone();
+        self.start_emulator_with_config(ctx, next, false)
+    }
+
+    fn restart_emulator_with_config(
+        &mut self,
+        ctx: &egui::Context,
+        next_config: EditableConfig,
+    ) -> Result<(), String> {
+        self.start_emulator_with_config(ctx, next_config, true)
+    }
+
+    fn start_emulator_with_config(
+        &mut self,
+        ctx: &egui::Context,
+        next_config: EditableConfig,
+        stop_existing: bool,
+    ) -> Result<(), String> {
+        // 1. Validate and materialize config BEFORE touching the running emulator or current_config.
+        let normalized = next_config.normalized();
         let machine_config =
             ConfigStore::materialize_machine_config(&self.config_path, &normalized)
                 .map_err(|e| format!("{e:#}"))?;
-        let runner = EmulatorRunner::start_with_config(machine_config, ctx.clone())
-            .map_err(|e| format!("{e:#}"))?;
+
+        // 2. Shut down the existing runner only after the new config is verified.
+        if stop_existing {
+            self.console.release_grab(ctx);
+            self.pending_fdd_dialog.clear();
+            self.pending_sf2_load = None;
+            self.pending_diag_dialog.clear();
+            self.pending_diag_capture = None;
+            self.status_notice = None;
+            let ticks = self.console.ticks_ms();
+            let _ = self.soft_keyboard.release_all(ticks, false);
+            if let Some(mut old_runner) = self.runner.take() {
+                old_runner.shutdown();
+            }
+        }
+
+        // 3. Start the new runner. If startup still fails after shutdown, fall back to Launcher
+        //    instead of leaving a frozen AppMode::Running with runner == None.
+        let runner = match EmulatorRunner::start_with_config(machine_config, ctx.clone()) {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = format!("{e:#}");
+                if stop_existing {
+                    self.mode = AppMode::Launcher;
+                    self.settings_open = false;
+                    self.launcher_error = Some(msg.clone());
+                }
+                return Err(msg);
+            }
+        };
 
         let status = runner.status_snapshot();
         self.last_synced_fdd_paths = [status.fdd[0].path.clone(), status.fdd[1].path.clone()];
@@ -204,21 +251,6 @@ impl QuteBeeApp {
         self.show_missing_config_hint = false;
         self.settings_error = None;
         Ok(())
-    }
-
-    fn restart_emulator(&mut self, ctx: &egui::Context) -> Result<(), String> {
-        self.console.release_grab(ctx);
-        self.pending_fdd_dialog.clear();
-        self.pending_sf2_load = None;
-        self.pending_diag_dialog.clear();
-        self.pending_diag_capture = None;
-        self.status_notice = None;
-        let ticks = self.console.ticks_ms();
-        let _ = self.soft_keyboard.release_all(ticks, false);
-        if let Some(mut old_runner) = self.runner.take() {
-            old_runner.shutdown();
-        }
-        self.start_emulator(ctx)
     }
 
     fn sync_runtime_status(&mut self, status: &EmuStatusSnapshot) {
@@ -872,8 +904,8 @@ impl QuteBeeApp {
                 Err(e) => self.settings_error = Some(e),
             }
         } else if do_apply_restart {
-            self.current_config = self.settings_draft.normalized();
-            match self.restart_emulator(ctx) {
+            let draft = self.settings_draft.clone();
+            match self.restart_emulator_with_config(ctx, draft) {
                 Ok(()) => {
                     self.settings_error = None;
                     self.settings_open = false;
@@ -1076,10 +1108,11 @@ impl eframe::App for QuteBeeApp {
                     self.console.release_grab(&ctx);
                 }
                 if ui_modal_active && !self.was_modal_active {
-                    let released = self.soft_keyboard.release_transient_for_modal(ticks_ms);
+                    let mut released = self.soft_keyboard.release_transient_for_modal(ticks_ms);
+                    released.append(&mut self.pending_soft_events);
                     if !released.is_empty() {
                         if let Some(runner) = self.runner.as_mut() {
-                            runner.push_inputs(released, ticks_ms);
+                            runner.push_inputs_immediate(released, ticks_ms);
                         } else {
                             self.pending_soft_events.extend(released);
                         }
@@ -1117,6 +1150,9 @@ impl eframe::App for QuteBeeApp {
                         let mut events = self.console.collect_events(&ctx);
                         events.append(&mut self.pending_soft_events);
                         runner.push_inputs(events, ticks_ms);
+                    } else if !self.pending_soft_events.is_empty() {
+                        let events = std::mem::take(&mut self.pending_soft_events);
+                        runner.push_inputs_immediate(events, ticks_ms);
                     }
                     emu_quit = runner.quit_requested();
                     status = runner.status_snapshot();

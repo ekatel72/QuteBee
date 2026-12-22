@@ -108,7 +108,7 @@ impl Cpu {
     }
 
     #[inline]
-    fn translate_read(
+    pub(super) fn translate_read(
         &mut self,
         databus: &mut DataBus,
         seg_id: usize,
@@ -120,7 +120,7 @@ impl Cpu {
         }
         if self.cpu_model == CpuModel::V30 {
             let base = (self.seg_regs[seg_id] as u32) << 4;
-            return Some(base + (offset as u32));
+            return Some((base + (offset as u32)) & 0x0F_FFFF);
         }
         let cache = self.seg_cache[seg_id];
         if self.is_protected_mode() {
@@ -141,7 +141,7 @@ impl Cpu {
     }
 
     #[inline]
-    fn translate_write(
+    pub(super) fn translate_write(
         &mut self,
         databus: &mut DataBus,
         seg_id: usize,
@@ -153,7 +153,7 @@ impl Cpu {
         }
         if self.cpu_model == CpuModel::V30 {
             let base = (self.seg_regs[seg_id] as u32) << 4;
-            return Some(base + (offset as u32));
+            return Some((base + (offset as u32)) & 0x0F_FFFF);
         }
         let cache = self.seg_cache[seg_id];
         if self.is_protected_mode() {
@@ -185,11 +185,17 @@ impl Cpu {
         if self.cpu_model == CpuModel::V30 {
             let base = (self.seg_regs[seg_id] as u32) << 4;
             if offset == 0xFFFF {
-                let lo = databus.read8(base + 0xFFFF) as u16;
-                let hi = databus.read8(base) as u16;
+                let lo = databus.read8((base + 0xFFFF) & 0x0F_FFFF) as u16;
+                let hi = databus.read8(base & 0x0F_FFFF) as u16;
                 return lo | (hi << 8);
             }
-            return databus.read16(base + offset as u32);
+            let lo_addr = (base + offset as u32) & 0x0F_FFFF;
+            if lo_addr == 0x0F_FFFF {
+                let lo = databus.read8(0x0F_FFFF) as u16;
+                let hi = databus.read8(0x00_0000) as u16;
+                return lo | (hi << 8);
+            }
+            return databus.read16(lo_addr);
         }
         match self.translate_read(databus, seg_id, offset, 2) {
             Some(phys) => databus.read16(phys),
@@ -1208,7 +1214,7 @@ impl Cpu {
         }
 
         // Protected Mode IDT gate lookup
-        let ext_bit: u16 = u16::from(external || (!is_software && error_code.is_some()));
+        let ext_bit: u16 = u16::from(external || !is_software);
         let idt_err = ((vector as u16) << 3) | 2 | ext_bit;
         let idt_off = (vector as u32) * 8;
         if idt_off + 7 > self.idtr.limit as u32 {
@@ -1281,7 +1287,7 @@ impl Cpu {
             Self::push_to_stack(databus, new_ss_cache, &mut new_sp, old_cs, 0)?;
             Self::push_to_stack(databus, new_ss_cache, &mut new_sp, old_ip, 0)?;
             if let Some(ec) = error_code {
-                Self::push_to_stack(databus, new_ss_cache, &mut new_sp, ec | ext_bit, 0)?;
+                Self::push_to_stack(databus, new_ss_cache, &mut new_sp, ec, 0)?;
             }
 
             Self::mark_descriptor_accessed(databus, &mut new_ss_desc);
@@ -1297,7 +1303,7 @@ impl Cpu {
             Self::push_to_stack(databus, ss_cache, &mut sp, old_cs, 0)?;
             Self::push_to_stack(databus, ss_cache, &mut sp, old_ip, 0)?;
             if let Some(ec) = error_code {
-                Self::push_to_stack(databus, ss_cache, &mut sp, ec | ext_bit, 0)?;
+                Self::push_to_stack(databus, ss_cache, &mut sp, ec, 0)?;
             }
             self.regs[REG_SP] = sp;
         }

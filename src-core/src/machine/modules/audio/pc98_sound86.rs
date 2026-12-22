@@ -37,6 +37,7 @@ pub struct Pc98Sound86 {
     pub opna: Pc98Opna,
     pub pcm86: Pc98Pcm86,
     irq: u8,
+    pending_pcm_irq: bool,
     last_audio_cycle: u64,
     sample_frac: f64,
     sample_buffer: Vec<f32>,
@@ -66,6 +67,7 @@ impl Pc98Sound86 {
             opna: Pc98Opna::new(),
             pcm86: Pc98Pcm86::new(),
             irq: 12,
+            pending_pcm_irq: false,
             last_audio_cycle: 0,
             sample_frac: 0.0,
             sample_buffer: Vec::with_capacity(4096),
@@ -99,6 +101,7 @@ impl Pc98Sound86 {
         self.last_audio_cycle = 0;
         self.sample_frac = 0.0;
         self.sample_buffer.clear();
+        self.pending_pcm_irq = false;
     }
 
     pub fn reset_keep_samples(&mut self, has_adpcm: bool, cpu_freq_hz: u64) {
@@ -107,6 +110,7 @@ impl Pc98Sound86 {
         self.last_audio_cycle = 0;
         self.sample_frac = 0.0;
         self.sample_buffer.clear();
+        self.pending_pcm_irq = false;
     }
 
     pub fn on_reset_cycles(&mut self, cpu_cycles: u64) {
@@ -128,6 +132,14 @@ impl Pc98Sound86 {
 
     pub fn on_cpu_freq_changed(&mut self, cpu_freq_hz: u64) {
         self.pcm86.on_cpu_freq_changed(cpu_freq_hz);
+    }
+
+    pub fn take_pending_irq(&mut self) -> Option<u8> {
+        if std::mem::take(&mut self.pending_pcm_irq) {
+            Some(self.irq)
+        } else {
+            None
+        }
     }
 
     fn render_frames(&mut self, frames: usize, cpu_cycles: u64) -> bool {
@@ -170,26 +182,29 @@ impl Pc98Sound86 {
         for &s in &self.mix_scratch {
             self.sample_buffer.push((s as f32 * SCALE).clamp(-1.0, 1.0));
         }
+        if pcm_act.raise_irq {
+            self.pending_pcm_irq = true;
+        }
         pcm_act.raise_irq
     }
 
     /// Synchronizes OPNA + 86PCM waveform generation up to `cpu_cycles`.
-    /// Returns `true` if 86PCM raised an IRQ during catch-up.
+    /// Returns `true` if 86PCM has an undelivered IRQ (from this or a prior sync).
     pub fn sync(&mut self, cpu_cycles: u64, cpu_freq_hz: u64) -> bool {
         if cpu_freq_hz == 0 {
             self.last_audio_cycle = cpu_cycles;
-            return false;
+            return std::mem::take(&mut self.pending_pcm_irq);
         }
         let elapsed = cpu_cycles.saturating_sub(self.last_audio_cycle);
         self.last_audio_cycle = cpu_cycles;
         let exact = (elapsed as f64 / cpu_freq_hz as f64) * SAMPLE_RATE + self.sample_frac;
         let frames = exact.floor() as usize;
         self.sample_frac = exact - frames as f64;
-        if frames == 0 {
-            return false;
+        if frames > 0 {
+            let capped = frames.min(MAX_SYNC_FRAMES_PER_CALL);
+            let _ = self.render_frames(capped, cpu_cycles);
         }
-        let capped = frames.min(MAX_SYNC_FRAMES_PER_CALL);
-        self.render_frames(capped, cpu_cycles)
+        std::mem::take(&mut self.pending_pcm_irq)
     }
 
     pub fn read_port(&mut self, portnum: u16, cpu_cycles: u64, cpu_freq_hz: u64) -> u8 {
@@ -199,8 +214,8 @@ impl Pc98Sound86 {
             0x018C => self.opna.read_status_hi(),
             0x018E => self.opna.read_data_hi(),
             0xA460 | 0xA462 | 0xA464 | 0xA466 | 0xA468 | 0xA46A | 0xA46C | 0xA46E => {
-                if matches!(portnum, 0xA466 | 0xA468) {
-                    let _ = self.sync(cpu_cycles, cpu_freq_hz);
+                if matches!(portnum, 0xA466 | 0xA468) && self.sync(cpu_cycles, cpu_freq_hz) {
+                    self.pending_pcm_irq = true;
                 }
                 self.pcm86.read_port(portnum, cpu_cycles)
             }
@@ -268,8 +283,11 @@ impl Pc98Sound86 {
                 if p_act.raise_irq {
                     action.raise_irq = Some(self.irq);
                 }
-                if p_act.clear_irq && (self.opna.status() & 0x03) == 0 {
-                    action.clear_irq = Some(self.irq);
+                if p_act.clear_irq {
+                    self.pending_pcm_irq = false;
+                    if (self.opna.status() & 0x03) == 0 {
+                        action.clear_irq = Some(self.irq);
+                    }
                 }
             }
             _ => {}
@@ -323,7 +341,9 @@ impl Pc98Sound86 {
         cpu_freq_hz: u64,
         beep_samples: Vec<f32>,
     ) -> Vec<f32> {
-        let _ = self.sync(cpu_cycles, cpu_freq_hz);
+        if self.sync(cpu_cycles, cpu_freq_hz) {
+            self.pending_pcm_irq = true;
+        }
         let mut out = std::mem::take(&mut self.sample_buffer);
         if out.len() < beep_samples.len() {
             out.resize(beep_samples.len(), 0.0);
