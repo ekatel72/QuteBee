@@ -431,13 +431,13 @@ impl DataBus {
             self.cbus
                 .sasi_mut()
                 .mount_file(0, hd0)
-                .expect("Failed to mount PC-98 hd0 (SASI #0) image");
+                .expect("Failed to mount PC-98 hd0 (#0) image");
         }
         if let Some(ref hd1) = config.pc98.hd1_path {
             self.cbus
                 .sasi_mut()
                 .mount_file(1, hd1)
-                .expect("Failed to mount PC-98 hd1 (SASI #1) image");
+                .expect("Failed to mount PC-98 hd1 (#1) image");
         }
         if self.cbus.sasi().has_extended_or_ide_drive() {
             if config.pc98.sasi_rom_data.is_some() {
@@ -726,10 +726,10 @@ impl DataBus {
         let cpu_cycles = self.timing.cycles();
         let cpu_freq = self.timing.freq();
         let mut out = if self.cbus.sound86_enabled() {
-            let mixed = self
-                .cbus
-                .sound86_mut()
-                .drain_mixed_samples(cpu_cycles, cpu_freq, beep_samples);
+            let mixed =
+                self.cbus
+                    .sound86_mut()
+                    .drain_mixed_samples(cpu_cycles, cpu_freq, beep_samples);
             if let Some(irq) = self.cbus.sound86_mut().take_pending_irq() {
                 self.apply_pc98_sound86_action(
                     crate::machine::modules::audio::pc98_sound86::Sound86Action {

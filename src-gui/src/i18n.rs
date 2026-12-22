@@ -468,8 +468,6 @@ pub struct Texts {
     pub dc_mount_fdd1: &'static str,
     pub dc_mount_fdd2: &'static str,
     pub dc_do_not_assign: &'static str,
-    pub dc_assign_hdd1_sasi: &'static str,
-    pub dc_assign_hdd2_sasi: &'static str,
     pub dc_assign_hdd1: &'static str,
     pub dc_assign_hdd2: &'static str,
     pub dc_hdd_restart_warn: &'static str,
@@ -800,8 +798,6 @@ pub const TEXTS_ENG: Texts = Texts {
     dc_mount_fdd1: "Mount to FDD1 (A:)",
     dc_mount_fdd2: "Mount to FDD2 (B:)",
     dc_do_not_assign: "Do not assign",
-    dc_assign_hdd1_sasi: "Assign to HDD1 (#0)",
-    dc_assign_hdd2_sasi: "Assign to HDD2 (#1)",
     dc_assign_hdd1: "Assign to HDD1 (#0)",
     dc_assign_hdd2: "Assign to HDD2 (#1)",
     dc_hdd_restart_warn:
@@ -1140,8 +1136,6 @@ pub const TEXTS_JPN: Texts = Texts {
     dc_mount_fdd1: "FDD1 (A:) にセット",
     dc_mount_fdd2: "FDD2 (B:) にセット",
     dc_do_not_assign: "割り当てない",
-    dc_assign_hdd1_sasi: "HDD1 (#0) に割当",
-    dc_assign_hdd2_sasi: "HDD2 (#1) に割当",
     dc_assign_hdd1: "HDD1 (#0) に割当",
     dc_assign_hdd2: "HDD2 (#1) に割当",
     dc_hdd_restart_warn:

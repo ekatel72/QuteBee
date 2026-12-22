@@ -285,6 +285,9 @@ impl Pc98Sound86 {
                 }
                 if p_act.clear_irq {
                     self.pending_pcm_irq = false;
+                    if !p_act.raise_irq {
+                        action.raise_irq = None;
+                    }
                     if (self.opna.status() & 0x03) == 0 {
                         action.clear_irq = Some(self.irq);
                     }
@@ -447,5 +450,29 @@ mod tests {
             max_v > 0.15 && min_v < 0.05,
             "Expected SSG+BEEP modulation: min={min_v}, max={max_v}"
         );
+    }
+
+    #[test]
+    fn sound86_pcm_irq_clear_cancels_stale_sync_raise() {
+        let mut snd = Pc98Sound86::new();
+        snd.reset(false, 12, &[None, None, None, None, None, None], 10_000_000);
+
+        // Configure 16-bit stereo, 44.1kHz, FIFO IRQ threshold = 128 bytes
+        snd.write_port(0xA468, 0x08, 0, 10_000_000);
+        snd.write_port(0xA468, 0x00, 0, 10_000_000);
+        snd.write_port(0xA46A, 0x30, 0, 10_000_000);
+        snd.write_port(0xA468, 0x20, 0, 10_000_000);
+        snd.write_port(0xA46A, 0x00, 0, 10_000_000);
+        for _ in 0..256 {
+            snd.write_port(0xA46C, 0x10, 0, 10_000_000);
+        }
+        // Start playback with IRQ enabled and bit 4 high so writing 0xA0 triggers a falling-edge ack
+        snd.write_port(0xA468, 0xB0, 0, 10_000_000);
+
+        // Advance past threshold so sync() raises PCM IRQ, while the same write clears bit 4 (1 -> 0)
+        let clr = snd.write_port(0xA468, 0xA0, 15_000, 10_000_000);
+        assert_eq!(clr.clear_irq, Some(12));
+        assert_eq!(clr.raise_irq, None);
+        assert_eq!(snd.read_port(0xA468, 15_000, 10_000_000) & 0x10, 0x00);
     }
 }

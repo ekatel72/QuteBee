@@ -430,8 +430,9 @@ impl Pc98Ide {
             } else {
                 self.cur_lba = self.cur_lba.wrapping_add(1);
                 let raise_irq = if self.block_sectors_left == 0 {
-                    self.block_sectors_left =
-                        self.sectors_remaining.min(self.transfer_block_sectors.max(1));
+                    self.block_sectors_left = self
+                        .sectors_remaining
+                        .min(self.transfer_block_sectors.max(1));
                     true
                 } else {
                     false
@@ -481,8 +482,9 @@ impl Pc98Ide {
                 self.buf_pos = 0;
                 self.regs[drv].status = IDESTAT_DRDY | IDESTAT_DSC | IDESTAT_DRQ;
                 if self.block_sectors_left == 0 {
-                    self.block_sectors_left =
-                        self.sectors_remaining.min(self.transfer_block_sectors.max(1));
+                    self.block_sectors_left = self
+                        .sectors_remaining
+                        .min(self.transfer_block_sectors.max(1));
                     self.raise_irq();
                 }
             }
