@@ -3060,7 +3060,7 @@ dependencies = [
 
 [[package]]
 name = "qutebee-core"
-version = "2026.12.22"
+version = "2026.12.23"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3072,7 +3072,7 @@ dependencies = [
 
 [[package]]
 name = "qutebee-gui"
-version = "2026.12.22"
+version = "2026.12.23"
 dependencies = [
  "anyhow",
  "chrono",

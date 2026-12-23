@@ -24,6 +24,7 @@ use eframe::egui;
 use std::io::Cursor;
 
 const APP_NAME: &str = "QuteBee";
+const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const APP_ICON_ICNS: &[u8] = include_bytes!("../../assets/qutebee.icns");
 const APP_ICON_PREFERRED_TYPES: &[icns::IconType] = &[
     icns::IconType::RGBA32_256x256,
@@ -36,27 +37,47 @@ const EXIT_USAGE: i32 = 2;
 const INITIAL_WINDOW_SIZE: [f32; 2] = [720.0, 520.0];
 const MIN_WINDOW_SIZE: [f32; 2] = [MIN_WINDOW_WIDTH as f32, MIN_WINDOW_HEIGHT as f32];
 
-fn load_app_icon() -> Option<egui::IconData> {
-    let family = match icns::IconFamily::read(Cursor::new(APP_ICON_ICNS)) {
+fn decode_icns_icon(bytes: &[u8]) -> Option<egui::IconData> {
+    let family = match icns::IconFamily::read(Cursor::new(bytes)) {
         Ok(family) => family,
         Err(e) => {
             log::warn!("Failed to parse embedded app icon: {e}");
             return None;
         }
     };
-    let Some(image) = APP_ICON_PREFERRED_TYPES
-        .iter()
-        .find_map(|icon_type| family.get_icon_with_type(*icon_type).ok())
-        .map(|image| image.convert_to(icns::PixelFormat::RGBA))
-    else {
-        log::warn!("Embedded app icon contains no usable icon type");
-        return None;
-    };
-    Some(egui::IconData {
-        width: image.width(),
-        height: image.height(),
-        rgba: image.into_data().into_vec(),
-    })
+    for &icon_type in APP_ICON_PREFERRED_TYPES {
+        // `icns` 0.3 rejects 16-bit PNGs (e.g. Apple Icon Composer wide-gamut exports);
+        // decode PNG elements via `eframe::icon_data::from_png_bytes` (`image` crate) first.
+        if let Some(element) = family
+            .elements
+            .iter()
+            .find(|el| el.ostype == icon_type.ostype())
+        {
+            if element.data.starts_with(PNG_MAGIC) {
+                match eframe::icon_data::from_png_bytes(&element.data) {
+                    Ok(icon) => return Some(icon),
+                    Err(e) => {
+                        log::warn!("Failed to decode PNG element {icon_type:?} in ICNS: {e}");
+                        continue;
+                    }
+                }
+            }
+        }
+        if let Ok(image) = family.get_icon_with_type(icon_type) {
+            let image = image.convert_to(icns::PixelFormat::RGBA);
+            return Some(egui::IconData {
+                width: image.width(),
+                height: image.height(),
+                rgba: image.into_data().into_vec(),
+            });
+        }
+    }
+    log::warn!("Embedded app icon contains no usable icon type");
+    None
+}
+
+fn load_app_icon() -> Option<egui::IconData> {
+    decode_icns_icon(APP_ICON_ICNS)
 }
 
 fn build_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
@@ -133,5 +154,19 @@ fn main() {
     ) {
         eprintln!("Error: {e}");
         std::process::exit(EXIT_FAILURE);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_app_icon_decodes_to_rgba() {
+        let icon = load_app_icon().expect("assets/qutebee.icns should decode");
+        assert_eq!(icon.width, 256);
+        assert_eq!(icon.height, 256);
+        assert_eq!(icon.rgba.len(), (icon.width * icon.height * 4) as usize);
+        assert!(icon.rgba.iter().any(|&b| b != 0));
     }
 }
