@@ -37,63 +37,6 @@ const EXIT_USAGE: i32 = 2;
 const INITIAL_WINDOW_SIZE: [f32; 2] = [720.0, 520.0];
 const MIN_WINDOW_SIZE: [f32; 2] = [MIN_WINDOW_WIDTH as f32, MIN_WINDOW_HEIGHT as f32];
 
-fn decode_icns_icon(bytes: &[u8]) -> Option<egui::IconData> {
-    let family = match icns::IconFamily::read(Cursor::new(bytes)) {
-        Ok(family) => family,
-        Err(e) => {
-            log::warn!("Failed to parse embedded app icon: {e}");
-            return None;
-        }
-    };
-    for &icon_type in APP_ICON_PREFERRED_TYPES {
-        // `icns` 0.3 rejects 16-bit PNGs (e.g. Apple Icon Composer wide-gamut exports);
-        // decode PNG elements via `eframe::icon_data::from_png_bytes` (`image` crate) first.
-        if let Some(element) = family
-            .elements
-            .iter()
-            .find(|el| el.ostype == icon_type.ostype())
-        {
-            if element.data.starts_with(PNG_MAGIC) {
-                match eframe::icon_data::from_png_bytes(&element.data) {
-                    Ok(icon) => return Some(icon),
-                    Err(e) => {
-                        log::warn!("Failed to decode PNG element {icon_type:?} in ICNS: {e}");
-                        continue;
-                    }
-                }
-            }
-        }
-        if let Ok(image) = family.get_icon_with_type(icon_type) {
-            let image = image.convert_to(icns::PixelFormat::RGBA);
-            return Some(egui::IconData {
-                width: image.width(),
-                height: image.height(),
-                rgba: image.into_data().into_vec(),
-            });
-        }
-    }
-    log::warn!("Embedded app icon contains no usable icon type");
-    None
-}
-
-fn load_app_icon() -> Option<egui::IconData> {
-    decode_icns_icon(APP_ICON_ICNS)
-}
-
-fn build_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
-    let mut cfg = eframe::egui_wgpu::WgpuConfiguration::default();
-    if cfg!(target_os = "windows") {
-        if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut setup) = cfg.wgpu_setup {
-            use eframe::wgpu::Backends;
-            // Prefer DX12/GL on Windows to avoid Intel Vulkan ICD (`igvk64.dll`) crashes
-            // on older iGPUs and RDP sessions, while still honoring `WGPU_BACKEND`.
-            setup.instance_descriptor.backends =
-                Backends::from_env().unwrap_or(Backends::DX12 | Backends::GL);
-        }
-    }
-    cfg
-}
-
 fn main() {
     env_logger::init();
 
@@ -155,6 +98,63 @@ fn main() {
         eprintln!("Error: {e}");
         std::process::exit(EXIT_FAILURE);
     }
+}
+
+fn load_app_icon() -> Option<egui::IconData> {
+    decode_icns_icon(APP_ICON_ICNS)
+}
+
+fn decode_icns_icon(bytes: &[u8]) -> Option<egui::IconData> {
+    let family = match icns::IconFamily::read(Cursor::new(bytes)) {
+        Ok(family) => family,
+        Err(e) => {
+            log::warn!("Failed to parse embedded app icon: {e}");
+            return None;
+        }
+    };
+    for &icon_type in APP_ICON_PREFERRED_TYPES {
+        // `icns` 0.3 rejects 16-bit PNGs (e.g. Apple Icon Composer wide-gamut exports);
+        // decode PNG elements via `eframe::icon_data::from_png_bytes` (`image` crate) first.
+        if let Some(element) = family
+            .elements
+            .iter()
+            .find(|el| el.ostype == icon_type.ostype())
+        {
+            if element.data.starts_with(PNG_MAGIC) {
+                match eframe::icon_data::from_png_bytes(&element.data) {
+                    Ok(icon) => return Some(icon),
+                    Err(e) => {
+                        log::warn!("Failed to decode PNG element {icon_type:?} in ICNS: {e}");
+                        continue;
+                    }
+                }
+            }
+        }
+        if let Ok(image) = family.get_icon_with_type(icon_type) {
+            let image = image.convert_to(icns::PixelFormat::RGBA);
+            return Some(egui::IconData {
+                width: image.width(),
+                height: image.height(),
+                rgba: image.into_data().into_vec(),
+            });
+        }
+    }
+    log::warn!("Embedded app icon contains no usable icon type");
+    None
+}
+
+fn build_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
+    let mut cfg = eframe::egui_wgpu::WgpuConfiguration::default();
+    if cfg!(target_os = "windows") {
+        if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut setup) = cfg.wgpu_setup {
+            use eframe::wgpu::Backends;
+            // Prefer DX12/GL on Windows to avoid Intel Vulkan ICD (`igvk64.dll`) crashes
+            // on older iGPUs and RDP sessions, while still honoring `WGPU_BACKEND`.
+            setup.instance_descriptor.backends =
+                Backends::from_env().unwrap_or(Backends::DX12 | Backends::GL);
+        }
+    }
+    cfg
 }
 
 #[cfg(test)]

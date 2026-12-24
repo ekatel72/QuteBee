@@ -1,36 +1,57 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 use crate::i18n::{fmt_change_section, UiLanguage};
+
 use crate::keymap::{normalize_host_key_list, pc98_key_def, KeyMapConfig};
+
 use anyhow::{bail, Context, Result};
+
 use directories::ProjectDirs;
+
 use qutebee_core::emu_api::HddImage;
+
 use qutebee_core::machine::modules::audio::pc98_opna::RhythmGen;
+
 use qutebee_core::machine::{AudioVolumeConfig, MachineConfig, Pc98FddImage};
+
 use qutebee_core::types::{
     generate_temp_path_in, normalize_ext_mem_kb, normalize_mpu98ii_irq, normalize_mpu98ii_port,
     PC98_BIOS_ROM_SIZE, PC98_FONT_ROM_SIZE, PC98_ITF_ROM_SIZE, PC98_SASI_ROM_SIZE,
     PC98_SOUND_ROM_SIZE,
 };
+
 use serde::{Deserialize, Serialize};
+
 use std::collections::BTreeMap;
+
 use std::fs;
+
 use std::path::{Path, PathBuf};
+
 use toml_edit::{DocumentMut, Item, Table, Value};
 
+pub const MIN_WINDOW_WIDTH: u32 = 320;
+
+pub const MIN_WINDOW_HEIGHT: u32 = 200;
+
+pub const MAX_WINDOW_DIMENSION: u32 = 16_384;
+
+pub const MIN_WINDOW_COORD: i32 = -16_000;
+
+pub const MAX_WINDOW_COORD: i32 = 16_000;
+
 const CONFIG_FILE_NAME: &str = "config.toml";
+
 const APP_DIRS_QUALIFIER: &str = "";
+
 const APP_DIRS_ORGANIZATION: &str = "";
+
 const APP_DIRS_APPLICATION: &str = "qutebee";
+
 const CLI_HINT: &str = "Use -c/--config <PATH> to specify the config file explicitly.";
+
 const CONFIG_HEADER_COMMENT: &str =
     "# QuteBee PC-9801VX configuration. Paths are relative to this config file.\n\n";
-
-pub const MIN_WINDOW_WIDTH: u32 = 320;
-pub const MIN_WINDOW_HEIGHT: u32 = 200;
-pub const MAX_WINDOW_DIMENSION: u32 = 16_384;
-pub const MIN_WINDOW_COORD: i32 = -16_000;
-pub const MAX_WINDOW_COORD: i32 = 16_000;
 
 /// Main window outer position and inner size in logical points.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -134,23 +155,6 @@ pub struct UiConfig {
     pub window_height: Option<u32>,
 }
 
-impl Default for UiConfig {
-    fn default() -> Self {
-        Self {
-            language: UiLanguage::Eng,
-            mouse_sensitivity: default_mouse_sensitivity(),
-            mouse_input_mode: MouseInputMode::Auto,
-            soft_keyboard_physical_input: false,
-            keymap_file: None,
-            keymap: BTreeMap::new(),
-            window_x: None,
-            window_y: None,
-            window_width: None,
-            window_height: None,
-        }
-    }
-}
-
 impl UiConfig {
     pub fn window_geometry(&self) -> WindowGeometry {
         WindowGeometry {
@@ -168,6 +172,23 @@ impl UiConfig {
         self.window_y = g.y;
         self.window_width = g.width;
         self.window_height = g.height;
+    }
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            language: UiLanguage::Eng,
+            mouse_sensitivity: default_mouse_sensitivity(),
+            mouse_input_mode: MouseInputMode::Auto,
+            soft_keyboard_physical_input: false,
+            keymap_file: None,
+            keymap: BTreeMap::new(),
+            window_x: None,
+            window_y: None,
+            window_width: None,
+            window_height: None,
+        }
     }
 }
 
@@ -219,51 +240,12 @@ impl ConfigChangeSection {
     }
 }
 
-fn default_mouse_sensitivity() -> f32 {
-    0.55
-}
-
 /// Serializable, editable application configuration (`[machine]` + `[ui]`).
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 #[serde(default)]
 pub struct EditableConfig {
     pub machine: MachineConfig,
     pub ui: UiConfig,
-}
-
-fn round1_f64(v: f64) -> f64 {
-    (v * 10.0).round() / 10.0
-}
-
-fn round2_f64(v: f64) -> f64 {
-    (v * 100.0).round() / 100.0
-}
-
-fn round2_f32(v: f32) -> f32 {
-    (v * 100.0).round() / 100.0
-}
-
-fn approx_eq_f64(a: f64, b: f64) -> bool {
-    (a - b).abs() < 1e-4
-}
-
-fn approx_eq_f32(a: f32, b: f32) -> bool {
-    (a - b).abs() < 1e-3
-}
-
-fn normalize_opt_path(opt: &Option<String>) -> Option<String> {
-    opt.as_ref()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
-fn resolve_path_from_dir(base_dir: &Path, entry: &str) -> PathBuf {
-    let p = Path::new(entry);
-    if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        base_dir.join(p)
-    }
 }
 
 impl EditableConfig {
@@ -587,21 +569,6 @@ impl ConfigStore {
         Ok(())
     }
 
-    fn write_content_atomic(config_path: &Path, content: &str) -> Result<()> {
-        let parent = Self::config_base_dir(config_path);
-        fs::create_dir_all(&parent)
-            .with_context(|| format!("Failed to create config directory: {}", parent.display()))?;
-
-        let tmp = generate_temp_path_in(&parent, "config");
-        fs::write(&tmp, content)
-            .with_context(|| format!("Failed to write temp config: {}", tmp.display()))?;
-        fs::rename(&tmp, config_path).with_context(|| {
-            let _ = fs::remove_file(&tmp);
-            format!("Failed to replace config file: {}", config_path.display())
-        })?;
-        Ok(())
-    }
-
     /// Loads ROM binaries, rhythm WAVs, initial FDD/HDD images, and SF2 path referenced by `editable`.
     pub fn materialize_machine_config(
         config_path: &Path,
@@ -649,6 +616,21 @@ impl ConfigStore {
         } else {
             picked.to_string_lossy().into_owned()
         }
+    }
+
+    fn write_content_atomic(config_path: &Path, content: &str) -> Result<()> {
+        let parent = Self::config_base_dir(config_path);
+        fs::create_dir_all(&parent)
+            .with_context(|| format!("Failed to create config directory: {}", parent.display()))?;
+
+        let tmp = generate_temp_path_in(&parent, "config");
+        fs::write(&tmp, content)
+            .with_context(|| format!("Failed to write temp config: {}", tmp.display()))?;
+        fs::rename(&tmp, config_path).with_context(|| {
+            let _ = fs::remove_file(&tmp);
+            format!("Failed to replace config file: {}", config_path.display())
+        })?;
+        Ok(())
     }
 
     fn load_pc98_roms(base_dir: &Path, machine: &mut MachineConfig) -> Result<()> {
@@ -852,6 +834,45 @@ impl ConfigStore {
             candidates.push(dir.join(CONFIG_FILE_NAME));
         }
         candidates
+    }
+}
+
+fn default_mouse_sensitivity() -> f32 {
+    0.55
+}
+
+fn round1_f64(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+fn round2_f64(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn round2_f32(v: f32) -> f32 {
+    (v * 100.0).round() / 100.0
+}
+
+fn approx_eq_f64(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-4
+}
+
+fn approx_eq_f32(a: f32, b: f32) -> bool {
+    (a - b).abs() < 1e-3
+}
+
+fn normalize_opt_path(opt: &Option<String>) -> Option<String> {
+    opt.as_ref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn resolve_path_from_dir(base_dir: &Path, entry: &str) -> PathBuf {
+    let p = Path::new(entry);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        base_dir.join(p)
     }
 }
 

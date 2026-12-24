@@ -12,6 +12,34 @@ use crate::machine::snapshot::{
     CpuSnapshot, DescriptorTableSnapshot, SegmentCacheSnapshot, CPU_MODEL_I286, CPU_MODEL_V30,
 };
 
+pub const REG_CS: usize = 1;
+pub const REG_DS: usize = 3;
+
+pub(crate) const REP_NONE: u8 = 0;
+pub(crate) const REP_E: u8 = 1; // 0xF3 REP / REPE / REPZ
+pub(crate) const REP_NE: u8 = 2; // 0xF2 REPNE / REPNZ
+pub(crate) const REP_NC: u8 = 3; // 0x64 REPNC (NEC V30)
+pub(crate) const REP_C: u8 = 4; // 0x65 REPC  (NEC V30)
+
+pub(crate) const REG_AX: usize = 0;
+pub(crate) const REG_CX: usize = 1;
+pub(crate) const REG_DX: usize = 2;
+pub(crate) const REG_BX: usize = 3;
+pub(crate) const REG_SP: usize = 4;
+pub(crate) const REG_BP: usize = 5;
+pub(crate) const REG_SI: usize = 6;
+pub(crate) const REG_DI: usize = 7;
+pub(crate) const REG_ES: usize = 0;
+pub(crate) const REG_SS: usize = 2;
+pub(crate) const REG_AL: usize = 0;
+pub(crate) const REG_AH: usize = 1;
+pub(crate) const REG_CL: usize = 2;
+pub(crate) const REG_CH: usize = 3;
+pub(crate) const REG_DL: usize = 4;
+pub(crate) const REG_DH: usize = 5;
+pub(crate) const REG_BL: usize = 6;
+pub(crate) const REG_BH: usize = 7;
+
 pub(super) const CYCLES_V30: [u64; 212] = [
     50, 39, /* exception, IRET */
     0, 0, 3, 2, /* INT3 (+50=50), INT imm (+50=50), INTO nt (3), INTO t (+50=52) */
@@ -302,33 +330,6 @@ pub(super) enum TimingType {
     ExtBitImm,
     Brkem,
 }
-
-pub(crate) const REP_NONE: u8 = 0;
-pub(crate) const REP_E: u8 = 1; // 0xF3 REP / REPE / REPZ
-pub(crate) const REP_NE: u8 = 2; // 0xF2 REPNE / REPNZ
-pub(crate) const REP_NC: u8 = 3; // 0x64 REPNC (NEC V30)
-pub(crate) const REP_C: u8 = 4; // 0x65 REPC  (NEC V30)
-
-pub const REG_CS: usize = 1;
-pub const REG_DS: usize = 3;
-pub(crate) const REG_AX: usize = 0;
-pub(crate) const REG_CX: usize = 1;
-pub(crate) const REG_DX: usize = 2;
-pub(crate) const REG_BX: usize = 3;
-pub(crate) const REG_SP: usize = 4;
-pub(crate) const REG_BP: usize = 5;
-pub(crate) const REG_SI: usize = 6;
-pub(crate) const REG_DI: usize = 7;
-pub(crate) const REG_ES: usize = 0;
-pub(crate) const REG_SS: usize = 2;
-pub(crate) const REG_AL: usize = 0;
-pub(crate) const REG_AH: usize = 1;
-pub(crate) const REG_CL: usize = 2;
-pub(crate) const REG_CH: usize = 3;
-pub(crate) const REG_DL: usize = 4;
-pub(crate) const REG_DH: usize = 5;
-pub(crate) const REG_BL: usize = 6;
-pub(crate) const REG_BH: usize = 7;
 
 pub struct Cpu {
     pub(super) cpu_model: CpuModel,

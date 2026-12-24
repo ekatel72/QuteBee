@@ -3,16 +3,23 @@
 // End-user diagnostic report builder (Text & RFC 8259 JSON) with strict path redaction.
 
 use crate::config::{ConfigStore, EditableConfig};
+
 use crate::emulator::EmuStatusSnapshot;
+
 use anyhow::{Context, Result};
+
 use qutebee_core::emu_api::{
     AudioVolumeConfig, CbusSlotSnapshot, DiagnosticCapture, DiagnosticIoEntry, IoTarget,
     CBUS_KIND_CUSTOM, CBUS_KIND_EMPTY, CBUS_KIND_IDE, CBUS_KIND_MPU98II, CBUS_KIND_SASI,
     CBUS_KIND_SOUND86, CPU_MODEL_I286, SNAPSHOT_NONE_U8,
 };
+
 use qutebee_core::types::generate_temp_path_in;
+
 use std::fmt::Write as _;
+
 use std::fs;
+
 use std::path::Path;
 
 pub const DIAGNOSTIC_PROFILE_FRAMES: u32 = 30;
@@ -970,63 +977,6 @@ impl DiagnosticReport {
     }
 }
 
-fn cbus_kind_name(kind: u8) -> &'static str {
-    match kind {
-        CBUS_KIND_EMPTY => "empty",
-        CBUS_KIND_SOUND86 => "sound86",
-        CBUS_KIND_SASI => "sasi",
-        CBUS_KIND_IDE => "ide",
-        CBUS_KIND_MPU98II => "mpu98ii",
-        CBUS_KIND_CUSTOM => "custom",
-        _ => "unknown",
-    }
-}
-
-fn io_target_label(target: IoTarget) -> String {
-    match target {
-        IoTarget::Onboard => "onboard".to_string(),
-        IoTarget::Cbus(slot) => format!("cbus#{slot}"),
-        IoTarget::Unmapped => "unmapped".to_string(),
-    }
-}
-
-fn write_redacted_path_json(j: &mut JsonWriter, rp: &RedactedPath) {
-    j.begin_obj();
-    j.field_bool("configured", rp.configured);
-    j.field_bool("exists", rp.exists);
-    j.field_opt_str("extension", rp.extension.as_deref());
-    j.field_opt_u64("size_bytes", rp.size_bytes);
-    j.end_obj();
-}
-
-fn write_cbus_slot_json(j: &mut JsonWriter, slot: &CbusSlotSnapshot) {
-    j.begin_obj();
-    j.field_u64("slot_id", u64::from(slot.slot_id));
-    j.field_str("kind", cbus_kind_name(slot.kind));
-    j.field_bool("enabled", slot.enabled != 0);
-    j.field_opt_u64(
-        "irq",
-        (slot.irq != SNAPSHOT_NONE_U8).then_some(u64::from(slot.irq)),
-    );
-    j.field_u64("port_first", u64::from(slot.port_first));
-    j.field_u64("port_last", u64::from(slot.port_last));
-    j.field_u64("port_count", u64::from(slot.port_count));
-    j.field_u64("ext_rom_base", u64::from(slot.ext_rom_base));
-    j.field_u64("ext_rom_size", u64::from(slot.ext_rom_size));
-    j.end_obj();
-}
-
-fn write_io_entry_json(j: &mut JsonWriter, io: &DiagnosticIoEntry) {
-    j.begin_obj();
-    j.field_u64("port", u64::from(io.port));
-    j.field_str("dir", if io.is_write { "OUT" } else { "IN" });
-    j.field_u64("count", io.count);
-    j.field_u64("first_val", u64::from(io.first_val));
-    j.field_u64("last_val", u64::from(io.last_val));
-    j.field_str("target", &io_target_label(io.target));
-    j.end_obj();
-}
-
 /// Minimal zero-dependency RFC 8259 pretty JSON writer.
 struct JsonWriter {
     buf: String,
@@ -1202,6 +1152,63 @@ impl JsonWriter {
         }
         self.buf.push(']');
     }
+}
+
+fn cbus_kind_name(kind: u8) -> &'static str {
+    match kind {
+        CBUS_KIND_EMPTY => "empty",
+        CBUS_KIND_SOUND86 => "sound86",
+        CBUS_KIND_SASI => "sasi",
+        CBUS_KIND_IDE => "ide",
+        CBUS_KIND_MPU98II => "mpu98ii",
+        CBUS_KIND_CUSTOM => "custom",
+        _ => "unknown",
+    }
+}
+
+fn io_target_label(target: IoTarget) -> String {
+    match target {
+        IoTarget::Onboard => "onboard".to_string(),
+        IoTarget::Cbus(slot) => format!("cbus#{slot}"),
+        IoTarget::Unmapped => "unmapped".to_string(),
+    }
+}
+
+fn write_redacted_path_json(j: &mut JsonWriter, rp: &RedactedPath) {
+    j.begin_obj();
+    j.field_bool("configured", rp.configured);
+    j.field_bool("exists", rp.exists);
+    j.field_opt_str("extension", rp.extension.as_deref());
+    j.field_opt_u64("size_bytes", rp.size_bytes);
+    j.end_obj();
+}
+
+fn write_cbus_slot_json(j: &mut JsonWriter, slot: &CbusSlotSnapshot) {
+    j.begin_obj();
+    j.field_u64("slot_id", u64::from(slot.slot_id));
+    j.field_str("kind", cbus_kind_name(slot.kind));
+    j.field_bool("enabled", slot.enabled != 0);
+    j.field_opt_u64(
+        "irq",
+        (slot.irq != SNAPSHOT_NONE_U8).then_some(u64::from(slot.irq)),
+    );
+    j.field_u64("port_first", u64::from(slot.port_first));
+    j.field_u64("port_last", u64::from(slot.port_last));
+    j.field_u64("port_count", u64::from(slot.port_count));
+    j.field_u64("ext_rom_base", u64::from(slot.ext_rom_base));
+    j.field_u64("ext_rom_size", u64::from(slot.ext_rom_size));
+    j.end_obj();
+}
+
+fn write_io_entry_json(j: &mut JsonWriter, io: &DiagnosticIoEntry) {
+    j.begin_obj();
+    j.field_u64("port", u64::from(io.port));
+    j.field_str("dir", if io.is_write { "OUT" } else { "IN" });
+    j.field_u64("count", io.count);
+    j.field_u64("first_val", u64::from(io.first_val));
+    j.field_u64("last_val", u64::from(io.last_val));
+    j.field_str("target", &io_target_label(io.target));
+    j.end_obj();
 }
 
 fn write_json_escaped(out: &mut String, s: &str) {

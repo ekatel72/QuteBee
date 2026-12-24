@@ -1,34 +1,45 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 use crate::cpal_audio::{AudioRingBuffer, CpalAudio};
+
 use anyhow::{anyhow, Result};
+
 use eframe::egui;
+
 use qutebee_core::emu_api::{
     AudioVolumeConfig, CpuModel, DiagnosticCapture, DiskActivityKind, EmuCore, FddDriveStatus,
     LoadedSoundFont, ResetKind, SasiDriveStatus, PC98_DEFAULT_DIPSW, PC98_DEFAULT_MEMSW,
 };
+
 use qutebee_core::input_adapter::InputProcessor;
+
 use qutebee_core::machine::MachineConfig;
+
 use qutebee_core::speed_control::clamp_clock_mhz;
+
 use qutebee_core::sync_state::{EmuInputEvent, EmuInputKind, FrameBuffer, FrameCaptureOptions};
+
 use qutebee_core::types::{MAX_AUDIO_FRAMES_PER_VIDEO_FRAME, PC98_DEFAULT_SPEED, SAMPLE_RATE};
+
 use std::collections::VecDeque;
+
 use std::path::PathBuf;
+
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc::{self, Receiver, Sender},
     Arc, Mutex, MutexGuard,
 };
+
 use std::thread;
+
 use std::time::{Duration, Instant};
 
 const EMU_THREAD_NAME: &str = "qutebee-emu";
-const AUTO_FLUSH_DELAY: Duration = Duration::from_secs(1);
-const ACTIVITY_HOLD_FRAMES: u8 = 6; // ~100ms LED hold at 60 FPS
 
-fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|err| err.into_inner())
-}
+const AUTO_FLUSH_DELAY: Duration = Duration::from_secs(1);
+
+const ACTIVITY_HOLD_FRAMES: u8 = 6; // ~100ms LED hold at 60 FPS
 
 #[derive(Debug, Clone)]
 pub struct LiveSettingsUpdate {
@@ -264,6 +275,29 @@ impl EmulatorRunner {
         self.push_inputs_inner(events, end_ticks_ms, true);
     }
 
+    pub fn poll_latest_frame(&mut self, ticks_ms: u64) -> Option<FrameBuffer> {
+        let fb = lock_unpoisoned(&self.latest_frame).take();
+        if fb.is_some() {
+            self.input_processor.set_start_ticks(ticks_ms);
+        }
+        fb
+    }
+
+    pub fn shutdown(&mut self) {
+        let _ = self.cmd_tx.send(EmuCommand::Shutdown);
+        self.running.store(false, Ordering::Relaxed);
+        self.audio.take();
+        if let Some(handle) = self.emu_thread.take() {
+            if handle.join().is_err() {
+                log::error!("Emulator thread panicked");
+            }
+        }
+    }
+
+    pub fn quit_requested(&self) -> bool {
+        self.input_processor.quit_requested() || !self.running.load(Ordering::Relaxed)
+    }
+
     fn push_inputs_inner(
         &mut self,
         events: Vec<EmuInputEvent>,
@@ -312,28 +346,11 @@ impl EmulatorRunner {
             lock_unpoisoned(&self.input_events).extend(new_events);
         }
     }
+}
 
-    pub fn poll_latest_frame(&mut self, ticks_ms: u64) -> Option<FrameBuffer> {
-        let fb = lock_unpoisoned(&self.latest_frame).take();
-        if fb.is_some() {
-            self.input_processor.set_start_ticks(ticks_ms);
-        }
-        fb
-    }
-
-    pub fn shutdown(&mut self) {
-        let _ = self.cmd_tx.send(EmuCommand::Shutdown);
-        self.running.store(false, Ordering::Relaxed);
-        self.audio.take();
-        if let Some(handle) = self.emu_thread.take() {
-            if handle.join().is_err() {
-                log::error!("Emulator thread panicked");
-            }
-        }
-    }
-
-    pub fn quit_requested(&self) -> bool {
-        self.input_processor.quit_requested() || !self.running.load(Ordering::Relaxed)
+impl Drop for EmulatorRunner {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -353,39 +370,6 @@ struct CommandEffects {
     status_changed: bool,
     last_error: Option<String>,
     clear_error: bool,
-}
-
-fn update_activity_hold(
-    hold: &mut [(DiskActivityKind, u8); 2],
-    raw: [DiskActivityKind; 2],
-) -> [DiskActivityKind; 2] {
-    let mut out = [DiskActivityKind::Idle; 2];
-    for i in 0..2 {
-        match raw[i] {
-            DiskActivityKind::Write => {
-                hold[i] = (DiskActivityKind::Write, ACTIVITY_HOLD_FRAMES);
-            }
-            DiskActivityKind::Read => {
-                if hold[i].0 == DiskActivityKind::Write && hold[i].1 > 0 {
-                    hold[i].1 = hold[i].1.saturating_sub(1);
-                } else {
-                    hold[i] = (DiskActivityKind::Read, ACTIVITY_HOLD_FRAMES);
-                }
-            }
-            DiskActivityKind::Idle => {
-                if hold[i].1 > 0 {
-                    hold[i].1 -= 1;
-                    if hold[i].1 == 0 {
-                        hold[i].0 = DiskActivityKind::Idle;
-                    }
-                } else {
-                    hold[i].0 = DiskActivityKind::Idle;
-                }
-            }
-        }
-        out[i] = hold[i].0;
-    }
-    out
 }
 
 struct EmuThreadState {
@@ -699,8 +683,40 @@ impl EmuThreadState {
         }
     }
 }
-impl Drop for EmulatorRunner {
-    fn drop(&mut self) {
-        self.shutdown();
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+fn update_activity_hold(
+    hold: &mut [(DiskActivityKind, u8); 2],
+    raw: [DiskActivityKind; 2],
+) -> [DiskActivityKind; 2] {
+    let mut out = [DiskActivityKind::Idle; 2];
+    for i in 0..2 {
+        match raw[i] {
+            DiskActivityKind::Write => {
+                hold[i] = (DiskActivityKind::Write, ACTIVITY_HOLD_FRAMES);
+            }
+            DiskActivityKind::Read => {
+                if hold[i].0 == DiskActivityKind::Write && hold[i].1 > 0 {
+                    hold[i].1 = hold[i].1.saturating_sub(1);
+                } else {
+                    hold[i] = (DiskActivityKind::Read, ACTIVITY_HOLD_FRAMES);
+                }
+            }
+            DiskActivityKind::Idle => {
+                if hold[i].1 > 0 {
+                    hold[i].1 -= 1;
+                    if hold[i].1 == 0 {
+                        hold[i].0 = DiskActivityKind::Idle;
+                    }
+                } else {
+                    hold[i].0 = DiskActivityKind::Idle;
+                }
+            }
+        }
+        out[i] = hold[i].0;
     }
+    out
 }

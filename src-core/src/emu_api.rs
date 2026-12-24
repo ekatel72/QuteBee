@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
 pub use crate::machine::modules::disk::creator::{
     create_raw_disk_image, DiskImageKind, DiskInitFill,
 };
@@ -23,10 +25,11 @@ pub use crate::machine::{
     CPU_MODEL_I286, CPU_MODEL_V30, PC98_DEFAULT_DIPSW, PC98_DEFAULT_MEMSW, PROFILE_FRAMES,
     SNAPSHOT_ABI_VERSION, SNAPSHOT_CBUS_MAX_SLOTS, SNAPSHOT_NONE_U8,
 };
-use crate::machine::{Machine, MachineConfig};
 pub use crate::sync_state::{
     EmuInputEvent, EmuInputKind, FrameBuffer, FrameCaptureOptions, FrameOutput, FramePalette,
 };
+
+use crate::machine::{Machine, MachineConfig};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 

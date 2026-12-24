@@ -4,41 +4,63 @@ use crate::color_map::{
     LED_IDLE_ABSENT_FILL, LED_IDLE_ABSENT_STROKE, LED_IDLE_PRESENT_FILL, LED_IDLE_PRESENT_STROKE,
     LED_READ_FILL, LED_READ_STROKE, LED_WRITE_FILL, LED_WRITE_STROKE, STATUS_ERROR, STATUS_OK,
 };
+
 use crate::config::MouseInputMode;
+
 use crate::emulator::EmuStatusSnapshot;
+
 use crate::i18n::{
     fmt_cpu_clock_menu, fmt_fdd_tooltip, fmt_hdd_menu_detail, fmt_hdd_tooltip,
     fmt_mouse_input_mode, texts, UiLanguage,
 };
+
 use crate::keymap::KeyMapConfig;
+
 use crate::settings_ui::CLOCK_PRESETS_MHZ;
+
 use eframe::egui::{
     self, Color32, ColorImage, PointerButton, Pos2, Rect, TextureHandle, TextureOptions, Vec2,
 };
+
 use qutebee_core::emu_api::{DiskActivityKind, FddDriveStatus, SasiDriveStatus};
+
 use qutebee_core::sync_state::{EmuInputEvent, EmuInputKind, FrameBuffer};
+
 use qutebee_core::types::{format_ext_mem_label, PC98_CLOCK_MAX_MHZ, PC98_CLOCK_MIN_MHZ};
+
 use std::time::Instant;
 
 const TOP_BAR_ID: &str = "top_bar";
+
 const SCREEN_TEXTURE_NAME: &str = "emu_screen";
+
 const BASE_TITLE: &str = "QuteBee";
+
 const FPS_WINDOW: usize = 30;
+
 const MOUSE_REL_MIN: f32 = -128.0;
+
 const MOUSE_REL_MAX: f32 = 127.0;
+
 const DEFAULT_MOUSE_SENSITIVITY: f32 = 0.55;
+
 /// Per-frame `raw_motion` magnitude above this threshold is treated as an absolute-coordinate
 /// artifact from RDP (`MOUSE_MOVE_ABSOLUTE`) or a VM virtual tablet.
 const RAW_MOTION_ANOMALY_THRESHOLD: f32 = 250.0;
+
 /// Minimum `raw_motion` magnitude before checking ratio mismatch against a non-zero `pointer_delta`.
 const RAW_MOTION_MISMATCH_MIN: f32 = 80.0;
+
 /// Ratio `|raw_motion| / |pointer_delta|` above which `raw_motion` is rejected as anomalous.
 const RAW_MOTION_MISMATCH_RATIO: f32 = 8.0;
+
 /// Consecutive anomalous frames in `MouseInputMode::Auto` before latching to `pointer_delta`.
 const AUTO_FALLBACK_LATCH_STRIKES: u8 = 2;
+
 /// Number of frames to ignore pointer deltas right after grabbing or changing grab mode,
 /// absorbing 1-2 frame OS/RDP cursor-recenter warps.
 const GRAB_TRANSITION_SKIP_FRAMES: u8 = 2;
+
 const STATUS_BAR_ID: &str = "status_bar";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -62,118 +84,6 @@ pub enum MenuAction {
     OpenAbout,
     DismissError,
     DismissNotice,
-}
-
-fn convert_argb_to_rgba(fb: &FrameBuffer, dst: &mut [Color32]) {
-    let width = fb.width as usize;
-    let stride_words = (fb.stride / 4).max(width);
-    for (y, dst_row) in dst.chunks_exact_mut(width).enumerate() {
-        let src_row = &fb.pixels[y * stride_words..][..width];
-        for (dst_px, &argb) in dst_row.iter_mut().zip(src_row) {
-            *dst_px = Color32::from_rgb(
-                ((argb >> 16) & 0xFF) as u8,
-                ((argb >> 8) & 0xFF) as u8,
-                (argb & 0xFF) as u8,
-            );
-        }
-    }
-}
-
-/// Returns `true` when `raw_motion` looks like an absolute-coordinate spike from RDP or a VM
-/// virtual tablet rather than genuine relative mouse movement.
-fn is_anomalous_raw_motion(raw: Vec2, pointer_delta: Vec2) -> bool {
-    if !raw.x.is_finite() || !raw.y.is_finite() {
-        return true;
-    }
-    let raw_max = raw.x.abs().max(raw.y.abs());
-    if raw_max >= RAW_MOTION_ANOMALY_THRESHOLD {
-        return true;
-    }
-    let delta_max = pointer_delta.x.abs().max(pointer_delta.y.abs());
-    delta_max > 0.0
-        && raw_max >= RAW_MOTION_MISMATCH_MIN
-        && raw_max > delta_max * RAW_MOTION_MISMATCH_RATIO
-}
-
-/// Translates a single `egui` physical/logical key transition into a PC-98 `EmuInputEvent`.
-/// When `allow_debug_keys` is `true`, unbound `F11` / `F12` fall back to `Debug1` / `Debug2`.
-pub fn translate_physical_key_event(
-    key: egui::Key,
-    physical_key: Option<egui::Key>,
-    pressed: bool,
-    keymap: &KeyMapConfig,
-    timestamp_ms: u64,
-    allow_debug_keys: bool,
-) -> Option<EmuInputEvent> {
-    let phys_key = physical_key.unwrap_or(key);
-    if let Some(make_code) = keymap.lookup_host_key(phys_key) {
-        let scan_code = if pressed { make_code } else { make_code | 0x80 };
-        return Some(EmuInputEvent {
-            kind: EmuInputKind::Key,
-            timestamp_ms,
-            fire_cycle: 0,
-            scan_code,
-            pressed,
-            x_rel: 0,
-            y_rel: 0,
-        });
-    }
-
-    if allow_debug_keys {
-        let debug_kind = match key {
-            egui::Key::F11 => Some(EmuInputKind::Debug1),
-            egui::Key::F12 => Some(EmuInputKind::Debug2),
-            _ => None,
-        };
-        if let Some(kind) = debug_kind {
-            return Some(EmuInputEvent {
-                kind,
-                timestamp_ms,
-                fire_cycle: 0,
-                scan_code: 0,
-                pressed,
-                x_rel: 0,
-                y_rel: 0,
-            });
-        }
-    }
-
-    None
-}
-
-/// Collects non-repeat physical key events from `ctx` and translates them using `keymap`.
-/// Shared between the main viewport (`EguiConsole`) and auxiliary viewports (e.g. Software Keyboard).
-pub fn collect_physical_key_events(
-    ctx: &egui::Context,
-    keymap: &KeyMapConfig,
-    timestamp_ms: u64,
-    allow_debug_keys: bool,
-) -> Vec<EmuInputEvent> {
-    let mut events = Vec::new();
-    ctx.input(|i| {
-        for event in &i.events {
-            if let egui::Event::Key {
-                key,
-                physical_key,
-                pressed,
-                repeat: false,
-                ..
-            } = event
-            {
-                if let Some(ev) = translate_physical_key_event(
-                    *key,
-                    *physical_key,
-                    *pressed,
-                    keymap,
-                    timestamp_ms,
-                    allow_debug_keys,
-                ) {
-                    events.push(ev);
-                }
-            }
-        }
-    });
-    events
 }
 
 pub struct EguiConsole {
@@ -615,6 +525,138 @@ impl EguiConsole {
         })
     }
 
+    pub fn fps_text(&self) -> Option<String> {
+        self.fps.map(|fps| format!("{fps:.2} FPS"))
+    }
+
+    /// Mouse capture status text shown in the window title bar.
+    pub fn status_text(&self, lang: UiLanguage) -> &'static str {
+        let tr = texts(lang);
+        if self.grabbed {
+            tr.title_mouse_captured
+        } else {
+            tr.title_mouse_free
+        }
+    }
+
+    pub fn set_launcher_title(
+        &mut self,
+        ctx: &egui::Context,
+        config_dirty: bool,
+        lang: UiLanguage,
+    ) {
+        let prefix = if config_dirty {
+            format!("{}*", self.base_title)
+        } else {
+            self.base_title.clone()
+        };
+        let title = format!("{prefix} - {}", texts(lang).title_settings_suffix);
+        if title != self.last_title {
+            self.last_title = title.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
+    }
+
+    pub fn update_title(&mut self, ctx: &egui::Context, config_dirty: bool, lang: UiLanguage) {
+        let prefix = if config_dirty {
+            format!("{}*", self.base_title)
+        } else {
+            self.base_title.clone()
+        };
+        let size = self.size_text();
+        let mouse = self.status_text(lang);
+        let title = match self.fps_text() {
+            Some(fps_text) => format!("{prefix} - {size} - {mouse} - {fps_text}"),
+            None => format!("{prefix} - {size} - {mouse}"),
+        };
+        if title != self.last_title {
+            self.last_title = title.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
+    }
+
+    pub fn draw_status_bar(&self, ui: &mut egui::Ui, status: &EmuStatusSnapshot, lang: UiLanguage) {
+        let tr = texts(lang);
+        egui::Panel::bottom(STATUS_BAR_ID)
+            .resizable(false)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    Self::draw_drive_led(
+                        ui,
+                        "FDD1",
+                        status.fdd[0].inserted,
+                        status.fdd_activity[0],
+                        fmt_fdd_tooltip(lang, "FDD1 (A:)", &status.fdd[0], status.fdd_activity[0]),
+                    );
+                    Self::draw_drive_led(
+                        ui,
+                        "FDD2",
+                        status.fdd[1].inserted,
+                        status.fdd_activity[1],
+                        fmt_fdd_tooltip(lang, "FDD2 (B:)", &status.fdd[1], status.fdd_activity[1]),
+                    );
+                    ui.separator();
+                    Self::draw_drive_led(
+                        ui,
+                        "HDD1",
+                        status.hdd[0].mounted,
+                        status.hdd_activity[0],
+                        fmt_hdd_tooltip(lang, "HDD1 (#0)", &status.hdd[0], status.hdd_activity[0]),
+                    );
+                    Self::draw_drive_led(
+                        ui,
+                        "HDD2",
+                        status.hdd[1].mounted,
+                        status.hdd_activity[1],
+                        fmt_hdd_tooltip(lang, "HDD2 (#1)", &status.hdd[1], status.hdd_activity[1]),
+                    );
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let hint = if self.grabbed {
+                            tr.status_mouse_captured
+                        } else {
+                            tr.status_mouse_free
+                        };
+                        ui.small(hint);
+                    });
+                });
+            });
+    }
+
+    pub fn grabbed(&self) -> bool {
+        self.grabbed
+    }
+
+    pub fn set_mouse_sensitivity(&mut self, sensitivity: f32) {
+        self.mouse_sensitivity = sensitivity;
+    }
+
+    pub fn set_mouse_input_mode(&mut self, ctx: Option<&egui::Context>, mode: MouseInputMode) {
+        let prev_grab = self.current_grab_mode();
+        self.mouse_input_mode = mode;
+        self.auto_raw_suppressed = false;
+        self.raw_anomaly_strikes = 0;
+        self.mouse_frac = Vec2::ZERO;
+        if self.grabbed {
+            let next_grab = self.current_grab_mode();
+            if next_grab != prev_grab {
+                self.skip_mouse_delta_frames = GRAB_TRANSITION_SKIP_FRAMES;
+                if let Some(ctx) = ctx {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(next_grab));
+                }
+            }
+        }
+    }
+
+    pub fn set_keymap(&mut self, keymap: KeyMapConfig) {
+        self.keymap = keymap;
+    }
+
+    pub fn keymap(&self) -> &KeyMapConfig {
+        &self.keymap
+    }
+
     /// Passively inspects raw mouse motion while hovering over the window before capture starts.
     /// Under Windows RDP, `WM_INPUT` already delivers `MOUSE_MOVE_ABSOLUTE` spikes prior to grab;
     /// latching `auto_raw_suppressed` early ensures the very first capture uses `CursorGrab::None`
@@ -751,138 +793,6 @@ impl EguiConsole {
             }
         }
         self.last_frame_ms = now_ms;
-    }
-
-    pub fn fps_text(&self) -> Option<String> {
-        self.fps.map(|fps| format!("{fps:.2} FPS"))
-    }
-
-    /// Mouse capture status text shown in the window title bar.
-    pub fn status_text(&self, lang: UiLanguage) -> &'static str {
-        let tr = texts(lang);
-        if self.grabbed {
-            tr.title_mouse_captured
-        } else {
-            tr.title_mouse_free
-        }
-    }
-
-    pub fn set_launcher_title(
-        &mut self,
-        ctx: &egui::Context,
-        config_dirty: bool,
-        lang: UiLanguage,
-    ) {
-        let prefix = if config_dirty {
-            format!("{}*", self.base_title)
-        } else {
-            self.base_title.clone()
-        };
-        let title = format!("{prefix} - {}", texts(lang).title_settings_suffix);
-        if title != self.last_title {
-            self.last_title = title.clone();
-            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
-        }
-    }
-
-    pub fn update_title(&mut self, ctx: &egui::Context, config_dirty: bool, lang: UiLanguage) {
-        let prefix = if config_dirty {
-            format!("{}*", self.base_title)
-        } else {
-            self.base_title.clone()
-        };
-        let size = self.size_text();
-        let mouse = self.status_text(lang);
-        let title = match self.fps_text() {
-            Some(fps_text) => format!("{prefix} - {size} - {mouse} - {fps_text}"),
-            None => format!("{prefix} - {size} - {mouse}"),
-        };
-        if title != self.last_title {
-            self.last_title = title.clone();
-            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
-        }
-    }
-
-    pub fn draw_status_bar(&self, ui: &mut egui::Ui, status: &EmuStatusSnapshot, lang: UiLanguage) {
-        let tr = texts(lang);
-        egui::Panel::bottom(STATUS_BAR_ID)
-            .resizable(false)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    Self::draw_drive_led(
-                        ui,
-                        "FDD1",
-                        status.fdd[0].inserted,
-                        status.fdd_activity[0],
-                        fmt_fdd_tooltip(lang, "FDD1 (A:)", &status.fdd[0], status.fdd_activity[0]),
-                    );
-                    Self::draw_drive_led(
-                        ui,
-                        "FDD2",
-                        status.fdd[1].inserted,
-                        status.fdd_activity[1],
-                        fmt_fdd_tooltip(lang, "FDD2 (B:)", &status.fdd[1], status.fdd_activity[1]),
-                    );
-                    ui.separator();
-                    Self::draw_drive_led(
-                        ui,
-                        "HDD1",
-                        status.hdd[0].mounted,
-                        status.hdd_activity[0],
-                        fmt_hdd_tooltip(lang, "HDD1 (#0)", &status.hdd[0], status.hdd_activity[0]),
-                    );
-                    Self::draw_drive_led(
-                        ui,
-                        "HDD2",
-                        status.hdd[1].mounted,
-                        status.hdd_activity[1],
-                        fmt_hdd_tooltip(lang, "HDD2 (#1)", &status.hdd[1], status.hdd_activity[1]),
-                    );
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let hint = if self.grabbed {
-                            tr.status_mouse_captured
-                        } else {
-                            tr.status_mouse_free
-                        };
-                        ui.small(hint);
-                    });
-                });
-            });
-    }
-
-    pub fn grabbed(&self) -> bool {
-        self.grabbed
-    }
-
-    pub fn set_mouse_sensitivity(&mut self, sensitivity: f32) {
-        self.mouse_sensitivity = sensitivity;
-    }
-
-    pub fn set_mouse_input_mode(&mut self, ctx: Option<&egui::Context>, mode: MouseInputMode) {
-        let prev_grab = self.current_grab_mode();
-        self.mouse_input_mode = mode;
-        self.auto_raw_suppressed = false;
-        self.raw_anomaly_strikes = 0;
-        self.mouse_frac = Vec2::ZERO;
-        if self.grabbed {
-            let next_grab = self.current_grab_mode();
-            if next_grab != prev_grab {
-                self.skip_mouse_delta_frames = GRAB_TRANSITION_SKIP_FRAMES;
-                if let Some(ctx) = ctx {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(next_grab));
-                }
-            }
-        }
-    }
-
-    pub fn set_keymap(&mut self, keymap: KeyMapConfig) {
-        self.keymap = keymap;
-    }
-
-    pub fn keymap(&self) -> &KeyMapConfig {
-        &self.keymap
     }
 
     fn size_text(&self) -> String {
@@ -1031,6 +941,118 @@ impl EguiConsole {
             .response;
         resp.on_hover_text(tooltip);
     }
+}
+
+/// Translates a single `egui` physical/logical key transition into a PC-98 `EmuInputEvent`.
+/// When `allow_debug_keys` is `true`, unbound `F11` / `F12` fall back to `Debug1` / `Debug2`.
+pub fn translate_physical_key_event(
+    key: egui::Key,
+    physical_key: Option<egui::Key>,
+    pressed: bool,
+    keymap: &KeyMapConfig,
+    timestamp_ms: u64,
+    allow_debug_keys: bool,
+) -> Option<EmuInputEvent> {
+    let phys_key = physical_key.unwrap_or(key);
+    if let Some(make_code) = keymap.lookup_host_key(phys_key) {
+        let scan_code = if pressed { make_code } else { make_code | 0x80 };
+        return Some(EmuInputEvent {
+            kind: EmuInputKind::Key,
+            timestamp_ms,
+            fire_cycle: 0,
+            scan_code,
+            pressed,
+            x_rel: 0,
+            y_rel: 0,
+        });
+    }
+
+    if allow_debug_keys {
+        let debug_kind = match key {
+            egui::Key::F11 => Some(EmuInputKind::Debug1),
+            egui::Key::F12 => Some(EmuInputKind::Debug2),
+            _ => None,
+        };
+        if let Some(kind) = debug_kind {
+            return Some(EmuInputEvent {
+                kind,
+                timestamp_ms,
+                fire_cycle: 0,
+                scan_code: 0,
+                pressed,
+                x_rel: 0,
+                y_rel: 0,
+            });
+        }
+    }
+
+    None
+}
+
+/// Collects non-repeat physical key events from `ctx` and translates them using `keymap`.
+/// Shared between the main viewport (`EguiConsole`) and auxiliary viewports (e.g. Software Keyboard).
+pub fn collect_physical_key_events(
+    ctx: &egui::Context,
+    keymap: &KeyMapConfig,
+    timestamp_ms: u64,
+    allow_debug_keys: bool,
+) -> Vec<EmuInputEvent> {
+    let mut events = Vec::new();
+    ctx.input(|i| {
+        for event in &i.events {
+            if let egui::Event::Key {
+                key,
+                physical_key,
+                pressed,
+                repeat: false,
+                ..
+            } = event
+            {
+                if let Some(ev) = translate_physical_key_event(
+                    *key,
+                    *physical_key,
+                    *pressed,
+                    keymap,
+                    timestamp_ms,
+                    allow_debug_keys,
+                ) {
+                    events.push(ev);
+                }
+            }
+        }
+    });
+    events
+}
+
+fn convert_argb_to_rgba(fb: &FrameBuffer, dst: &mut [Color32]) {
+    let width = fb.width as usize;
+    let stride_words = (fb.stride / 4).max(width);
+    for (y, dst_row) in dst.chunks_exact_mut(width).enumerate() {
+        let src_row = &fb.pixels[y * stride_words..][..width];
+        for (dst_px, &argb) in dst_row.iter_mut().zip(src_row) {
+            *dst_px = Color32::from_rgb(
+                ((argb >> 16) & 0xFF) as u8,
+                ((argb >> 8) & 0xFF) as u8,
+                (argb & 0xFF) as u8,
+            );
+        }
+    }
+}
+
+/// Returns `true` when `raw_motion` looks like an absolute-coordinate spike from RDP or a VM
+/// virtual tablet rather than genuine relative mouse movement.
+fn is_anomalous_raw_motion(raw: Vec2, pointer_delta: Vec2) -> bool {
+    if !raw.x.is_finite() || !raw.y.is_finite() {
+        return true;
+    }
+    let raw_max = raw.x.abs().max(raw.y.abs());
+    if raw_max >= RAW_MOTION_ANOMALY_THRESHOLD {
+        return true;
+    }
+    let delta_max = pointer_delta.x.abs().max(pointer_delta.y.abs());
+    delta_max > 0.0
+        && raw_max >= RAW_MOTION_MISMATCH_MIN
+        && raw_max > delta_max * RAW_MOTION_MISMATCH_RATIO
 }
 
 #[cfg(test)]
