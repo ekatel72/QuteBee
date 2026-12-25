@@ -15,9 +15,9 @@ use qutebee_core::machine::modules::audio::pc98_opna::RhythmGen;
 use qutebee_core::machine::{AudioVolumeConfig, MachineConfig, Pc98FddImage};
 
 use qutebee_core::types::{
-    generate_temp_path_in, normalize_ext_mem_kb, normalize_mpu98ii_irq, normalize_mpu98ii_port,
-    PC98_BIOS_ROM_SIZE, PC98_FONT_ROM_SIZE, PC98_ITF_ROM_SIZE, PC98_SASI_ROM_SIZE,
-    PC98_SOUND_ROM_SIZE,
+    generate_temp_path_for, generate_temp_path_in, normalize_ext_mem_kb, normalize_mpu98ii_irq,
+    normalize_mpu98ii_port, PC98_BIOS_ROM_SIZE, PC98_FONT_ROM_SIZE, PC98_ITF_ROM_SIZE,
+    PC98_SASI_ROM_SIZE, PC98_SOUND_ROM_SIZE,
 };
 
 use serde::{Deserialize, Serialize};
@@ -623,7 +623,7 @@ impl ConfigStore {
         fs::create_dir_all(&parent)
             .with_context(|| format!("Failed to create config directory: {}", parent.display()))?;
 
-        let tmp = generate_temp_path_in(&parent, "config");
+        let tmp = generate_temp_path_for(config_path, "config");
         fs::write(&tmp, content)
             .with_context(|| format!("Failed to write temp config: {}", tmp.display()))?;
         fs::rename(&tmp, config_path).with_context(|| {

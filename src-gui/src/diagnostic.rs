@@ -14,7 +14,7 @@ use qutebee_core::emu_api::{
     CBUS_KIND_SOUND86, CPU_MODEL_I286, SNAPSHOT_NONE_U8,
 };
 
-use qutebee_core::types::generate_temp_path_in;
+use qutebee_core::types::generate_temp_path_for;
 
 use std::fmt::Write as _;
 
@@ -320,7 +320,7 @@ impl DiagnosticReport {
             fs::create_dir_all(parent)
                 .with_context(|| format!("Failed to create directory {}", parent.display()))?;
         }
-        let tmp = generate_temp_path_in(parent, "qutebee_diag");
+        let tmp = generate_temp_path_for(path, "qutebee_diag");
         fs::write(&tmp, content.as_bytes())
             .with_context(|| format!("Failed to write temporary file {}", tmp.display()))?;
         if let Err(err) = fs::rename(&tmp, path) {
