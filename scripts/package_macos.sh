@@ -17,6 +17,7 @@ mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 cp "$ROOT_DIR/target/release/qutebee" "$APP_BUNDLE/Contents/MacOS/qutebee"
 chmod +x "$APP_BUNDLE/Contents/MacOS/qutebee"
 cp "$ROOT_DIR/assets/qutebee.icns" "$APP_BUNDLE/Contents/Resources/qutebee.icns"
+cp -R "$ROOT_DIR/qb-bios" "$APP_BUNDLE/Contents/Resources/qb-bios"
 
 cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

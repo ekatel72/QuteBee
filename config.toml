@@ -4,10 +4,10 @@
 clock_mhz = 20.0
 
 [machine.pc98]
-bios_rom = "./roms98/mixed/bios_ux.rom"
-itf_rom = "./roms98/mixed/itf_ux.rom"
-font_rom = "./roms98/mixed/font_ux.rom"
-sound_rom = "./roms98/mixed/sound_ux.rom"
+bios_rom = "./qb-bios/qb_bios.rom"
+itf_rom = "./qb-bios/qb_itf.rom"
+font_rom = "./qb-bios/qb_font.rom"
+sound_rom = "./qb-bios/qb_sound.rom"
 fd0_write_protect = false
 fd1_write_protect = false
 dipsw = [
@@ -19,7 +19,7 @@ memsw = [
     72,
     5,
     4,
-    0,
+    8,
     1,
     0,
     0,

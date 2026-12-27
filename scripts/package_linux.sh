@@ -18,6 +18,7 @@ mkdir -p "$STAGE_DIR/share/applications" "$STAGE_DIR/share/icons/hicolor/scalabl
 cp "$ROOT_DIR/target/release/qutebee" "$STAGE_DIR/qutebee"
 chmod +x "$STAGE_DIR/qutebee"
 cp "$ROOT_DIR/README.md" "$ROOT_DIR/LICENSE" "$ROOT_DIR/THIRD_PARTY_LICENSES.md" "$STAGE_DIR/"
+cp -R "$ROOT_DIR/qb-bios" "$STAGE_DIR/qb-bios"
 cp "$ROOT_DIR/packaging/linux/qutebee.desktop" "$STAGE_DIR/share/applications/qutebee.desktop"
 cp "$ROOT_DIR/assets/icon.svg" "$STAGE_DIR/share/icons/hicolor/scalable/apps/qutebee.svg"
 

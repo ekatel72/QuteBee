@@ -68,3 +68,21 @@ PC-9801 hardware register behaviors, I/O maps, and timings were researched and v
 
 By default, QuteBee discovers standard OS Japanese/CJK fonts at runtime and does **not** ship font binaries in this repository.
 If a downstream packager bundles a CJK font under `assets/fonts/` (e.g., **Noto Sans JP** under `OFL-1.1`, **M+ 1p** under `OFL-1.1`, or **IPAexGothic** under the `IPA Font License Agreement v1.0`), include the corresponding font license notice alongside the redistributed package.
+
+---
+
+## 6. Bundled Alternative ROM Set (`qb-bios/`)
+
+The clean-room alternative ROM files under `qb-bios/` (`qb_bios.rom`, `qb_itf.rom`, `qb_font.rom`, `qb_sound.rom`) are built from the **QB-BIOS Rom Set**. `qb-bios/qb_font.rom` incorporates the following free bitmap fonts alongside original PC-98 extended glyphs:
+
+### 東雲フォント (Shinonome 16-dot Japanese Font)
+
+- **Usage**: ANK 8x16 and JIS X 0208 16x16 kanji/symbol glyphs in `qb-bios/qb_font.rom`
+- **Authors**: Yasuyuki Furukawa et al. (with selected symbols from X11 `jiskan16`)
+- **License**: **Public Domain** (freely modifiable, convertible, embeddable, and redistributable, without warranty)
+
+### 美咲フォント (Misaki 8x8 Japanese Font, 2021-05-05)
+
+- **Usage**: ANK 8x8 glyphs in `qb-bios/qb_font.rom`
+- **Copyright**: `Copyright(C) 2002-2021 Num Kadoma`
+- **License**: Free software — unlimited permission is granted to use, copy, modify, and distribute commercially or noncommercially, without warranty.

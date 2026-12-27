@@ -20,18 +20,20 @@
 
 ## Quick Start
 
-### 1. Prepare ROM Files (User-Supplied)
+### 1. ROM Files (Bundled Default & Optional Hardware ROMs)
 
-QuteBee does **not** bundle NEC PC-9801 ROMs or SoundFont files. Obtain ROM dumps from your own hardware:
+QuteBee bundles a clean-room alternative ROM set (**QB-BIOS Rom Set**) under `qb-bios/` and configures it as the default in `config.toml` (and auto-detects `qb-bios/` when starting without a `config.toml`), so FreeDOS(98) and patched NEC MS-DOS can boot out of the box without real NEC hardware ROMs.
 
-| File | Size | Required |
+QuteBee does **not** bundle proprietary NEC PC-9801 ROMs or SoundFont (`.sf2`) files. If you need genuine N88-BASIC(86) or strict original-ROM compatibility, you can replace these paths in Settings or `config.toml` with ROM dumps from your own hardware:
+
+| Default File (`qb-bios/`) | Size | Role |
 |---|---|---|
-| `bios.rom` | 96 KB (`0x18000`) | Required |
-| `itf.rom` | 32 KB (`0x08000`) | Required |
-| `font.rom` | 288,768 bytes (`0x46800`) | Recommended (required for Japanese glyphs) |
-| `sound.rom` | 16 KB (`0x04000`) | Optional (PC-9801-86 Sound ROM) |
-| `sasi.rom` | 4 KB (`0x01000`) | Optional (built-in stub used when omitted) |
-| `2608_*.wav` | 6 WAV files | Optional (auto-detected next to `sound.rom` / `bios.rom` for OPNA rhythm) |
+| `qb_bios.rom` (`bios.rom`) | 96 KB (`0x18000`) | Required (System BIOS) |
+| `qb_itf.rom` (`itf.rom`) | 32 KB (`0x08000`) | Required (ITF ROM) |
+| `qb_font.rom` (`font.rom`) | 288,768 bytes (`0x46800`) | Recommended (required for Japanese glyphs) |
+| `qb_sound.rom` (`sound.rom`) | 16 KB (`0x04000`) | Optional (PC-9801-26K / 86 compatible Sound ROM) |
+| `sasi.rom` *(user-supplied)* | 4 KB (`0x01000`) | Optional (built-in stub used when omitted) |
+| `2608_*.wav` *(user-supplied)* | 6 WAV files | Optional (auto-detected next to `sound_rom` / `bios_rom` for OPNA rhythm) |
 
 ### 2. Build & Run
 
@@ -55,6 +57,21 @@ On first launch, the Settings launcher opens so you can configure ROM paths, flo
 - **Mouse Capture**: Click the PC-98 screen to capture the mouse. Press `Ctrl+Alt+Click` or **Middle-Click** to release.
 - **Software Keyboard**: `Window -> Software Keyboard`. Enable **Physical Input** in its toolbar to type on your physical keyboard while keeping PC-98 special keys (`HELP`, `STOP`, `COPY`, `GRPH`, `カナ`, `ROLL UP/DOWN`) clickable.
 - **Debug Probe (`F12`)**: Triggers a 30-frame live execution probe (`debug_snapshot_NNN.txt`) if `F12` is not bound to a PC-98 key.
+
+## Patching NEC MS-DOS Images (`tools/qb_dospatch.py`)
+
+Because the bundled clean-room `qb-bios/qb_bios.rom` intentionally omits NEC copyright strings, genuine NEC MS-DOS (`3.10–3.30C`, `3.30D`, `5.00A`, `5.00A-H`) fails its `IO.SYS` machine check on boot. Use `tools/qb_dospatch.py` to create a **non-destructive patched copy** of your own MS-DOS floppy or HDD image (the source image is never modified):
+
+```bash
+# Inspect IO.SYS without modifying anything
+python3 tools/qb_dospatch.py --check path/to/dos.img
+
+# Create a patched copy (source image remains untouched)
+python3 tools/qb_dospatch.py path/to/dos.img -o path/to/dos_patched.img
+```
+
+- **Supported containers**: Raw `.img` (FDD/HDD), Anex86 `.fdi` / `.hdi`, T98-Next `.nhd`, T98 `.thd`, Virtual98 `.vhd`.
+- **Extra options**: `--partition N` selects a FAT volume on multi-partition HDD images; `--force` overwrites an existing `--output` file (refuses to overwrite the input file).
 
 ## Reporting Bugs (Diagnostic Reports)
 

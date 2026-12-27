@@ -18,6 +18,7 @@ try {
 
     Copy-Item "target\release\qutebee.exe" -Destination $StageDir
     Copy-Item "README.md", "LICENSE", "THIRD_PARTY_LICENSES.md" -Destination $StageDir
+    Copy-Item "qb-bios" -Destination $StageDir -Recurse
 
     Compress-Archive -Path "$StageDir\*" -DestinationPath $ZipPath
     Write-Host "Built archive: $ZipPath"
