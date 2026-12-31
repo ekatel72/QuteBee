@@ -77,6 +77,7 @@ pub enum EmuCommand {
         frames: u32,
         reply_tx: Sender<DiagnosticCapture>,
     },
+    SetPaused(bool),
     Shutdown,
 }
 
@@ -91,6 +92,7 @@ pub struct EmuStatusSnapshot {
     pub clock_mhz: f64,
     pub cpu: CpuModel,
     pub ext_mem_kb: u32,
+    pub paused: bool,
     pub last_error: Option<String>,
 }
 
@@ -106,6 +108,7 @@ impl Default for EmuStatusSnapshot {
             clock_mhz: PC98_DEFAULT_SPEED,
             cpu: CpuModel::V30,
             ext_mem_kb: 0,
+            paused: false,
             last_error: None,
         }
     }
@@ -114,6 +117,7 @@ impl Default for EmuStatusSnapshot {
 pub struct EmulatorRunner {
     emu_thread: Option<thread::JoinHandle<()>>,
     running: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
     cmd_tx: Sender<EmuCommand>,
     input_events: Arc<Mutex<VecDeque<EmuInputEvent>>>,
     latest_frame: Arc<Mutex<Option<FrameBuffer>>>,
@@ -148,6 +152,7 @@ impl EmulatorRunner {
             clock_mhz: machine.clock_mhz(),
             cpu: machine.cpu_model(),
             ext_mem_kb: machine.ext_mem_kb(),
+            paused: false,
             last_error: initial_sf2_err,
         };
 
@@ -162,6 +167,7 @@ impl EmulatorRunner {
         let audio_ring = audio.ring.clone();
 
         let running = Arc::new(AtomicBool::new(true));
+        let paused = Arc::new(AtomicBool::new(false));
         let (cmd_tx, cmd_rx) = mpsc::channel::<EmuCommand>();
         let input_events = Arc::new(Mutex::new(VecDeque::<EmuInputEvent>::new()));
         let latest_frame = Arc::new(Mutex::new(None::<FrameBuffer>));
@@ -173,6 +179,7 @@ impl EmulatorRunner {
                 machine,
                 EmuThreadShared {
                     running: Arc::clone(&running),
+                    paused: Arc::clone(&paused),
                     cmd_rx,
                     input_events: Arc::clone(&input_events),
                     latest_frame: Arc::clone(&latest_frame),
@@ -190,6 +197,7 @@ impl EmulatorRunner {
         Ok(EmulatorRunner {
             emu_thread: Some(emu_thread),
             running,
+            paused,
             cmd_tx,
             input_events,
             latest_frame,
@@ -230,10 +238,33 @@ impl EmulatorRunner {
     }
 
     pub fn reset_with_held_keys(&mut self, kind: ResetKind, held_keys: Vec<u8>) {
+        self.paused.store(false, Ordering::Release);
         self.pending_raw_events.clear();
         self.input_processor.reset_cycle_counter();
         lock_unpoisoned(&self.input_events).clear();
         self.send_command(EmuCommand::Reset { kind, held_keys });
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+
+    pub fn set_paused(&mut self, paused: bool, ticks_ms: u64, keep_pressed_keys: &[u8]) {
+        if self.paused.swap(paused, Ordering::AcqRel) == paused {
+            return;
+        }
+        self.pending_raw_events.clear();
+        if paused {
+            let released = self
+                .input_processor
+                .release_pressed_keys_except(ticks_ms, keep_pressed_keys);
+            if !released.is_empty() {
+                lock_unpoisoned(&self.input_events).extend(released);
+            }
+        } else {
+            self.input_processor.set_start_ticks(ticks_ms);
+        }
+        self.send_command(EmuCommand::SetPaused(paused));
     }
 
     pub fn apply_live_settings(&mut self, update: LiveSettingsUpdate) {
@@ -254,7 +285,9 @@ impl EmulatorRunner {
     }
 
     pub fn status_snapshot(&self) -> EmuStatusSnapshot {
-        lock_unpoisoned(&self.status).clone()
+        let mut snap = lock_unpoisoned(&self.status).clone();
+        snap.paused = self.paused.load(Ordering::Acquire);
+        snap
     }
 
     pub fn clear_last_error(&self) {
@@ -356,6 +389,7 @@ impl Drop for EmulatorRunner {
 
 struct EmuThreadShared {
     running: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
     cmd_rx: Receiver<EmuCommand>,
     input_events: Arc<Mutex<VecDeque<EmuInputEvent>>>,
     latest_frame: Arc<Mutex<Option<FrameBuffer>>>,
@@ -387,6 +421,9 @@ struct EmuThreadState {
     hdd_hold: [(DiskActivityKind, u8); 2],
     last_fdd_act: [DiskActivityKind; 2],
     last_hdd_act: [DiskActivityKind; 2],
+    last_paused: bool,
+    paused: bool,
+    pause_silence_written: bool,
     pending_diag_reply: Option<Sender<DiagnosticCapture>>,
 }
 
@@ -409,6 +446,9 @@ impl EmuThreadState {
             hdd_hold: [(DiskActivityKind::Idle, 0); 2],
             last_fdd_act: [DiskActivityKind::Idle; 2],
             last_hdd_act: [DiskActivityKind::Idle; 2],
+            last_paused: false,
+            paused: false,
+            pause_silence_written: false,
             pending_diag_reply: None,
         }
     }
@@ -424,15 +464,64 @@ impl EmuThreadState {
         while self.shared.running.load(Ordering::Relaxed) {
             let mut fx = CommandEffects::default();
 
-            // 1. Drain control commands from GUI.
-            while let Ok(cmd) = self.shared.cmd_rx.try_recv() {
-                if !self.handle_command(cmd, &mut fx) {
+            if self.paused {
+                match self.shared.cmd_rx.recv_timeout(Duration::from_millis(16)) {
+                    Ok(cmd) => {
+                        if !self.handle_command(cmd, &mut fx) {
+                            break;
+                        }
+                        while let Ok(cmd) = self.shared.cmd_rx.try_recv() {
+                            if !self.handle_command(cmd, &mut fx) {
+                                break;
+                            }
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        self.shared.running.store(false, Ordering::Relaxed);
+                        break;
+                    }
+                }
+
+                if !self.shared.running.load(Ordering::Relaxed) {
                     break;
                 }
-            }
 
-            if !self.shared.running.load(Ordering::Relaxed) {
-                break;
+                if self.paused {
+                    if !self.pause_silence_written {
+                        self.write_pause_silence();
+                    }
+                    if fx.status_changed || fx.last_error.is_some() || fx.clear_error {
+                        self.sync_status(
+                            [DiskActivityKind::Idle; 2],
+                            [DiskActivityKind::Idle; 2],
+                            fx,
+                        );
+                        self.shared.egui_ctx.request_repaint();
+                    }
+                    continue;
+                }
+            } else {
+                // 1. Drain control commands from GUI.
+                while let Ok(cmd) = self.shared.cmd_rx.try_recv() {
+                    if !self.handle_command(cmd, &mut fx) {
+                        break;
+                    }
+                }
+
+                if !self.shared.running.load(Ordering::Relaxed) {
+                    break;
+                }
+
+                if self.paused {
+                    self.sync_status(
+                        [DiskActivityKind::Idle; 2],
+                        [DiskActivityKind::Idle; 2],
+                        fx,
+                    );
+                    self.shared.egui_ctx.request_repaint();
+                    continue;
+                }
             }
 
             // 2. Execute one video frame, update status/framebuffer, and pace audio/video.
@@ -441,6 +530,14 @@ impl EmuThreadState {
 
         if let Err(e) = self.machine.flush_to_disk() {
             log::error!("Failed to flush disk images on shutdown: {e}");
+        }
+    }
+
+    fn write_pause_silence(&mut self) {
+        let pad_samples = ((SAMPLE_RATE / self.machine.target_frame_rate_hz()).ceil() as usize * 2)
+            .clamp(8, self.silence.len());
+        if self.shared.audio_ring.write(&self.silence[..pad_samples]) >= 4 {
+            self.pause_silence_written = true;
         }
     }
 
@@ -501,6 +598,10 @@ impl EmuThreadState {
                 fx.status_changed = true;
             }
             EmuCommand::Reset { kind, held_keys } => {
+                self.paused = false;
+                self.shared.paused.store(false, Ordering::Release);
+                self.pause_silence_written = false;
+                self.next_frame_time = Instant::now();
                 self.local_events.clear();
                 self.pending_diag_reply = None;
                 lock_unpoisoned(&self.shared.input_events).clear();
@@ -549,13 +650,42 @@ impl EmuThreadState {
                 fx.status_changed = true;
             }
             EmuCommand::CaptureDiagnostic { frames, reply_tx } => {
-                if frames == 0 {
+                if frames == 0 || self.paused {
                     let _ = reply_tx.send(self.machine.capture_instant_diagnostic());
                     self.shared.egui_ctx.request_repaint();
                 } else {
                     self.machine.start_debug_probe(frames, false);
                     self.pending_diag_reply = Some(reply_tx);
                 }
+            }
+            EmuCommand::SetPaused(paused) => {
+                self.paused = paused;
+                self.shared.paused.store(paused, Ordering::Release);
+                if paused {
+                    self.pause_silence_written = false;
+                    self.write_pause_silence();
+                    self.fdd_hold = [(DiskActivityKind::Idle, 0); 2];
+                    self.hdd_hold = [(DiskActivityKind::Idle, 0); 2];
+                    if self.machine.has_dirty_disk() {
+                        if let Err(e) = self.machine.flush_to_disk() {
+                            log::error!("Auto-flush on pause failed: {e}");
+                            fx.last_error = Some(e);
+                        }
+                        self.dirty_since = None;
+                    }
+                    if let Some(tx) = self.pending_diag_reply.take() {
+                        let capture = self
+                            .machine
+                            .take_diagnostic_capture()
+                            .unwrap_or_else(|| self.machine.capture_instant_diagnostic());
+                        let _ = tx.send(capture);
+                        self.shared.egui_ctx.request_repaint();
+                    }
+                } else {
+                    self.pause_silence_written = false;
+                    self.next_frame_time = Instant::now();
+                }
+                fx.status_changed = true;
             }
             EmuCommand::Shutdown => {
                 self.shared.running.store(false, Ordering::Relaxed);
@@ -632,6 +762,7 @@ impl EmuThreadState {
             || cur_hdd_act != self.last_hdd_act
             || cur_dipsw != self.last_dipsw
             || cur_memsw != self.last_memsw
+            || self.paused != self.last_paused
             || fx.last_error.is_some()
             || fx.clear_error
         {
@@ -641,6 +772,7 @@ impl EmuThreadState {
             self.last_hdd_act = cur_hdd_act;
             self.last_dipsw = cur_dipsw;
             self.last_memsw = cur_memsw;
+            self.last_paused = self.paused;
             let mut snap = lock_unpoisoned(&self.shared.status);
             snap.fdd = cur_statuses;
             snap.hdd = cur_hdd_statuses;
@@ -649,6 +781,7 @@ impl EmuThreadState {
             snap.dipsw = cur_dipsw;
             snap.memsw = cur_memsw;
             snap.clock_mhz = self.machine.clock_mhz();
+            snap.paused = self.paused;
             if let Some(err) = fx.last_error {
                 snap.last_error = Some(err);
             } else if fx.clear_error {
@@ -719,4 +852,100 @@ fn update_activity_hold(
         out[i] = hold[i].0;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_test_thread_state() -> (EmuThreadState, Sender<EmuCommand>, Arc<AudioRingBuffer>) {
+        let machine = EmuCore::new();
+        let running = Arc::new(AtomicBool::new(true));
+        let paused = Arc::new(AtomicBool::new(false));
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let audio_ring = Arc::new(AudioRingBuffer::new(4096));
+        let state = EmuThreadState::new(
+            machine,
+            EmuThreadShared {
+                running,
+                paused,
+                cmd_rx,
+                input_events: Arc::new(Mutex::new(VecDeque::new())),
+                latest_frame: Arc::new(Mutex::new(None)),
+                status: Arc::new(Mutex::new(EmuStatusSnapshot::default())),
+                emulated_frames: Arc::new(AtomicU64::new(0)),
+                audio_ring: Arc::clone(&audio_ring),
+                egui_ctx: egui::Context::default(),
+            },
+        );
+        (state, cmd_tx, audio_ring)
+    }
+
+    #[test]
+    fn pause_writes_silence_answers_instant_diag_and_reset_resumes() {
+        let (mut state, _tx, ring) = make_test_thread_state();
+        let mut fx = CommandEffects::default();
+
+        // Enter pause
+        assert!(state.handle_command(EmuCommand::SetPaused(true), &mut fx));
+        assert!(state.paused);
+        assert!(state.shared.paused.load(Ordering::Acquire));
+        assert!(state.pause_silence_written);
+        assert!(ring.len() >= 4);
+        let mut buf = vec![1.0f32; ring.len()];
+        let read = ring.read(&mut buf);
+        assert!(read >= 4);
+        assert!(buf[..read].iter().all(|&s| s == 0.0));
+
+        // Diagnostic capture while paused returns instant snapshot immediately (even if frames > 0)
+        let (reply_tx, reply_rx) = mpsc::channel();
+        assert!(state.handle_command(
+            EmuCommand::CaptureDiagnostic {
+                frames: 0,
+                reply_tx
+            },
+            &mut fx
+        ));
+        let diag = reply_rx
+            .try_recv()
+            .expect("instant diagnostic should be sent immediately while paused");
+        assert!(diag.profile.is_none());
+
+        // Reset while paused automatically resumes emulation
+        let mut reset_fx = CommandEffects::default();
+        assert!(state.handle_command(
+            EmuCommand::Reset {
+                kind: ResetKind::Soft,
+                held_keys: Vec::new(),
+            },
+            &mut reset_fx
+        ));
+        assert!(!state.paused);
+        assert!(!state.shared.paused.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn pause_completes_in_flight_diagnostic_capture_immediately() {
+        let (mut state, _tx, _ring) = make_test_thread_state();
+        let mut fx = CommandEffects::default();
+
+        let (reply_tx, reply_rx) = mpsc::channel();
+        assert!(state.handle_command(
+            EmuCommand::CaptureDiagnostic {
+                frames: 30,
+                reply_tx
+            },
+            &mut fx
+        ));
+        assert!(state.pending_diag_reply.is_some());
+        assert!(reply_rx.try_recv().is_err());
+
+        // Pausing while 30-frame capture is active flushes an instant snapshot instead of hanging
+        assert!(state.handle_command(EmuCommand::SetPaused(true), &mut fx));
+        assert!(state.pending_diag_reply.is_none());
+        let diag = reply_rx
+            .try_recv()
+            .expect("pausing must resolve pending diagnostic capture");
+        assert!(diag.profile.is_none());
+    }
 }

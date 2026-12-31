@@ -161,6 +161,35 @@ impl InputProcessor {
         self.pending_events.clear();
     }
 
+    /// Clears key-repeat tracking on pause and emits Break events for any currently pressed
+    /// keys not listed in `keep_pressed`, preventing stuck keys and repeat bursts on resume.
+    pub fn release_pressed_keys_except(
+        &mut self,
+        ticks_ms: u64,
+        keep_pressed: &[u8],
+    ) -> Vec<EmuInputEvent> {
+        let mut released = Vec::new();
+        for (code, state) in self.keyboard_state.iter_mut().enumerate() {
+            if state.take().is_some() {
+                let make_code = code as u8;
+                if !keep_pressed.contains(&make_code) {
+                    released.push(EmuInputEvent {
+                        kind: EmuInputKind::Key,
+                        timestamp_ms: ticks_ms,
+                        fire_cycle: 0,
+                        scan_code: make_code | 0x80,
+                        pressed: false,
+                        x_rel: 0,
+                        y_rel: 0,
+                    });
+                }
+            }
+        }
+        self.pending_events.clear();
+        self.start_ticks = ticks_ms;
+        released
+    }
+
     pub fn set_start_ticks(&mut self, ticks: u64) {
         self.start_ticks = ticks;
     }
@@ -249,5 +278,37 @@ mod tests {
         proc.update_inputs(vec![key_evt(176)], 182);
         let c2 = proc.events()[0].fire_cycle;
         assert!(c2 > c1, "fire_cycle must stay monotonic: c1={c1}, c2={c2}");
+    }
+
+    #[test]
+    fn release_pressed_keys_except_clears_repeat_and_preserves_locked_keys() {
+        let mut proc = InputProcessor::new();
+        proc.set_max_cycles_per_sec(10_000_000);
+
+        let key_evt = |scan_code: u8, timestamp_ms: u64| EmuInputEvent {
+            kind: EmuInputKind::Key,
+            timestamp_ms,
+            fire_cycle: 0,
+            scan_code,
+            pressed: true,
+            x_rel: 0,
+            y_rel: 0,
+        };
+
+        // Hold 'A' (0x1D) and HELP (0x3F)
+        proc.update_inputs(vec![key_evt(0x1D, 100), key_evt(0x3F, 100)], 116);
+        let _ = proc.events();
+
+        // Pause at t=200ms while keeping HELP (0x3F) locked
+        let released = proc.release_pressed_keys_except(200, &[0x3F]);
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0].scan_code, 0x1D | 0x80);
+        assert!(!released[0].pressed);
+        assert_eq!(released[0].fire_cycle, 0);
+
+        // Resume much later (t=10_000ms): neither key must burst-repeat
+        proc.set_start_ticks(10_000);
+        proc.update_inputs(vec![], 10_016);
+        assert!(proc.events().is_empty());
     }
 }

@@ -216,6 +216,26 @@ impl SoftKeyboardState {
             .collect()
     }
 
+    /// Returns the PC-98 make scan codes of currently locked keys without modifying state.
+    pub fn locked_scan_codes(&self) -> Vec<u8> {
+        let mut codes = Vec::new();
+        for (&code, state) in &self.modifiers {
+            if *state == ModifierHoldState::Locked {
+                codes.push(code);
+            }
+        }
+        if self.caps_locked {
+            codes.push(SCAN_CAPS);
+        }
+        if self.kana_locked {
+            codes.push(SCAN_KANA);
+        }
+        for &code in &self.locked_normal_keys {
+            codes.push(code);
+        }
+        codes
+    }
+
     /// Clears transient pointer/one-shot/physical states and returns the PC-98 make scan codes
     /// of explicitly locked keys to re-apply atomically right after `machine.reset()`.
     pub fn locked_scan_codes_for_reset(&mut self) -> Vec<u8> {
@@ -355,6 +375,7 @@ impl SoftKeyboardState {
         now_ms: u64,
         keymap: &KeyMapConfig,
         lang: UiLanguage,
+        paused: bool,
     ) -> Vec<EmuInputEvent> {
         let mut events = self.poll_pending_releases(now_ms, Some(ctx));
         if !self.open {
@@ -379,7 +400,9 @@ impl SoftKeyboardState {
                         .resizable(true)
                         .collapsible(false)
                         .show(ui.ctx(), |ui| {
-                            self.draw_contents(ui, now_ms, keymap, lang, false, &mut events);
+                            ui.add_enabled_ui(!paused, |ui| {
+                                self.draw_contents(ui, now_ms, keymap, lang, false, &mut events);
+                            });
                         });
                     if !open {
                         close_requested = true;
@@ -395,7 +418,9 @@ impl SoftKeyboardState {
                         close_requested = true;
                     }
                     egui::CentralPanel::default().show(ui, |ui| {
-                        self.draw_contents(ui, now_ms, keymap, lang, true, &mut events);
+                        ui.add_enabled_ui(!paused, |ui| {
+                            self.draw_contents(ui, now_ms, keymap, lang, true, &mut events);
+                        });
                     });
                 }
             },
@@ -558,7 +583,7 @@ impl SoftKeyboardState {
 
         // Forward physical keyboard events only from an independent native viewport so
         // EmbeddedWindow mode never double-reads the main viewport's egui::Context.
-        if is_native_viewport {
+        if is_native_viewport && ui.is_enabled() {
             let focused = ui.ctx().input(|i| i.viewport().focused);
             if focused == Some(false) {
                 if !self.physical_pressed_scans.is_empty() {

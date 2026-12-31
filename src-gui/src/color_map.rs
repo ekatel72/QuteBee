@@ -5,6 +5,7 @@ use eframe::egui::Color32;
 // Status and notice colors
 pub const STATUS_ERROR: Color32 = Color32::from_rgb(235, 95, 85);
 pub const STATUS_OK: Color32 = Color32::from_rgb(110, 200, 120);
+pub const STATUS_PAUSED: Color32 = Color32::from_rgb(245, 200, 80);
 pub const RESTART_REQUIRED_WARNING: Color32 = Color32::from_rgb(230, 185, 90);
 pub const DUPLICATE_KEYMAP_WARNING: Color32 = Color32::from_rgb(235, 180, 75);
 pub const INACTIVE_HINT_GRAY: Color32 = Color32::from_rgb(175, 175, 175);

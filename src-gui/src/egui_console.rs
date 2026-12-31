@@ -3,6 +3,7 @@
 use crate::color_map::{
     LED_IDLE_ABSENT_FILL, LED_IDLE_ABSENT_STROKE, LED_IDLE_PRESENT_FILL, LED_IDLE_PRESENT_STROKE,
     LED_READ_FILL, LED_READ_STROKE, LED_WRITE_FILL, LED_WRITE_STROKE, STATUS_ERROR, STATUS_OK,
+    STATUS_PAUSED,
 };
 
 use crate::config::MouseInputMode;
@@ -70,6 +71,7 @@ pub enum MenuAction {
     SaveConfig,
     ResetSoft,
     ResetHard,
+    TogglePause,
     SetClockMhz(f64),
     Exit,
     OpenFloppy(usize),
@@ -279,6 +281,21 @@ impl EguiConsole {
                             actions.push(MenuAction::OpenAbout);
                         }
                     });
+
+                    ui.separator();
+                    let pause_btn = if status.paused {
+                        egui::Button::new(
+                            egui::RichText::new(tr.menu_resume)
+                                .strong()
+                                .color(STATUS_PAUSED),
+                        )
+                        .selected(true)
+                    } else {
+                        egui::Button::new(tr.menu_pause)
+                    };
+                    if ui.add(pause_btn).clicked() {
+                        actions.push(MenuAction::TogglePause);
+                    }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let mem_suffix = if status.ext_mem_kb > 0 {
@@ -557,17 +574,31 @@ impl EguiConsole {
         }
     }
 
-    pub fn update_title(&mut self, ctx: &egui::Context, config_dirty: bool, lang: UiLanguage) {
+    pub fn reset_fps_timer(&mut self) {
+        self.last_frame_ms = 0;
+    }
+
+    pub fn update_title(
+        &mut self,
+        ctx: &egui::Context,
+        config_dirty: bool,
+        paused: bool,
+        lang: UiLanguage,
+    ) {
         let prefix = if config_dirty {
             format!("{}*", self.base_title)
         } else {
             self.base_title.clone()
         };
         let size = self.size_text();
-        let mouse = self.status_text(lang);
-        let title = match self.fps_text() {
-            Some(fps_text) => format!("{prefix} - {size} - {mouse} - {fps_text}"),
-            None => format!("{prefix} - {size} - {mouse}"),
+        let title = if paused {
+            format!("{prefix} - {size} - [{}]", texts(lang).title_paused)
+        } else {
+            let mouse = self.status_text(lang);
+            match self.fps_text() {
+                Some(fps_text) => format!("{prefix} - {size} - {mouse} - {fps_text}"),
+                None => format!("{prefix} - {size} - {mouse}"),
+            }
         };
         if title != self.last_title {
             self.last_title = title.clone();
@@ -613,12 +644,21 @@ impl EguiConsole {
                     );
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let hint = if self.grabbed {
-                            tr.status_mouse_captured
+                        if status.paused {
+                            ui.label(
+                                egui::RichText::new(tr.status_paused)
+                                    .small()
+                                    .strong()
+                                    .color(STATUS_PAUSED),
+                            );
                         } else {
-                            tr.status_mouse_free
-                        };
-                        ui.small(hint);
+                            let hint = if self.grabbed {
+                                tr.status_mouse_captured
+                            } else {
+                                tr.status_mouse_free
+                            };
+                            ui.small(hint);
+                        }
                     });
                 });
             });
@@ -1234,5 +1274,33 @@ mod tests {
         assert!(cmds.contains(&egui::ViewportCommand::CursorGrab(egui::CursorGrab::None)));
         assert!(cmds.contains(&egui::ViewportCommand::CursorVisible(true)));
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn pause_title_and_labels_follow_paused_state_and_language() {
+        assert_eq!(texts(UiLanguage::Eng).menu_pause, "Pause");
+        assert_eq!(texts(UiLanguage::Eng).menu_resume, "Resume");
+        assert_eq!(texts(UiLanguage::Jpn).menu_pause, "一時停止");
+        assert_eq!(texts(UiLanguage::Jpn).menu_resume, "停止解除");
+
+        let ctx = egui::Context::default();
+        let mut console = EguiConsole::new();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            console.update_title(ui.ctx(), false, true, UiLanguage::Eng);
+        });
+        assert!(console.last_title.contains("[PAUSED]"));
+        out.textures_delta.clear();
+
+        let mut out_jpn = ctx.run_ui(egui::RawInput::default(), |ui| {
+            console.update_title(ui.ctx(), false, true, UiLanguage::Jpn);
+        });
+        assert!(console.last_title.contains("[一時停止中]"));
+        out_jpn.textures_delta.clear();
+
+        let mut out_resumed = ctx.run_ui(egui::RawInput::default(), |ui| {
+            console.update_title(ui.ctx(), false, false, UiLanguage::Eng);
+        });
+        assert!(!console.last_title.contains("[PAUSED]"));
+        out_resumed.textures_delta.clear();
     }
 }

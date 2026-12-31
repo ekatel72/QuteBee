@@ -249,6 +249,7 @@ impl QuteBeeApp {
             .set_physical_input_mode(self.current_config.ui.soft_keyboard_physical_input, ticks);
         self.pending_soft_events.clear();
         self.was_modal_active = false;
+        self.console.reset_fps_timer();
         self.runner = Some(runner);
         self.mode = AppMode::Running;
         self.settings_open = false;
@@ -442,6 +443,7 @@ impl QuteBeeApp {
             MenuAction::ResetSoft => {
                 if let Some(runner) = self.runner.as_mut() {
                     self.pending_soft_events.clear();
+                    self.console.reset_fps_timer();
                     let held_keys = self.soft_keyboard.locked_scan_codes_for_reset();
                     runner.reset_with_held_keys(ResetKind::Soft, held_keys);
                 }
@@ -449,8 +451,29 @@ impl QuteBeeApp {
             MenuAction::ResetHard => {
                 if let Some(runner) = self.runner.as_mut() {
                     self.pending_soft_events.clear();
+                    self.console.reset_fps_timer();
                     let held_keys = self.soft_keyboard.locked_scan_codes_for_reset();
                     runner.reset_with_held_keys(ResetKind::Hard, held_keys);
+                }
+            }
+            MenuAction::TogglePause => {
+                if let Some(runner) = self.runner.as_mut() {
+                    let next_paused = !runner.is_paused();
+                    let ticks_ms = self.console.ticks_ms();
+                    self.console.reset_fps_timer();
+                    if next_paused {
+                        self.console.release_grab(ctx);
+                        let mut released =
+                            self.soft_keyboard.release_transient_for_modal(ticks_ms);
+                        released.append(&mut self.pending_soft_events);
+                        if !released.is_empty() {
+                            runner.push_inputs_immediate(released, ticks_ms);
+                        }
+                        let keep_pressed = self.soft_keyboard.locked_scan_codes();
+                        runner.set_paused(true, ticks_ms, &keep_pressed);
+                    } else {
+                        runner.set_paused(false, ticks_ms, &[]);
+                    }
                 }
             }
             MenuAction::SetClockMhz(mhz) => {
@@ -601,7 +624,12 @@ impl QuteBeeApp {
             return;
         };
         self.status_notice = None;
-        let rx = runner.request_diagnostic_capture(DIAGNOSTIC_PROFILE_FRAMES);
+        let frames = if runner.is_paused() {
+            0
+        } else {
+            DIAGNOSTIC_PROFILE_FRAMES
+        };
+        let rx = runner.request_diagnostic_capture(frames);
         self.pending_diag_capture = Some((path, fmt, rx));
     }
 
@@ -1108,6 +1136,7 @@ impl eframe::App for QuteBeeApp {
                 }
 
                 let window_unfocused = EguiConsole::is_window_unfocused_in_ui(&ctx);
+                let paused = self.runner.as_ref().is_some_and(EmulatorRunner::is_paused);
                 let ui_modal_active = self.settings_open
                     || self.show_exit_confirm
                     || self.pending_fdd_dialog.is_open()
@@ -1115,7 +1144,7 @@ impl eframe::App for QuteBeeApp {
                     || self.pending_diag_dialog.is_open()
                     || self.about_open;
                 let ticks_ms = self.console.ticks_ms();
-                if ui_modal_active || window_unfocused {
+                if ui_modal_active || window_unfocused || paused {
                     self.console.release_grab(&ctx);
                 }
                 if ui_modal_active && !self.was_modal_active {
@@ -1134,7 +1163,7 @@ impl eframe::App for QuteBeeApp {
                 let lang = self.lang();
                 let soft_events = if !ui_modal_active {
                     self.soft_keyboard
-                        .draw(&ctx, ticks_ms, self.console.keymap(), lang)
+                        .draw(&ctx, ticks_ms, self.console.keymap(), lang, paused)
                 } else {
                     self.soft_keyboard
                         .poll_pending_releases(ticks_ms, Some(&ctx))
@@ -1157,7 +1186,7 @@ impl eframe::App for QuteBeeApp {
                     if let Some(fb) = runner.poll_latest_frame(ticks_ms) {
                         self.console.update_framebuffer(&ctx, fb);
                     }
-                    if !ui_modal_active {
+                    if !ui_modal_active && !paused {
                         let mut events = self.console.collect_events(&ctx);
                         events.append(&mut self.pending_soft_events);
                         runner.push_inputs(events, ticks_ms);
@@ -1177,7 +1206,7 @@ impl eframe::App for QuteBeeApp {
 
                 let dirty = self.is_config_dirty();
                 let lang = self.lang();
-                self.console.update_title(&ctx, dirty, lang);
+                self.console.update_title(&ctx, dirty, status.paused, lang);
                 let actions = self.console.draw_top_bar(
                     ui,
                     &status,
@@ -1190,13 +1219,17 @@ impl eframe::App for QuteBeeApp {
                 for action in actions {
                     self.handle_menu_action(&ctx, action);
                 }
+                status.paused = self.runner.as_ref().is_some_and(EmulatorRunner::is_paused);
 
                 let lang = self.lang();
                 self.console.draw_status_bar(ui, &status, lang);
 
                 egui::CentralPanel::default().show(ui, |ui| {
-                    self.console
-                        .draw_screen(ui, !ui_modal_active && !window_unfocused, lang);
+                    self.console.draw_screen(
+                        ui,
+                        !ui_modal_active && !window_unfocused && !status.paused,
+                        lang,
+                    );
                 });
 
                 self.draw_running_settings_window(&ctx);
